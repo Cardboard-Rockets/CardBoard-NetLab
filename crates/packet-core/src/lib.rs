@@ -1,4 +1,4 @@
-//! Typed offline IPv4 echo through simulated copper links and learning switches.
+//! Typed offline IPv4 Echo and UDP through simulated copper links and learning switches.
 //! No host I/O. One bounded lab probe per run; deliberately no routing.
 
 pub mod serial;
@@ -9,7 +9,7 @@ use netlab_topology::{Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
-    num::NonZeroUsize,
+    num::{NonZeroU16, NonZeroUsize},
 };
 
 const FRAME_HOPS: u8 = 32;
@@ -38,6 +38,9 @@ pub enum Error {
     UnknownSource,
     InvalidDestination,
     Scheduler,
+    InvalidBinding,
+    DuplicateBinding,
+    UnboundSource,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +49,10 @@ pub enum Protocol {
     ArpReply,
     EchoRequest,
     EchoReply,
+    Udp {
+        source: NonZeroU16,
+        destination: NonZeroU16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +69,8 @@ pub enum Drop {
     SpeedMismatch,
     DuplexMismatch,
     InvalidFrame,
+    UdpPortUnbound,
+    NoUdpDelivery,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +94,11 @@ pub enum Action {
     Dropped {
         at: Endpoint,
         reason: Drop,
+    },
+    DatagramDelivered {
+        at: Endpoint,
+        port: NonZeroU16,
+        bytes: usize,
     },
     Complete {
         at: Endpoint,
@@ -113,6 +127,59 @@ pub struct EchoReport {
     pub rtt: Option<Tick>,
     pub trace: Vec<Entry>,
     pub trace_truncated: bool,
+}
+
+/// An address-specific binding on a configured virtual host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct UdpBinding {
+    pub host: Endpoint,
+    pub port: NonZeroU16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UdpSend<'a> {
+    pub from: UdpBinding,
+    pub destination: Ipv4Addr,
+    pub port: NonZeroU16,
+    pub data: &'a [u8],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Datagram {
+    pub from: (Ipv4Addr, NonZeroU16),
+    pub to: UdpBinding,
+    pub data: Vec<u8>,
+    pub time: Tick,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UdpReport {
+    pub received: Option<Datagram>,
+    pub ports: BTreeMap<Endpoint, PortCounters>,
+    pub trace: Vec<Entry>,
+    pub trace_truncated: bool,
+}
+
+enum Probe<'a> {
+    Echo(usize),
+    Udp {
+        send: UdpSend<'a>,
+        bindings: BTreeSet<UdpBinding>,
+    },
+}
+
+impl Probe<'_> {
+    fn data_len(&self) -> usize {
+        match self {
+            Self::Echo(n) => *n,
+            Self::Udp { send, .. } => send.data.len(),
+        }
+    }
+}
+
+struct RunReport {
+    echo: EchoReport,
+    datagram: Option<Datagram>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -182,7 +249,9 @@ struct Lab<'a> {
     arp_timer: Option<EventId>,
     arp_attempts: u8,
     pending: BTreeMap<EventId, Delivery>,
-    echo_data_len: usize,
+    probe: Probe<'a>,
+    datagram: Option<Datagram>,
+    udp_rejected: bool,
     trace: Vec<Entry>,
     counters: BTreeMap<Endpoint, PortCounters>,
     trace_truncated: bool,
@@ -263,6 +332,59 @@ pub fn run_echo_with_size(
     destination: Ipv4Addr,
     echo_data_len: usize,
 ) -> Result<EchoReport, Error> {
+    run_probe(
+        project,
+        hosts,
+        source,
+        destination,
+        Probe::Echo(echo_data_len),
+    )
+    .map(|report| report.echo)
+}
+
+/// Sends exactly one datagram over virtual links. Bindings and delivery belong
+/// only to this snapshot; no operating-system socket is involved. No UDP retries.
+pub fn run_udp(
+    project: &Project,
+    hosts: &[Host],
+    bindings: &[UdpBinding],
+    send: UdpSend<'_>,
+) -> Result<UdpReport, Error> {
+    if bindings.len() > 4096 {
+        return Err(Error::InvalidBinding);
+    }
+    let sockets: BTreeSet<_> = bindings.iter().copied().collect();
+    if sockets.len() != bindings.len() {
+        return Err(Error::DuplicateBinding);
+    }
+    if !sockets.contains(&send.from) {
+        return Err(Error::UnboundSource);
+    }
+    let report = run_probe(
+        project,
+        hosts,
+        send.from.host,
+        send.destination,
+        Probe::Udp {
+            send,
+            bindings: sockets,
+        },
+    )?;
+    Ok(UdpReport {
+        received: report.datagram,
+        ports: report.echo.ports,
+        trace: report.echo.trace,
+        trace_truncated: report.echo.trace_truncated,
+    })
+}
+
+fn run_probe(
+    project: &Project,
+    hosts: &[Host],
+    source: Endpoint,
+    destination: Ipv4Addr,
+    probe: Probe<'_>,
+) -> Result<RunReport, Error> {
     if hosts.len() > netlab_topology::MAX_NODES {
         return Err(Error::InvalidHost);
     }
@@ -316,6 +438,13 @@ pub fn run_echo_with_size(
             return Err(Error::DuplicateHost);
         }
     }
+    if let Probe::Udp { bindings, .. } = &probe
+        && bindings
+            .iter()
+            .any(|binding| !ports.contains_key(&binding.host))
+    {
+        return Err(Error::InvalidBinding);
+    }
     let mut neighbors = BTreeMap::new();
     for (_, link) in project
         .links()
@@ -337,7 +466,9 @@ pub fn run_echo_with_size(
         arp_timer: None,
         arp_attempts: 0,
         pending: BTreeMap::new(),
-        echo_data_len,
+        probe,
+        datagram: None,
+        udp_rejected: false,
         trace: Vec::new(),
         counters: BTreeMap::new(),
         trace_truncated: false,
@@ -347,12 +478,12 @@ pub fn run_echo_with_size(
         echo_sent_at: None,
         rtt: None,
     };
-    if echo_data_len > wire::MAX_ECHO_DATA {
+    if lab.probe.data_len() > wire::MAX_TRANSPORT_DATA {
         lab.frame_drop(source, Drop::MtuExceeded);
     } else if same_network(eligible.address, destination, eligible.prefix) {
-        lab.resolve_echo();
+        lab.resolve_neighbor();
         let mut budget = MAX_STEPS;
-        while budget > 0 && lab.rtt.is_none() {
+        while budget > 0 && !lab.finished() {
             let Step::Event(timer) = lab.engine.step() else {
                 break;
             };
@@ -360,7 +491,7 @@ pub fn run_echo_with_size(
             if timer.tag == RESOLVE_NEIGHBOR && lab.arp_timer == Some(timer.id) {
                 lab.arp_timer = None;
                 if lab.arp_attempts < ARP_ATTEMPTS {
-                    lab.resolve_echo();
+                    lab.resolve_neighbor();
                 }
                 continue;
             }
@@ -376,13 +507,16 @@ pub fn run_echo_with_size(
                 }
             }
         }
-        if lab.rtt.is_none() {
+        if !lab.finished() {
             lab.drop(
                 source,
                 if budget == 0 {
                     Drop::QueueBudget
                 } else if lab.arp_completed {
-                    Drop::NoEchoReply
+                    match lab.probe {
+                        Probe::Echo(_) => Drop::NoEchoReply,
+                        Probe::Udp { .. } => Drop::NoUdpDelivery,
+                    }
                 } else {
                     Drop::NoArpReply
                 },
@@ -391,11 +525,14 @@ pub fn run_echo_with_size(
     } else {
         lab.drop(source, Drop::OffSubnet);
     }
-    Ok(EchoReport {
-        ports: lab.counters,
-        rtt: lab.rtt,
-        trace: lab.trace,
-        trace_truncated: lab.trace_truncated,
+    Ok(RunReport {
+        echo: EchoReport {
+            ports: lab.counters,
+            rtt: lab.rtt,
+            trace: lab.trace,
+            trace_truncated: lab.trace_truncated,
+        },
+        datagram: lab.datagram,
     })
 }
 
@@ -408,7 +545,11 @@ fn frame_drop_reason(error: wire::Error) -> Drop {
 }
 
 impl Lab<'_> {
-    fn resolve_echo(&mut self) {
+    fn finished(&self) -> bool {
+        self.rtt.is_some() || self.datagram.is_some() || self.udp_rejected
+    }
+
+    fn resolve_neighbor(&mut self) {
         let Some(host) = self.hosts.get(&self.source).cloned() else {
             return;
         };
@@ -419,7 +560,7 @@ impl Lab<'_> {
             .get(&key)
             .and_then(|entry| entry.fresh(now, ARP_LIFETIME))
         {
-            self.send_echo(&host, mac);
+            self.send_probe(&host, mac);
             return;
         }
         self.arp_cache.remove(&key);
@@ -454,18 +595,30 @@ impl Lab<'_> {
         );
     }
 
-    fn send_echo(&mut self, host: &HostState, target_mac: Mac) {
+    fn send_probe(&mut self, host: &HostState, target_mac: Mac) {
         self.arp_completed = true;
-        self.echo_sent_at = Some(self.engine.snapshot().now);
-        let mut echo = Frame::new(
+        let (kind, data) = match &self.probe {
+            Probe::Echo(size) => {
+                self.echo_sent_at = Some(self.engine.snapshot().now);
+                (Protocol::EchoRequest, vec![0xa5; *size])
+            }
+            Probe::Udp { send, .. } => (
+                Protocol::Udp {
+                    source: send.from.port,
+                    destination: send.port,
+                },
+                send.data.to_vec(),
+            ),
+        };
+        let mut frame = Frame::new(
             host.mac,
             target_mac,
             host.host.address,
             self.destination,
-            Protocol::EchoRequest,
+            kind,
         );
-        echo.data = vec![0xa5; self.echo_data_len];
-        self.emit(self.source, echo);
+        frame.data = data;
+        self.emit(self.source, frame);
     }
 
     fn log(&mut self, action: Action) {
@@ -660,7 +813,7 @@ impl Lab<'_> {
                         seen: self.engine.snapshot().now,
                     },
                 );
-                self.resolve_echo();
+                self.resolve_neighbor();
             }
             Protocol::EchoRequest if same_network(address, frame.source, record.host.prefix) => {
                 let mut reply = Frame::new(
@@ -675,12 +828,43 @@ impl Lab<'_> {
             }
             Protocol::EchoReply if at == self.source && frame.source == self.destination => {
                 if let Some(sent) = self.echo_sent_at.filter(|_| {
-                    frame.data.len() == self.echo_data_len && frame.data.iter().all(|&b| b == 0xa5)
+                    matches!(self.probe, Probe::Echo(size) if frame.data.len() == size)
+                        && frame.data.iter().all(|&b| b == 0xa5)
                 }) {
                     let rtt = Tick(self.engine.snapshot().now.0 - sent.0);
                     self.rtt = Some(rtt);
                     self.log(Action::Complete { at, rtt });
                 }
+            }
+            Protocol::Udp {
+                source,
+                destination,
+            } => {
+                let Probe::Udp { bindings, .. } = &self.probe else {
+                    return;
+                };
+                let socket = UdpBinding {
+                    host: at,
+                    port: destination,
+                };
+                if !bindings.contains(&socket) {
+                    self.udp_rejected = true;
+                    // Ingress succeeded; this is a transport drop, not a bad frame.
+                    self.drop(at, Drop::UdpPortUnbound);
+                    return;
+                }
+                let bytes = frame.data.len();
+                self.datagram = Some(Datagram {
+                    from: (frame.source, source),
+                    to: socket,
+                    data: frame.data,
+                    time: self.engine.snapshot().now,
+                });
+                self.log(Action::DatagramDelivered {
+                    at,
+                    port: destination,
+                    bytes,
+                });
             }
             _ => {}
         }
@@ -747,6 +931,156 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn udp_fixture(hosts: &[Host; 2]) -> (UdpSend<'static>, UdpBinding) {
+        let from = UdpBinding {
+            host: hosts[0].port,
+            port: NonZeroU16::new(5000).unwrap(),
+        };
+        let to = UdpBinding {
+            host: hosts[1].port,
+            port: NonZeroU16::new(5353).unwrap(),
+        };
+        (
+            UdpSend {
+                from,
+                destination: hosts[1].address,
+                port: to.port,
+                data: &[0xde, 0xad, 1],
+            },
+            to,
+        )
+    }
+
+    #[test]
+    fn udp_uses_arp_and_switch_then_delivers_payload_to_the_bound_socket() {
+        let (project, hosts) = training_topology().unwrap();
+        let (send, to) = udp_fixture(&hosts);
+        let bindings = [send.from, to];
+        let report = run_udp(&project, &hosts, &bindings, send).unwrap();
+        assert_eq!(report, run_udp(&project, &hosts, &bindings, send).unwrap());
+        assert_eq!(
+            report.received,
+            Some(Datagram {
+                from: (hosts[0].address, send.from.port),
+                to,
+                data: send.data.to_vec(),
+                time: Tick(6),
+            })
+        );
+        let protocols: Vec<_> = report
+            .trace
+            .iter()
+            .filter_map(|entry| match entry.action {
+                Action::Sent { protocol, .. } => Some(protocol),
+                _ => None,
+            })
+            .collect();
+        let udp = Protocol::Udp {
+            source: send.from.port,
+            destination: to.port,
+        };
+        assert_eq!(
+            protocols,
+            [
+                Protocol::ArpRequest,
+                Protocol::ArpRequest,
+                Protocol::ArpReply,
+                Protocol::ArpReply,
+                udp,
+                udp,
+            ]
+        );
+        assert_eq!(
+            report.trace.last().unwrap().action,
+            Action::DatagramDelivered {
+                at: to.host,
+                port: to.port,
+                bytes: 3
+            }
+        );
+    }
+
+    #[test]
+    fn udp_rejects_wrong_port_without_leaking_prior_run_bindings() {
+        let (project, hosts) = training_topology().unwrap();
+        let (send, to) = udp_fixture(&hosts);
+        let wrong = UdpBinding {
+            port: NonZeroU16::new(5354).unwrap(),
+            ..to
+        };
+        assert!(
+            run_udp(&project, &hosts, &[send.from, to], send)
+                .unwrap()
+                .received
+                .is_some()
+        );
+        let report = run_udp(&project, &hosts, &[send.from, wrong], send).unwrap();
+        assert!(report.received.is_none());
+        assert_eq!(
+            report.trace.last().unwrap().action,
+            Action::Dropped {
+                at: to.host,
+                reason: Drop::UdpPortUnbound
+            }
+        );
+        assert_eq!(report.ports[&to.host].frame_drops, 0);
+        assert_eq!(
+            run_udp(&project, &hosts, &[to], send),
+            Err(Error::UnboundSource)
+        );
+        assert_eq!(
+            run_udp(&project, &hosts, &[send.from, to, to], send),
+            Err(Error::DuplicateBinding)
+        );
+        let bad = UdpBinding {
+            host: Endpoint { port: 1, ..to.host },
+            ..to
+        };
+        assert_eq!(
+            run_udp(&project, &hosts, &[send.from, bad], send),
+            Err(Error::InvalidBinding)
+        );
+    }
+
+    #[test]
+    fn udp_does_not_deliver_across_disabled_links_or_oversize_payloads() {
+        let (mut project, hosts) = training_topology().unwrap();
+        let (send, to) = udp_fixture(&hosts);
+        let bindings = [send.from, to];
+        let data = [1; wire::MAX_TRANSPORT_DATA + 1];
+        let oversize = run_udp(
+            &project,
+            &hosts,
+            &bindings,
+            UdpSend {
+                data: &data,
+                ..send
+            },
+        )
+        .unwrap();
+        assert!(oversize.received.is_none());
+        assert_eq!(
+            oversize.trace,
+            [Entry {
+                time: Tick(0),
+                action: Action::Dropped {
+                    at: send.from.host,
+                    reason: Drop::MtuExceeded
+                }
+            }]
+        );
+        project.set_running_port(to.host, false).unwrap();
+        let disabled = run_udp(&project, &hosts, &bindings, send).unwrap();
+        assert!(disabled.received.is_none());
+        assert!(disabled.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::DisabledPort,
+                ..
+            }
+        )));
+    }
 
     #[test]
     fn copper_speed_changes_timing_and_both_port_mtus_limit_delivery() {
@@ -902,7 +1236,7 @@ mod tests {
         let run = |size| {
             run_echo_with_size(&project, &hosts, hosts[0].port, hosts[1].address, size).unwrap()
         };
-        assert_eq!(run(wire::MAX_ECHO_DATA).rtt, Some(Tick(4)));
+        assert_eq!(run(wire::MAX_TRANSPORT_DATA).rtt, Some(Tick(4)));
         assert_eq!(run(1).rtt, Some(Tick(4)));
         let failure = run(usize::MAX);
         assert_eq!(failure.rtt, None);

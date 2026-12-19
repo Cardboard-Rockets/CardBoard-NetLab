@@ -1,15 +1,17 @@
-//! Ethernet II with ARP and fixed-header IPv4/ICMP echo, on virtual links only.
+//! Ethernet II with ARP and fixed-header IPv4/ICMP echo and UDP, on virtual links only.
 //! As at a MAC service boundary, preamble and FCS are not included.
 
 use super::{Frame, Mac, Protocol};
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, num::NonZeroU16};
 
 pub(super) const ETH_HEADER: usize = 14;
 const ETH_MIN_BODY: usize = 46;
 pub(super) const MTU: usize = 1500;
 const IPV4_HEADER: usize = 20;
-const ICMP_HEADER: usize = 8;
-pub(super) const MAX_ECHO_DATA: usize = MTU - IPV4_HEADER - ICMP_HEADER;
+const TRANSPORT_HEADER: usize = 8;
+const UDP: u8 = 17;
+const ICMP: u8 = 1;
+pub(super) const MAX_TRANSPORT_DATA: usize = MTU - IPV4_HEADER - TRANSPORT_HEADER;
 const ARP_HEADER: [u8; 6] = [0, 1, 8, 0, 6, 4];
 const ARP_SIZE: usize = 28;
 const ETH_IPV4: u16 = 0x0800;
@@ -35,15 +37,25 @@ fn internet_checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+// RFC 768 pseudoheader; its even size means the datagram's padding remains
+// identical to checksumming the two spans together.
+fn udp_checksum(ip: &[u8], data: &[u8]) -> u16 {
+    let mut pseudo = [0; 12];
+    pseudo[..8].copy_from_slice(&ip[12..20]);
+    pseudo[9] = UDP;
+    pseudo[10..].copy_from_slice(&(data.len() as u16).to_be_bytes());
+    internet_checksum(&[pseudo.as_slice(), data].concat())
+}
+
 pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
     let arp = matches!(frame.kind, Protocol::ArpRequest | Protocol::ArpReply);
-    if !arp && frame.data.len() > MAX_ECHO_DATA {
+    if !arp && frame.data.len() > MAX_TRANSPORT_DATA {
         return Err(Error::Mtu);
     }
     let body_len = if arp {
         ARP_SIZE
     } else {
-        IPV4_HEADER + ICMP_HEADER + frame.data.len()
+        IPV4_HEADER + TRANSPORT_HEADER + frame.data.len()
     };
     let mut bytes = vec![0; ETH_HEADER + body_len.max(ETH_MIN_BODY)];
     bytes[..6].copy_from_slice(&frame.to.0);
@@ -64,24 +76,44 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
         }
         body[24..28].copy_from_slice(&frame.target.octets());
     } else {
-        let (ip, icmp) = body.split_at_mut(IPV4_HEADER);
+        let (ip, transport) = body.split_at_mut(IPV4_HEADER);
         ip[0] = 0x45;
         ip[2..4].copy_from_slice(&(body_len as u16).to_be_bytes());
         ip[6] = 0x40; // Don't Fragment: this model reports MTU rather than fragmenting.
         ip[8] = 64;
-        ip[9] = 1;
+        ip[9] = if matches!(frame.kind, Protocol::Udp { .. }) {
+            UDP
+        } else {
+            ICMP
+        };
         ip[12..16].copy_from_slice(&frame.source.octets());
         ip[16..20].copy_from_slice(&frame.target.octets());
         let ip_sum = internet_checksum(ip);
         ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
-        icmp[0] = if frame.kind == Protocol::EchoRequest {
-            8
+        transport[TRANSPORT_HEADER..].copy_from_slice(&frame.data);
+        if let Protocol::Udp {
+            source,
+            destination,
+        } = frame.kind
+        {
+            transport[..2].copy_from_slice(&source.get().to_be_bytes());
+            transport[2..4].copy_from_slice(&destination.get().to_be_bytes());
+            let length = transport.len() as u16;
+            transport[4..6].copy_from_slice(&length.to_be_bytes());
+            let sum = match udp_checksum(ip, transport) {
+                0 => u16::MAX,
+                sum => sum,
+            };
+            transport[6..8].copy_from_slice(&sum.to_be_bytes());
         } else {
-            0
-        };
-        icmp[ICMP_HEADER..].copy_from_slice(&frame.data);
-        let icmp_sum = internet_checksum(icmp);
-        icmp[2..4].copy_from_slice(&icmp_sum.to_be_bytes());
+            transport[0] = if frame.kind == Protocol::EchoRequest {
+                8
+            } else {
+                0
+            };
+            let sum = internet_checksum(transport);
+            transport[2..4].copy_from_slice(&sum.to_be_bytes());
+        }
     }
     Ok(bytes)
 }
@@ -114,31 +146,48 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
             (ip(&body[14..18])?, ip(&body[24..28])?, kind, Vec::new())
         }
         ETH_IPV4 => {
-            if body[0] != 0x45 || body[9] != 1 {
+            if body[0] != 0x45 || !matches!(body[9], ICMP | UDP) {
                 return Err(Error::Unsupported);
             }
             let fragment = u16::from_be_bytes([body[6], body[7]]);
             let length = usize::from(u16::from_be_bytes([body[2], body[3]]));
-            if fragment & !0x4000 != 0 || body[8] == 0 || length < IPV4_HEADER + ICMP_HEADER {
+            if fragment & !0x4000 != 0 || body[8] == 0 || length < IPV4_HEADER + TRANSPORT_HEADER {
                 return Err(Error::Header);
             }
             if body.len() != length.max(ETH_MIN_BODY) {
                 return Err(Error::FrameLength);
             }
-            let icmp = &body[IPV4_HEADER..length];
-            if internet_checksum(&body[..IPV4_HEADER]) != 0 || internet_checksum(icmp) != 0 {
+            let transport = &body[IPV4_HEADER..length];
+            if internet_checksum(&body[..IPV4_HEADER]) != 0 {
                 return Err(Error::Checksum);
             }
-            let kind = match [icmp[0], icmp[1]] {
-                [8, 0] => Protocol::EchoRequest,
-                [0, 0] => Protocol::EchoReply,
-                _ => return Err(Error::Unsupported),
+            let kind = if body[9] == UDP {
+                let word = |i| u16::from_be_bytes([transport[i], transport[i + 1]]);
+                if usize::from(word(4)) != transport.len() {
+                    return Err(Error::Header);
+                }
+                if word(6) != 0 && udp_checksum(body, transport) != 0 {
+                    return Err(Error::Checksum);
+                }
+                Protocol::Udp {
+                    source: NonZeroU16::new(word(0)).ok_or(Error::Unsupported)?,
+                    destination: NonZeroU16::new(word(2)).ok_or(Error::Unsupported)?,
+                }
+            } else {
+                if internet_checksum(transport) != 0 {
+                    return Err(Error::Checksum);
+                }
+                match [transport[0], transport[1]] {
+                    [8, 0] => Protocol::EchoRequest,
+                    [0, 0] => Protocol::EchoReply,
+                    _ => return Err(Error::Unsupported),
+                }
             };
             (
                 ip(&body[12..16])?,
                 ip(&body[16..20])?,
                 kind,
-                icmp[ICMP_HEADER..].to_vec(),
+                transport[TRANSPORT_HEADER..].to_vec(),
             )
         }
         _ => return Err(Error::Unsupported),
@@ -196,14 +245,39 @@ mod tests {
     }
 
     #[test]
+    fn udp_wire_vector_has_expected_length_and_pseudoheader_checksum() {
+        let mut frame = fixture(Protocol::Udp {
+            source: NonZeroU16::new(5000).unwrap(),
+            destination: NonZeroU16::new(5353).unwrap(),
+        });
+        frame.data = vec![0xde, 0xad, 1];
+        let mut bytes = encode(&frame).unwrap();
+        let start = ETH_HEADER + IPV4_HEADER;
+        assert_eq!(bytes[ETH_HEADER + 9], 17);
+        assert_eq!(
+            &bytes[start..start + 11],
+            &[0x13, 0x88, 0x14, 0xe9, 0, 11, 0x73, 0xb5, 0xde, 0xad, 1]
+        );
+        assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+        bytes[start + 8] ^= 1;
+        assert_eq!(decode(&bytes, 2), Err(Error::Checksum));
+        bytes[start + 8] ^= 1;
+        bytes[start + 5] -= 1;
+        assert_eq!(decode(&bytes, 2), Err(Error::Header));
+        bytes[start + 5] += 1;
+        bytes[start + 6..start + 8].fill(0);
+        assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+    }
+
+    #[test]
     fn bounded_ethernet_input_validates_lengths_and_integrity() {
         let mut frame = fixture(Protocol::EchoReply);
-        frame.data = vec![0xa5; MAX_ECHO_DATA];
+        frame.data = vec![0xa5; MAX_TRANSPORT_DATA];
         let mut bytes = encode(&frame).unwrap();
         assert_eq!(bytes.len(), 1514);
         assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
         assert_eq!(decode(&bytes[..54], 2), Err(Error::FrameLength));
-        bytes[IPV4_HEADER + ETH_HEADER + ICMP_HEADER] ^= 0x01;
+        bytes[IPV4_HEADER + ETH_HEADER + TRANSPORT_HEADER] ^= 0x01;
         assert_eq!(decode(&bytes, 2), Err(Error::Checksum));
         bytes.push(0);
         assert_eq!(decode(&bytes, 2), Err(Error::Mtu));

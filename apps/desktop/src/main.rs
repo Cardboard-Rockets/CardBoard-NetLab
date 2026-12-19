@@ -1835,6 +1835,9 @@ fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
             tr(Text::TraceReceived),
             location(at)
         ),
+        Action::DatagramDelivered { at, port, bytes } => {
+            format!("UDP :{port} · {bytes} B · {}", location(at))
+        }
         Action::ArpRetry { at, attempt } => {
             format!("{} {} · {}", tr(Text::TraceArpRetry), attempt, location(at))
         }

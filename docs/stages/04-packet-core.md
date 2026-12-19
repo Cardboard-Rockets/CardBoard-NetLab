@@ -93,3 +93,17 @@ failure. The headless tests additionally checked configured MTU loss and
 duplex mismatch. Full workspace gate: 41 tests; release and dev app built.
 Reference: [Cisco Ethernet speed and duplex overview](https://www.cisco.com/c/en/us/support/docs/lan-switching/ethernet/10561-3.html);
 the simulator's Auto rules and deterministic conflict handling are simpler.
+
+Eighth checkpoint (REQ-18 / UDP portion of TEST-TCP-01): a unicast IPv4 UDP
+datagram now travels through the same virtual Ethernet/ARP/switch pipeline.
+Per-run host/port bindings are validated, duplicate bindings and unbound
+senders are rejected, and an unbound destination is reported as a transport
+drop, not a bad frame. The receive result includes sender address/port and
+exact payload. Wire tests cover an odd-size, known-checksum vector, corrupted
+data, and inconsistent length. The model emits an RFC 768 checksum and accepts
+an omitted IPv4 checksum; this profile does not support port zero, IP options,
+fragments, routing, broadcast, or persistent UDP sockets. No host socket or
+host network access. [RFC 768](https://www.rfc-editor.org/rfc/rfc768).
+Full workspace gate: 45 tests, release build and 201 dependency licenses
+reviewed. UDP has no desktop controls yet; its native UI check is not applicable
+to this backend increment. The full TEST-TCP-01 and Stage 04 remain open.
