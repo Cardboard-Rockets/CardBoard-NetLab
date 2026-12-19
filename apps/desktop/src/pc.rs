@@ -17,6 +17,7 @@ pub(crate) struct ComputerDesktop {
     input: String,
     history: VecDeque<String>,
     last_probe: Option<ProbeSnapshot>,
+    dhcp_error: Option<(u64, crate::services::DhcpProblem)>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -219,17 +220,62 @@ impl ComputerDesktop {
             return close;
         }
         if self.tab == Tab::Ip {
-            show_ip_config(ui, workspace, id, &mut self.ipv4, locale);
+            let previous = workspace.topology.dhcp_client(id, false);
+            let mut auto = previous;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut auto, false, tr("Static IPv4", "Статический IPv4"));
+                ui.selectable_value(
+                    &mut auto,
+                    true,
+                    tr("Automatic (DHCP)", "Автоматически (DHCP)"),
+                );
+            });
+            if auto != previous {
+                workspace.auto_ipv4(id, auto);
+                self.dhcp_error = None;
+            }
+            if auto {
+                if ui
+                    .button(tr("Request IPv4 address", "Запросить IPv4-адрес"))
+                    .clicked()
+                {
+                    self.dhcp_error = workspace
+                        .acquire_ipv4(id)
+                        .err()
+                        .map(|error| (workspace.revision, error));
+                }
+                if let Some(address) = workspace.dhcp_address(id) {
+                    ui.label(format!(
+                        "IPv4: {}/{}",
+                        address.lease.address, address.prefix
+                    ));
+                    if let Some(router) = address.router {
+                        ui.label(format!("{}: {router}", tr("Gateway", "Шлюз")));
+                    }
+                    if let Some(dns) = address.dns {
+                        ui.label(format!("DNS: {dns}"));
+                    }
+                } else {
+                    ui.label(tr("No active lease", "Нет активной аренды"));
+                }
+                if let Some((revision, problem)) = self.dhcp_error
+                    && revision == workspace.revision
+                {
+                    ui.colored_label(ui.visuals().error_fg_color, problem.message(locale));
+                }
+                ui.weak(tr(
+                    "Configure all clients first. Project edits clear active leases.",
+                    "Сначала настройте все ПК. Изменения проекта сбрасывают активные аренды.",
+                ));
+            } else {
+                show_ip_config(ui, workspace, id, &mut self.ipv4, locale);
+            }
             if let Some(state) = workspace
                 .topology
                 .link_state(Endpoint { node: id, port: 0 })
             {
                 ui.label(locale.get(link_state_label(state)));
             }
-            ui.weak(tr(
-                "Static IPv4 for this virtual computer. DHCP is not available yet.",
-                "Статический IPv4 виртуального ПК. DHCP пока недоступен.",
-            ));
             return close;
         }
         ui.weak(tr(
@@ -317,9 +363,14 @@ impl ComputerDesktop {
         match args.as_slice() {
             ["help"] => one("ipconfig · ipconfig /all · ping <IPv4> · arp -a"),
             ["ipconfig"] | ["ipconfig", "/all"] => {
-                let configured = project
-                    .host_ipv4(id, false)
-                    .map(|ip| format!("{}/{}", ip.address(), ip.prefix()))
+                let configured = workspace
+                    .dhcp_address(id)
+                    .map(|ip| format!("{}/{} (DHCP)", ip.lease.address, ip.prefix))
+                    .or_else(|| {
+                        project
+                            .host_ipv4(id, false)
+                            .map(|ip| format!("{}/{}", ip.address(), ip.prefix()))
+                    })
                     .unwrap_or_else(|| tr("not configured", "не настроен").into());
                 let mut lines = vec![format!("IPv4: {configured}")];
                 if args.len() == 2 {
@@ -342,7 +393,14 @@ impl ComputerDesktop {
                     ));
                 };
                 self.last_probe = None;
-                match netlab_packet_core::project_echo(project, id, ip) {
+                let result = if let Some((revision, runtime)) = &workspace.dhcp
+                    && *revision == workspace.revision
+                {
+                    runtime.echo(Endpoint { node: id, port: 0 }, ip)
+                } else {
+                    netlab_packet_core::project_echo(project, id, ip)
+                };
+                match result {
                     Ok(report) => {
                         self.last_probe = Some(ProbeSnapshot {
                             revision: workspace.revision,

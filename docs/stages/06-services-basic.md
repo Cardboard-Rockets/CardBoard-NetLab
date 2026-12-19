@@ -90,3 +90,17 @@ invalid endpoints, and keeps earlier files without DHCP settings readable.
 The configured runtime rejects a disabled service or a static client.
 Local gate: 87 tests, Clippy, release build and 202 dependency licenses.
 Native configuration and CNL round-trip through the GUI remain to be checked.
+
+## Checkpoint: native DHCP controls and ephemeral PC leases
+
+Server windows configure or disable the pool; PC IP Configuration selects
+Static or Automatic DHCP and requests an address, reporting the lease or
+a scoped error. With an active lease, the PC prompt reports it in ipconfig
+and uses it in virtual ping. Device settings persist, not runtime leases;
+a workspace edit invalidates that workspace's leases. The current native
+runtime supports up to 64 devices and one pool. Router-side controls and
+on-wire renew/release are not implemented yet.
+Local gate: 89 tests, Clippy, release build and 202 dependency licenses.
+A signed isolated QA app opened the Server 01 window. Native entry,
+PC acquisition and save/reopen still need a hands-on pass after unlock;
+the automated multi-PC runtime, failure and CNL checks passed.

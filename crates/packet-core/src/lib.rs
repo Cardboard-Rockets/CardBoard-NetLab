@@ -681,7 +681,7 @@ impl DhcpExchange<'_> {
 /// Local DHCP service runtime in one immutable topology snapshot. The
 /// project does not store or share these leases, and the OS is not involved.
 pub struct DhcpSession<'a> {
-    project: &'a Project,
+    project: Cow<'a, Project>,
     receiver: Endpoint,
     server: Ipv4Addr,
     pool: dhcp::Pool,
@@ -694,6 +694,14 @@ pub struct DhcpSession<'a> {
 
 impl<'a> DhcpSession<'a> {
     pub fn new(project: &'a Project, receiver: Endpoint, pool: dhcp::Pool) -> Result<Self, Error> {
+        Self::with_project(Cow::Borrowed(project), receiver, pool)
+    }
+
+    fn with_project(
+        project: Cow<'a, Project>,
+        receiver: Endpoint,
+        pool: dhcp::Pool,
+    ) -> Result<Self, Error> {
         let server_node = project.node(receiver.node).ok_or(Error::InvalidBinding)?;
         if !matches!(server_node.profile, Profile::Server | Profile::Router)
             || server_node.profile.ports().get(usize::from(receiver.port)) != Some(&Medium::Copper)
@@ -707,12 +715,13 @@ impl<'a> DhcpSession<'a> {
         if !pool.matches_interface(server.address(), server.prefix()) {
             return Err(Error::InvalidDhcpService);
         }
-        let in_use = project
+        let snapshot = project.as_ref();
+        let in_use = snapshot
             .nodes()
             .flat_map(|(node, profile)| {
-                project.host_ipv4(node, false).into_iter().chain(
+                snapshot.host_ipv4(node, false).into_iter().chain(
                     (0..profile.profile.ports().len()).filter_map(move |port| {
-                        project.interface_ipv4(
+                        snapshot.interface_ipv4(
                             Endpoint {
                                 node,
                                 port: port as u16,
@@ -808,7 +817,7 @@ impl<'a> DhcpSession<'a> {
                 })
             })
             .collect();
-        run_echo(self.project, &hosts, client, destination)
+        run_echo(self.project.as_ref(), &hosts, client, destination)
     }
 
     /// Schedule one same-segment acquisition and retain only an acknowledged
@@ -817,7 +826,7 @@ impl<'a> DhcpSession<'a> {
         if self.require_client_mode && !self.project.dhcp_client(source.node, false) {
             return Err(Error::InvalidDhcpService);
         }
-        let client_mac = dhcp_endpoints(self.project, source, self.receiver)?;
+        let client_mac = dhcp_endpoints(self.project.as_ref(), source, self.receiver)?;
         let exchange = DhcpExchange {
             receiver: self.receiver,
             server: self.server,
@@ -835,7 +844,7 @@ impl<'a> DhcpSession<'a> {
         };
         let frame = exchange.frame(dhcp::Message::Discover);
         let mut lab = empty_lab(
-            Cow::Borrowed(self.project),
+            Cow::Borrowed(self.project.as_ref()),
             source,
             Ipv4Addr::BROADCAST,
             Probe::DhcpExchange,
@@ -864,6 +873,20 @@ impl<'a> DhcpSession<'a> {
             self.acknowledged.insert(source);
         }
         Ok(report)
+    }
+}
+
+impl DhcpSession<'static> {
+    /// Owns the project revision so a desktop can keep a runtime beside its
+    /// editable workspace. Invalidate this runtime when that revision changes.
+    pub fn configured_snapshot(project: Project, receiver: Endpoint) -> Result<Self, Error> {
+        let pool = project
+            .dhcp_pool(receiver, false)
+            .cloned()
+            .ok_or(Error::InvalidDhcpService)?;
+        let mut service = Self::with_project(Cow::Owned(project), receiver, pool)?;
+        service.require_client_mode = true;
+        Ok(service)
     }
 }
 

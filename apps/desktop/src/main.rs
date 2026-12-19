@@ -1,5 +1,6 @@
 mod pc;
 mod recovery;
+mod services;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -603,6 +604,8 @@ struct Workspace {
     selected: Option<NodeId>,
     dirty: bool,
     revision: u64,
+    dhcp: Option<(u64, netlab_packet_core::DhcpSession<'static>)>,
+    transaction: u32,
     undo: VecDeque<Project>,
     redo: VecDeque<Project>,
 }
@@ -618,6 +621,8 @@ impl Workspace {
             selected: None,
             dirty: false,
             revision: 0,
+            dhcp: None,
+            transaction: 0,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
         }
@@ -686,6 +691,7 @@ impl Workspace {
     }
 
     fn record(&mut self, previous: Project) {
+        self.dhcp = None;
         remember(&mut self.undo, previous);
         self.redo.clear();
         self.dirty = true;
@@ -735,6 +741,7 @@ impl Workspace {
         remember(if redo { &mut self.undo } else { &mut self.redo }, previous);
         self.engine = engine;
         self.runtime = runtime;
+        self.dhcp = None;
         self.selected = self
             .selected
             .filter(|&node| self.topology.node(node).is_some());
@@ -1185,6 +1192,7 @@ struct Desktop {
     focus_device_window: Option<NodeId>,
     terminals: BTreeMap<NodeId, DeviceTerminal>,
     computers: BTreeMap<NodeId, pc::ComputerDesktop>,
+    servers: BTreeMap<NodeId, services::ServerDesktop>,
     hostname_drafts: BTreeMap<NodeId, ConfigDraft>,
     interface_drafts: BTreeMap<Endpoint, ConfigDraft>,
     pending_port: Option<Endpoint>,
@@ -1229,6 +1237,7 @@ impl Desktop {
             focus_device_window: None,
             terminals: Default::default(),
             computers: Default::default(),
+            servers: Default::default(),
             hostname_drafts: Default::default(),
             interface_drafts: Default::default(),
             pending_port: None,
@@ -2200,6 +2209,7 @@ impl Desktop {
         self.focus_device_window = None;
         self.terminals.clear();
         self.computers.clear();
+        self.servers.clear();
         self.hostname_drafts.clear();
         self.interface_drafts.clear();
         self.pending_port = None;
@@ -3035,6 +3045,9 @@ impl eframe::App for Desktop {
             computer.sync_console(workspace, id);
             true
         });
+        self.servers
+            .retain(|&id, _| workspace.topology.node(id).is_some());
+        let servers = &mut self.servers;
         let computers = &mut self.computers;
         let focus = self.focus_device_window.take();
         self.device_windows.retain(|&id| {
@@ -3044,11 +3057,12 @@ impl eframe::App for Desktop {
             let name = node.name.clone();
             let supports_cli = matches!(node.profile, Profile::Router | Profile::Switch);
             let is_pc = node.profile == Profile::Computer;
+            let is_server = node.profile == Profile::Server;
             !ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("device", id.get())),
                 egui::ViewportBuilder::default()
                     .with_title(&name)
-                    .with_inner_size(if supports_cli || is_pc {
+                    .with_inner_size(if supports_cli || is_pc || is_server {
                         [550.0, 410.0]
                     } else {
                         [350.0, 220.0]
@@ -3063,6 +3077,13 @@ impl eframe::App for Desktop {
                         ui.label(format!("{} #{}", locale.get(Text::Device), id.get()));
                         if is_pc {
                             close |= computers
+                                .entry(id)
+                                .or_default()
+                                .show(ui, workspace, id, locale);
+                            return;
+                        }
+                        if is_server {
+                            close |= servers
                                 .entry(id)
                                 .or_default()
                                 .show(ui, workspace, id, locale);
