@@ -8,9 +8,12 @@ license.workspace = true
 [dependencies]
 eframe = { version = "=0.33.3", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
 netlab-simulation-core = { path = "../../crates/simulation-core" }
+netlab-topology = { path = "../../crates/topology" }
+netlab-project-format = { path = "../../crates/project-format" }
 
 [lints]
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "=27.0.1", default-features = false, features = ["metal", "wgsl"] }
+rfd = { version = "=0.17.2", default-features = false }

@@ -3,6 +3,8 @@ import json
 import sys
 
 allowed = {
+    "CC0-1.0 OR MIT-0 OR Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
     "(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0",
     "(MIT OR Apache-2.0) AND Unicode-3.0",
     "0BSD OR MIT OR Apache-2.0", "Apache-2.0", "Apache-2.0 AND MIT",

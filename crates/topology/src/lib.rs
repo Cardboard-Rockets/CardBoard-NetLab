@@ -1,7 +1,8 @@
 //! Offline topology commands. IDs are stable and independent from display names.
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct NodeId(u64);
 
 impl NodeId {
@@ -10,24 +11,24 @@ impl NodeId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct LinkId(u64);
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Endpoint {
     pub node: NodeId,
     /// Zero-based index in the profile's ordered port manifest.
     pub port: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Medium {
     Copper,
     Serial,
     Console,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Profile {
     Computer,
     Server,
@@ -66,20 +67,20 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Position {
     pub x: i32,
     pub y: i32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub name: String,
     pub profile: Profile,
     pub position: Position,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Link {
     pub ends: [Endpoint; 2],
     pub medium: Medium,
@@ -97,6 +98,7 @@ pub enum Error {
     WrongCable,
     PortOccupied,
     InvalidConsolePair,
+    InvalidSnapshot,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,7 +153,73 @@ impl Default for Topology {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopologySnapshot {
+    next_node: u64,
+    next_link: u64,
+    nodes: Vec<(NodeId, Node)>,
+    links: Vec<(LinkId, Link)>,
+}
+
+pub const MAX_NODES: usize = 4096;
+pub const MAX_LINKS: usize = 16384;
+
 impl Topology {
+    pub fn snapshot(&self) -> TopologySnapshot {
+        TopologySnapshot {
+            next_node: self.next_node,
+            next_link: self.next_link,
+            nodes: self.nodes().map(|(id, node)| (id, node.clone())).collect(),
+            links: self.links().map(|(id, link)| (id, *link)).collect(),
+        }
+    }
+
+    pub fn restore(snapshot: TopologySnapshot) -> Result<Self, Error> {
+        if snapshot.nodes.len() > MAX_NODES
+            || snapshot.links.len() > MAX_LINKS
+            || snapshot.next_node == 0
+            || snapshot.next_link == 0
+        {
+            return Err(Error::InvalidSnapshot);
+        }
+        let mut topology = Self {
+            next_node: snapshot.next_node,
+            next_link: 1,
+            ..Self::default()
+        };
+        for (id, node) in snapshot.nodes {
+            if id.0 == 0
+                || id.0 >= snapshot.next_node
+                || Self::name(node.name.clone())? != node.name
+                || topology.nodes.insert(id, node).is_some()
+            {
+                return Err(Error::InvalidSnapshot);
+            }
+        }
+        for (id, link) in snapshot.links {
+            if id.0 == 0 || id.0 >= snapshot.next_link || topology.links.contains_key(&id) {
+                return Err(Error::InvalidSnapshot);
+            }
+            topology.next_link = id.0;
+            topology.apply(Command::Connect {
+                a: link.ends[0],
+                b: link.ends[1],
+                cable: Some(link.medium),
+            })?;
+        }
+        topology.next_link = snapshot.next_link;
+        Ok(topology)
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(&id)
+    }
+
+    pub fn is_port_free(&self, endpoint: Endpoint) -> bool {
+        self.port(endpoint).is_ok() && !self.occupied.contains(&endpoint)
+    }
+
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> {
         self.nodes.iter().map(|(&id, node)| (id, node))
     }
@@ -196,6 +264,9 @@ impl Topology {
                 name,
                 position,
             } => {
+                if self.nodes.len() >= MAX_NODES {
+                    return Err(Error::IdExhausted);
+                }
                 let name = Self::name(name)?;
                 let id = NodeId(self.next_node);
                 self.next_node = self.next_node.checked_add(1).ok_or(Error::IdExhausted)?;
@@ -255,6 +326,9 @@ impl Topology {
                 }
                 if self.occupied.contains(&a) || self.occupied.contains(&b) {
                     return Err(Error::PortOccupied);
+                }
+                if self.links.len() >= MAX_LINKS {
+                    return Err(Error::IdExhausted);
                 }
                 let id = LinkId(self.next_link);
                 self.next_link = self.next_link.checked_add(1).ok_or(Error::IdExhausted)?;

@@ -2,6 +2,10 @@ use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Stroke, Vec2};
 use netlab_simulation_core::{Applied, Command, DeviceId, Engine, Limits, Snapshot, Step, Tick};
+use netlab_topology::{
+    Applied as Edit, Command as Change, Endpoint, Medium, NodeId, Position, Profile, Topology,
+};
+use std::path::PathBuf;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -44,6 +48,24 @@ enum Text {
     Workspace,
     Devices,
     AddPc,
+    AddServer,
+    Server,
+    File,
+    Open,
+    Save,
+    SaveAs,
+    New,
+    Discard,
+    Keep,
+    Unsaved,
+    Saved,
+    Opened,
+    FileError,
+    ConnectPort,
+    PickPort,
+    CancelLink,
+    RemoveDevice,
+    Disconnect,
     AddSwitch,
     AddRouter,
     Inspector,
@@ -80,6 +102,30 @@ impl Locale {
         let (en, ru) = match key {
             Workspace => ("Workspace", "Рабочая область"),
             Devices => ("Device catalog", "Каталог устройств"),
+            AddServer => ("Add server", "Добавить сервер"),
+            Server => ("Server", "Сервер"),
+            File => ("File", "Файл"),
+            Open => ("Open…", "Открыть…"),
+            Save => ("Save", "Сохранить"),
+            SaveAs => ("Save as…", "Сохранить как…"),
+            New => ("New project", "Новый проект"),
+            Discard => ("Discard changes", "Не сохранять изменения"),
+            Keep => ("Keep editing", "Продолжить редактирование"),
+            Unsaved => ("Unsaved changes", "Несохранённые изменения"),
+            Saved => ("Project saved", "Проект сохранён"),
+            Opened => ("Project opened", "Проект открыт"),
+            FileError => (
+                "Could not read or write this project.",
+                "Не удалось открыть или сохранить проект.",
+            ),
+            ConnectPort => ("Choose a port to connect", "Выберите порт для соединения"),
+            PickPort => (
+                "Select another device and its port",
+                "Выберите другое устройство и его порт",
+            ),
+            CancelLink => ("Cancel cable", "Отменить соединение"),
+            RemoveDevice => ("Remove device", "Удалить устройство"),
+            Disconnect => ("Disconnect", "Отключить"),
             AddPc => ("Add PC", "Добавить ПК"),
             AddSwitch => ("Add switch", "Добавить коммутатор"),
             AddRouter => ("Add router", "Добавить маршрутизатор"),
@@ -132,6 +178,7 @@ impl Locale {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
     Pc,
+    Server,
     Switch,
     Router,
 }
@@ -140,6 +187,7 @@ impl Kind {
     fn label(self) -> Text {
         match self {
             Self::Pc => Text::Pc,
+            Self::Server => Text::Server,
             Self::Switch => Text::Switch,
             Self::Router => Text::Router,
         }
@@ -147,6 +195,7 @@ impl Kind {
 
     fn color(self) -> Color32 {
         match self {
+            Self::Server => Color32::from_rgb(206, 153, 241),
             Self::Pc => Color32::from_rgb(63, 206, 178),
             Self::Switch => Color32::from_rgb(240, 171, 87),
             Self::Router => Color32::from_rgb(142, 167, 255),
@@ -154,12 +203,33 @@ impl Kind {
     }
 }
 
+impl From<Profile> for Kind {
+    fn from(profile: Profile) -> Self {
+        match profile {
+            Profile::Computer => Kind::Pc,
+            Profile::Server => Kind::Server,
+            Profile::Router => Kind::Router,
+            Profile::Switch => Kind::Switch,
+        }
+    }
+}
+impl Kind {
+    fn profile(self) -> Profile {
+        match self {
+            Self::Pc => Profile::Computer,
+            Self::Server => Profile::Server,
+            Self::Switch => Profile::Switch,
+            Self::Router => Profile::Router,
+        }
+    }
+}
 struct Workspace {
     engine: Engine,
-    icons: BTreeMap<DeviceId, Kind>,
-    selected: Option<DeviceId>,
+    topology: Topology,
+    runtime: BTreeMap<NodeId, DeviceId>,
+    selected: Option<NodeId>,
+    dirty: bool,
 }
-
 impl Workspace {
     fn new() -> Self {
         Self {
@@ -167,29 +237,109 @@ impl Workspace {
                 queue: NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
                 per_tick: NonZeroUsize::new(512).unwrap_or(NonZeroUsize::MIN),
             }),
-            icons: BTreeMap::new(),
+            topology: Topology::default(),
+            runtime: BTreeMap::new(),
             selected: None,
+            dirty: false,
         }
     }
+    fn with_topology(topology: Topology) -> Option<Self> {
+        let mut ws = Self::new();
+        for (id, _) in topology.nodes() {
+            let Ok(Applied::Device(runtime)) = ws.engine.apply(Command::AddDevice) else {
+                return None;
+            };
+            ws.runtime.insert(id, runtime);
+        }
+        ws.topology = topology;
+        Some(ws)
+    }
     fn add(&mut self, kind: Kind) -> bool {
-        if let Ok(Applied::Device(id)) = self.engine.apply(Command::AddDevice) {
-            self.icons.insert(id, kind);
-            self.selected = Some(id);
+        let i = self.topology.nodes().count() as i32;
+        let Ok(Applied::Device(runtime)) = self.engine.apply(Command::AddDevice) else {
+            return false;
+        };
+        let Ok(Edit::NodeAdded(id)) = self.topology.apply(Change::Add {
+            profile: kind.profile(),
+            name: format!("{} {:02}", kind_token(kind), runtime.get()),
+            position: Position {
+                x: 16 + (i % 3) * 142,
+                y: 16 + (i / 3) * 85,
+            },
+        }) else {
+            let _ = self.engine.apply(Command::RemoveDevice(runtime));
+            return false;
+        };
+        self.runtime.insert(id, runtime);
+        self.selected = Some(id);
+        self.dirty = true;
+        true
+    }
+    fn change(&mut self, command: Change) -> bool {
+        if self.topology.apply(command).is_ok() {
+            self.dirty = true;
             true
         } else {
             false
         }
     }
+    fn remove(&mut self, id: NodeId) {
+        if self.change(Change::Remove(id)) {
+            if let Some(runtime) = self.runtime.remove(&id) {
+                let _ = self.engine.apply(Command::RemoveDevice(runtime));
+            }
+            self.selected = None;
+        }
+    }
     fn schedule(&mut self) -> bool {
-        self.selected.is_some_and(|target| {
-            self.engine
-                .apply(Command::Schedule {
-                    target,
-                    delay: Tick(1),
-                    tag: 1,
-                })
-                .is_ok()
-        })
+        self.selected
+            .and_then(|id| self.runtime.get(&id))
+            .is_some_and(|&target| {
+                self.engine
+                    .apply(Command::Schedule {
+                        target,
+                        delay: Tick(1),
+                        tag: 1,
+                    })
+                    .is_ok()
+            })
+    }
+}
+fn kind_token(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Pc => "PC",
+        Kind::Server => "Server",
+        Kind::Router => "Router",
+        Kind::Switch => "Switch",
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FileAction {
+    Open,
+    New,
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+struct DeviceDrag {
+    node: NodeId,
+    origin: Position,
+    pointer: egui::Pos2,
+}
+
+impl DeviceDrag {
+    fn position(self, cursor: egui::Pos2) -> Position {
+        let delta = cursor - self.pointer;
+        let axis = |origin: i32, pixels: f32| {
+            origin
+                .saturating_add(pixels.round() as i32)
+                .clamp(0, 500_000)
+        };
+        Position {
+            x: axis(self.origin.x, delta.x),
+            y: axis(self.origin.y, delta.y),
+        }
     }
 }
 
@@ -200,7 +350,12 @@ struct Desktop {
     dark: bool,
     inspector_left: bool,
     inspector_visible: bool,
-    device_windows: std::collections::BTreeSet<DeviceId>,
+    device_windows: std::collections::BTreeSet<NodeId>,
+    pending_port: Option<Endpoint>,
+    path: Option<PathBuf>,
+    pending_file: Option<FileAction>,
+    drag: Option<DeviceDrag>,
+    allow_close: bool,
     notice: Option<Text>,
 }
 
@@ -215,6 +370,11 @@ impl Desktop {
             inspector_left: false,
             inspector_visible: true,
             device_windows: Default::default(),
+            pending_port: None,
+            path: None,
+            pending_file: None,
+            drag: None,
+            allow_close: false,
             notice: None,
         }
     }
@@ -237,6 +397,7 @@ impl Desktop {
                 ui.add_space(9.0);
                 for (kind, label) in [
                     (Kind::Pc, Text::AddPc),
+                    (Kind::Server, Text::AddServer),
                     (Kind::Switch, Text::AddSwitch),
                     (Kind::Router, Text::AddRouter),
                 ] {
@@ -272,16 +433,80 @@ impl Desktop {
                 ui.heading(tr(Text::Inspector));
                 ui.add_space(9.0);
                 if let Some(id) = self.workspace.selected {
-                    if let Some(&kind) = self.workspace.icons.get(&id) {
+                    if let Some(node) = self.workspace.topology.node(id) {
                         ui.label(
-                            RichText::new(device_name(self.locale, kind, id))
-                                .strong()
-                                .color(kind.color()),
+                            RichText::new(format!(
+                                "{} · {}",
+                                node.name,
+                                tr(Kind::from(node.profile).label())
+                            ))
+                            .strong(),
                         );
-                    }
-                    ui.add_space(6.0);
-                    if ui.button(tr(Text::Separate)).clicked() {
-                        self.device_windows.insert(id);
+                        let profile = node.profile;
+                        ui.add_space(6.0);
+                        if ui.button(tr(Text::Separate)).clicked() {
+                            self.device_windows.insert(id);
+                        }
+                        ui.separator();
+                        ui.label(tr(if self.pending_port.is_some() {
+                            Text::PickPort
+                        } else {
+                            Text::ConnectPort
+                        }));
+                        if self.pending_port.is_some() && ui.button(tr(Text::CancelLink)).clicked()
+                        {
+                            self.pending_port = None;
+                        }
+                        let mut connect = None;
+                        let mut disconnect = None;
+                        for (port, &medium) in profile.ports().iter().enumerate() {
+                            let end = Endpoint {
+                                node: id,
+                                port: port as u16,
+                            };
+                            let label = format!("{medium:?} {}", port + 1);
+                            if self.workspace.topology.is_port_free(end) {
+                                if ui.button(label).clicked() {
+                                    connect = Some(end);
+                                }
+                            } else if let Some((link, _)) = self
+                                .workspace
+                                .topology
+                                .links()
+                                .find(|(_, link)| link.ends.contains(&end))
+                                && ui
+                                    .button(format!("{label} · {}", tr(Text::Disconnect)))
+                                    .clicked()
+                            {
+                                connect = None;
+                                disconnect = Some(link);
+                            }
+                        }
+                        if let Some(link) = disconnect {
+                            self.workspace.change(Change::Disconnect(link));
+                        }
+                        if let Some(end) = connect {
+                            if let Some(a) = self.pending_port {
+                                if self.workspace.change(Change::Connect {
+                                    a,
+                                    b: end,
+                                    cable: None,
+                                }) {
+                                    self.pending_port = None;
+                                    self.notice = None;
+                                } else {
+                                    self.notice = Some(Text::QueueError);
+                                }
+                            } else {
+                                self.pending_port = Some(end);
+                            }
+                        }
+                        if ui.button(tr(Text::RemoveDevice)).clicked() {
+                            if self.pending_port.is_some_and(|end| end.node == id) {
+                                self.pending_port = None;
+                            }
+                            self.workspace.remove(id);
+                        }
                     }
                 } else {
                     ui.label(tr(Text::NoSelection));
@@ -298,6 +523,75 @@ impl Desktop {
             });
     }
 
+    fn file_action(&mut self, action: FileAction) {
+        if self.workspace.dirty {
+            self.pending_file = Some(action);
+        } else {
+            self.apply_file_action(action);
+        }
+    }
+
+    fn apply_file_action(&mut self, action: FileAction) {
+        let (ws, path) = match action {
+            FileAction::Quit => {
+                self.allow_close = true;
+                return;
+            }
+            FileAction::New => (Workspace::new(), None),
+            FileAction::Open => {
+                let Some(path) = open_dialog() else {
+                    return;
+                };
+                let result = netlab_project_format::open(&path);
+                match result.ok().and_then(Workspace::with_topology) {
+                    Some(ws) => (ws, Some(path)),
+                    None => {
+                        self.notice = Some(Text::FileError);
+                        return;
+                    }
+                }
+            }
+        };
+        self.workspace = ws;
+        self.drag = None;
+        self.path = path;
+        self.device_windows.clear();
+        self.pending_port = None;
+        self.notice = self.path.as_ref().map(|_| Text::Opened);
+    }
+
+    fn save(&mut self, choose_path: bool) {
+        let path = if choose_path || self.path.is_none() {
+            let Some(mut path) = save_dialog() else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("cnl");
+            }
+            if !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cnl"))
+            {
+                self.notice = Some(Text::FileError);
+                return;
+            }
+            path
+        } else if let Some(path) = &self.path {
+            path.clone()
+        } else {
+            return;
+        };
+        match netlab_project_format::save(&path, &self.workspace.topology) {
+            Ok(()) => {
+                self.workspace.dirty = false;
+                self.path = Some(path);
+                self.notice = Some(Text::Saved);
+            }
+            Err(_) => self.notice = Some(Text::FileError),
+        }
+    }
+
     fn canvas(&mut self, ctx: &Context) {
         let tr = |key| self.locale.get(key);
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -310,32 +604,137 @@ impl Desktop {
                 .fill(scene)
                 .inner_margin(8)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
+                    let mut move_to = None;
+                    egui::ScrollArea::both()
                         .id_salt("canvas")
+                        .scroll_source(
+                            egui::scroll_area::ScrollSource::SCROLL_BAR
+                                | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+                        )
                         .show(ui, |ui| {
-                            let width = ui.available_width();
-                            let columns = ((width / 138.0) as usize).max(1);
-                            let height = ui.available_height().max(110.0).max(
-                                self.workspace.icons.len().div_ceil(columns) as f32 * 80.0 + 26.0,
+                            let mut nodes = self.workspace.topology.nodes().peekable();
+                            let empty = nodes.peek().is_none();
+                            let extents = self.workspace.topology.nodes().fold(
+                                (0, 0, 0, 0),
+                                |(min_x, min_y, max_x, max_y), (_, node)| {
+                                    (
+                                        min_x.min(node.position.x),
+                                        min_y.min(node.position.y),
+                                        max_x.max(node.position.x),
+                                        max_y.max(node.position.y),
+                                    )
+                                },
                             );
+                            let (min_x, min_y, max_x, max_y) = extents;
+                            let width = ui
+                                .available_width()
+                                .max((max_x as f32 - min_x as f32) + 154.0);
+                            let height = ui
+                                .available_height()
+                                .max((max_y as f32 - min_y as f32) + 76.0);
                             let (response, painter) =
                                 ui.allocate_painter(Vec2::new(width, height), Sense::hover());
                             let rect = response.rect;
-                            // Work is limited to the visible portion of the scroll area.
                             let clipped = rect.intersect(painter.clip_rect());
-                            let start_row = ((clipped.top() - rect.top()) / 22.0).floor() as usize;
-                            for row in
-                                start_row..=((clipped.bottom() - rect.top()) / 22.0).ceil() as usize
-                            {
-                                for col in 0..=(width / 22.0) as usize {
+                            if !clipped.is_positive() {
+                                return;
+                            }
+                            let to_screen = |p: Position| {
+                                rect.min
+                                    + egui::vec2(
+                                        p.x as f32 - min_x as f32,
+                                        p.y as f32 - min_y as f32,
+                                    )
+                            };
+                            if self.pending_file.is_none() {
+                                let events = ui.input(|input| input.events.clone());
+                                for event in events {
+                                    match event {
+                                        egui::Event::PointerButton {
+                                            pos,
+                                            button: egui::PointerButton::Primary,
+                                            pressed: true,
+                                            ..
+                                        } if clipped.contains(pos)
+                                            && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()) =>
+                                        {
+                                            self.drag = self
+                                                .workspace
+                                                .topology
+                                                .nodes()
+                                                .filter(|(_, node)| {
+                                                    egui::Rect::from_min_size(
+                                                        to_screen(node.position),
+                                                        egui::vec2(122.0, 54.0),
+                                                    )
+                                                    .contains(pos)
+                                                })
+                                                .last()
+                                                .map(|(node, data)| DeviceDrag {
+                                                    node,
+                                                    origin: data.position,
+                                                    pointer: pos,
+                                                });
+                                            if let Some(drag) = self.drag {
+                                                self.workspace.selected = Some(drag.node);
+                                            }
+                                        }
+                                        egui::Event::PointerButton {
+                                            pos,
+                                            button: egui::PointerButton::Primary,
+                                            pressed: false,
+                                            ..
+                                        } => {
+                                            if let Some(drag) = self.drag.take()
+                                                && (drag.pointer.distance(pos) >= 4.0
+                                                    || self
+                                                        .workspace
+                                                        .topology
+                                                        .node(drag.node)
+                                                        .is_some_and(|node| {
+                                                            node.position != drag.origin
+                                                        }))
+                                            {
+                                                move_to = Some((drag.node, drag.position(pos)));
+                                            }
+                                        }
+                                        egui::Event::PointerMoved(pos) => {
+                                            if let Some(drag) = self.drag
+                                                && (drag.pointer.distance(pos) >= 4.0
+                                                    || self
+                                                        .workspace
+                                                        .topology
+                                                        .node(drag.node)
+                                                        .is_some_and(|node| {
+                                                            node.position != drag.origin
+                                                        }))
+                                            {
+                                                move_to = Some((drag.node, drag.position(pos)));
+                                            }
+                                        }
+                                        egui::Event::PointerGone
+                                        | egui::Event::WindowFocused(false) => {
+                                            self.drag = None;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            } else {
+                                self.drag = None;
+                            }
+                            let grid_start =
+                                rect.min + ((clipped.min - rect.min) / 22.0).ceil() * 22.0;
+                            for row in 0..=(clipped.height() / 22.0) as usize {
+                                for col in 0..=(clipped.width() / 22.0) as usize {
                                     painter.circle_filled(
-                                        rect.min + egui::vec2(col as f32 * 22.0, row as f32 * 22.0),
+                                        grid_start
+                                            + egui::vec2(col as f32 * 22.0, row as f32 * 22.0),
                                         0.8,
                                         grid.gamma_multiply(0.55),
                                     );
                                 }
                             }
-                            if self.workspace.icons.is_empty() {
+                            if empty {
                                 painter.text(
                                     clipped.center(),
                                     Align2::CENTER_CENTER,
@@ -344,15 +743,32 @@ impl Desktop {
                                     ui.visuals().text_color(),
                                 );
                             }
-                            for (i, (&id, &kind)) in self.workspace.icons.iter().enumerate() {
-                                let corner = rect.min
-                                    + egui::vec2(
-                                        12.0 + (i % columns) as f32 * 136.0,
-                                        16.0 + (i / columns) as f32 * 80.0,
+                            for (_, link) in self.workspace.topology.links() {
+                                let [a, b] = link.ends;
+                                if let (Some(a), Some(b)) = (
+                                    self.workspace.topology.node(a.node),
+                                    self.workspace.topology.node(b.node),
+                                ) {
+                                    let offset = egui::vec2(61.0, 27.0);
+                                    let color = match link.medium {
+                                        Medium::Copper => Color32::from_rgb(58, 158, 133),
+                                        Medium::Serial => Color32::from_rgb(191, 131, 56),
+                                        Medium::Console => Color32::from_rgb(117, 128, 194),
+                                    };
+                                    painter.line_segment(
+                                        [
+                                            to_screen(a.position) + offset,
+                                            to_screen(b.position) + offset,
+                                        ],
+                                        Stroke::new(2.0_f32, color),
                                     );
+                                }
+                            }
+                            for (id, node) in nodes {
+                                let kind = Kind::from(node.profile);
                                 let card = egui::Rect::from_min_size(
-                                    corner,
-                                    egui::vec2(122.0_f32.min(width - 14.0).max(1.0), 54.0),
+                                    to_screen(node.position),
+                                    egui::vec2(122.0, 54.0),
                                 );
                                 if !card.intersects(clipped) {
                                     continue;
@@ -360,10 +776,9 @@ impl Desktop {
                                 let tile = ui.interact(
                                     card,
                                     ui.id().with(("device", id.get())),
-                                    Sense::click(),
+                                    Sense::click_and_drag(),
                                 );
-                                let label = device_name(self.locale, kind, id);
-                                if tile.clicked() {
+                                if tile.clicked() || tile.drag_started() {
                                     self.workspace.selected = Some(id);
                                 }
                                 if tile.double_clicked() {
@@ -389,22 +804,50 @@ impl Desktop {
                                     2.5,
                                     kind.color(),
                                 );
-                                painter.text(
+                                painter.with_clip_rect(card.shrink(5.0)).text(
                                     card.center() + egui::vec2(4.0, 0.0),
                                     Align2::CENTER_CENTER,
-                                    label,
+                                    &node.name,
                                     FontId::proportional(11.0),
                                     ui.visuals().text_color(),
                                 );
                             }
                         });
+                    if let Some((node, position)) = move_to
+                        && self
+                            .workspace
+                            .topology
+                            .node(node)
+                            .is_some_and(|old| old.position != position)
+                    {
+                        self.workspace.change(Change::Move { node, position });
+                    }
                 });
         });
     }
 }
 
-fn device_name(locale: Locale, kind: Kind, id: DeviceId) -> String {
-    format!("{} {:02}", locale.get(kind.label()), id.get())
+#[cfg(target_os = "macos")]
+fn open_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("CardBoard NetLab", &["cnl"])
+        .pick_file()
+}
+#[cfg(not(target_os = "macos"))]
+fn open_dialog() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn save_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("CardBoard NetLab", &["cnl"])
+        .set_file_name("project.cnl")
+        .save_file()
+}
+#[cfg(not(target_os = "macos"))]
+fn save_dialog() -> Option<PathBuf> {
+    None
 }
 
 fn state_text(locale: Locale, state: Snapshot) -> String {
@@ -421,6 +864,17 @@ fn state_text(locale: Locale, state: Snapshot) -> String {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.workspace.dirty
+            && !self.allow_close
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_file = Some(FileAction::Quit);
+        }
+
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+            self.save(false);
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F6)) {
             self.step();
         }
@@ -429,6 +883,24 @@ impl eframe::App for Desktop {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("NETLAB").strong().size(22.0));
                 ui.separator();
+                ui.menu_button(self.locale.get(Text::File), |ui| {
+                    if ui.button(self.locale.get(Text::New)).clicked() {
+                        ui.close();
+                        self.file_action(FileAction::New);
+                    }
+                    if ui.button(self.locale.get(Text::Open)).clicked() {
+                        ui.close();
+                        self.file_action(FileAction::Open);
+                    }
+                    if ui.button(self.locale.get(Text::Save)).clicked() {
+                        ui.close();
+                        self.save(false);
+                    }
+                    if ui.button(self.locale.get(Text::SaveAs)).clicked() {
+                        ui.close();
+                        self.save(true);
+                    }
+                });
                 ui.menu_button(self.locale.get(Text::Language), |ui| {
                     if ui
                         .selectable_label(self.locale == Locale::En, "English")
@@ -505,11 +977,29 @@ impl eframe::App for Desktop {
         self.inspector(ctx);
         self.canvas(ctx);
         let locale = self.locale;
+        if let Some(action) = self.pending_file {
+            egui::Window::new(locale.get(Text::Unsaved))
+                .id(egui::Id::new("discard-project"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if ui.button(locale.get(Text::Keep)).clicked() {
+                        self.pending_file = None;
+                    }
+                    if ui.button(locale.get(Text::Discard)).clicked() {
+                        self.pending_file = None;
+                        self.apply_file_action(action);
+                    }
+                });
+        }
+        if self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.device_windows.retain(|&id| {
-            let Some(&kind) = self.workspace.icons.get(&id) else {
+            let Some(node) = self.workspace.topology.node(id) else {
                 return false;
             };
-            let name = device_name(locale, kind, id);
+            let name = node.name.clone();
             !ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("device", id.get())),
                 egui::ViewportBuilder::default()
@@ -561,8 +1051,9 @@ mod tests {
         let mut ws = Workspace::new();
         assert!(ws.add(Kind::Switch));
         let id = ws.selected.unwrap();
-        assert_eq!(device_name(Locale::En, Kind::Switch, id), "Switch 01");
-        assert_eq!(device_name(Locale::Ru, Kind::Switch, id), "Коммутатор 01");
+        assert_eq!(Locale::En.get(Kind::Switch.label()), "Switch");
+        assert_eq!(Locale::Ru.get(Kind::Switch.label()), "Коммутатор");
+        assert_eq!(ws.topology.node(id).unwrap().name, "Switch 01");
         assert_eq!(ws.selected, Some(id));
     }
 }

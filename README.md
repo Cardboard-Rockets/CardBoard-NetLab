@@ -1,6 +1,6 @@
 # CardBoard NetLab
 
-An offline network simulator in development by CardBoard Rockets. The current headless milestone is a deterministic timer engine, not yet a runnable network laboratory.
+An offline network simulator in development by CardBoard Rockets. The current prototype includes a deterministic timer engine and a native topology editor. Packet protocols are not implemented yet.
 
 ```sh
 cargo run --locked --offline -p netlab -- demo 42
@@ -19,7 +19,7 @@ sh scripts/package-dev-macos.sh
 open 'target/local-ui/CardBoard NetLab.app'
 ```
 
-The development app uses Metal and works offline once dependencies are downloaded. Add devices from the catalog, select them to inspect, or double-click to open separate windows. Queue a sample timer and use Step or F6; no network protocols or project storage are provided by this prototype. Change the UI language from Language / Язык without restarting.
+The development app uses Metal and works offline once dependencies are downloaded. Add devices from the catalog, select them to inspect, or double-click to open separate windows. Select a free port in the inspector, then select another device and compatible free port to connect them. Select an occupied port to disconnect it. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from Language / Язык without restarting.
 
 ## License
 
