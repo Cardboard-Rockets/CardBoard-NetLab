@@ -164,3 +164,13 @@ directory; Automatic mode survived, no lease survived, and after
 requesting it again the A lookup returned the saved record. Disabled DNS
 timeout remains covered by the automated desktop test. No Cisco state was
 changed. This is native smoke, not LAB-03 completion (HTTP still pending).
+
+## Router DHCP groundwork: exact subnet bounds
+
+The router-style subnet builder derives every usable address from the
+exact network and prefix, applies existing reservations/exclusions, and
+rejects host bits or subnets beyond 4096 slots rather than silently
+truncating. The LAB-04 /24 exclusion .1–.9 produces .10–.14 as the first
+five eligible addresses. This is pool construction only, not the Router
+CLI, a lease exchange, or LAB-04 acceptance. Full local gate: 96 tests,
+Clippy, release build and 202 dependency licenses.

@@ -90,6 +90,39 @@ impl Pool {
         })
     }
 
+    /// Convert a router's exact subnet to a pool of all its usable host
+    /// positions. Subnets over the existing slot cap are rejected, not
+    /// silently truncated. Runtime will still honor exclusions/reservations.
+    pub fn for_subnet(
+        network: Ipv4Addr,
+        prefix: u8,
+        gateway: Option<Ipv4Addr>,
+        dns: Option<Ipv4Addr>,
+        exclusions: &[RangeInclusive<Ipv4Addr>],
+    ) -> Result<Self, PoolError> {
+        if !(1..=30).contains(&prefix) {
+            return Err(PoolError::InvalidPrefix);
+        }
+        let host_bits = u32::MAX >> prefix;
+        let base = u32::from(network);
+        if base & host_bits != 0 {
+            return Err(PoolError::InvalidStart);
+        }
+        Self::new(
+            Ipv4Addr::from(base + 1),
+            prefix,
+            host_bits - 1,
+            gateway,
+            dns,
+            exclusions,
+        )
+    }
+
+    pub fn network(&self) -> Ipv4Addr {
+        let mask = u32::MAX << (32 - self.prefix);
+        Ipv4Addr::from(self.first & mask)
+    }
+
     pub fn start(&self) -> Ipv4Addr {
         Ipv4Addr::from(self.first)
     }
@@ -187,5 +220,45 @@ impl From<Pool> for PoolSettings {
                 .map(|range| (*range.start(), *range.end()))
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_subnet_uses_all_usable_positions_without_truncating() {
+        let ip = |last| Ipv4Addr::new(10, 10, 0, last);
+        let excluded = ip(1)..=ip(9);
+        let pool = Pool::for_subnet(
+            ip(0),
+            24,
+            Some(ip(1)),
+            Some(ip(2)),
+            std::slice::from_ref(&excluded),
+        )
+        .unwrap();
+        assert_eq!(pool.network(), ip(0));
+        assert_eq!(pool.slots(), 254);
+        assert_eq!(
+            pool.offers().take(5).collect::<Vec<_>>(),
+            [ip(10), ip(11), ip(12), ip(13), ip(14)]
+        );
+        assert_eq!(pool.offers().last(), Some(ip(254)));
+        assert_eq!(
+            Pool::for_subnet(ip(1), 24, None, None, &[]),
+            Err(PoolError::InvalidStart)
+        );
+        assert_eq!(
+            Pool::for_subnet(ip(0), 19, None, None, &[]),
+            Err(PoolError::InvalidSize)
+        );
+        assert_eq!(
+            Pool::for_subnet(ip(0), 20, None, None, &[])
+                .unwrap()
+                .slots(),
+            4094
+        );
     }
 }
