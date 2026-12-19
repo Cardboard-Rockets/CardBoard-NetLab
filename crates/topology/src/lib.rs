@@ -1,8 +1,10 @@
 //! Offline topology commands. IDs are stable and independent from display names.
 mod dhcp;
+mod dhcp_router;
 mod dns;
 mod project;
 pub use dhcp::{Pool as DhcpPool, PoolError as DhcpPoolError};
+pub use dhcp_router::{RouterDhcp, RouterDhcpError, RouterSubnet};
 pub use dns::{Config as DnsConfig, Name as DnsName, Record as DnsRecord, Zone as DnsZone};
 pub use project::{
     COPPER_SPEEDS, ConfigurationSnapshot, CopperSettings, Duplex, HostIpv4, LinkState, Project,

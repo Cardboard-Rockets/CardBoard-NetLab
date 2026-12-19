@@ -174,3 +174,13 @@ truncating. The LAB-04 /24 exclusion .1–.9 produces .10–.14 as the first
 five eligible addresses. This is pool construction only, not the Router
 CLI, a lease exchange, or LAB-04 acceptance. Full local gate: 96 tests,
 Clippy, release build and 202 dependency licenses.
+
+## Router DHCP groundwork: named subnets and global exclusions
+
+The topology model accepts bounded named subnet settings and global
+excluded address ranges. It rejects overlapping named subnets without
+mutating prior configuration; a range crossing subnets is clipped to the
+usable addresses of the connected subnet. A mismatched interface prefix
+does not get a pool. This is still a standalone model: project persistence,
+CLI mode, binding and the five-client packet lab are pending.
+Full local gate: 97 tests, Clippy, release build and 202 dependency licenses.
