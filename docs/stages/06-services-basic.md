@@ -278,3 +278,22 @@ no duplicate listener callback. One request and one response are each
 bounded by one segment (1460 bytes before interface-specific MTU checks).
 No OS networking, simultaneous streams, TCP options, reassembly,
 window scaling, congestion control or HTTP UI in this checkpoint.
+
+## Virtual HTTP and LAB-03 desktop controls
+
+Server → HTTP toggles port 80, edits eight bounded UTF-8 virtual files
+(.html/.htm/.txt, 1200 bytes each), and stores them in the project archive.
+The root path displays /index.html. On a PC, choose Web Browser and enter
+http://lab.test (or the virtual server IPv4). Go requests the typed address;
+Reload requests the previous valid address again. DNS uses only the resolver
+from the virtual lease, while a literal IPv4 bypasses DNS. Ping now follows
+that same resolver for names. Editing only HTTP or DNS data updates the running
+service snapshot without dropping the client's active lease; topology/IP/DHCP
+edits still reset the runtime.
+
+The request and response travel over the virtual TCP engine. The client
+distinguishes NXDOMAIN, DNS timeout, unreachable IPv4, TCP refusal and HTTP
+404. HTML is shown as native headings and text only. No external resources,
+navigation from page content, scripts or host networking are enabled.
+The wire subset uses origin-form and fixed-length bodies
+([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html)).

@@ -11,6 +11,7 @@ const HISTORY: usize = 80;
 #[derive(Default)]
 pub(crate) struct ComputerDesktop {
     tab: Tab,
+    browser: crate::web::Browser,
     console: Option<ConsoleSession>,
     console_revision: u64,
     ipv4: ConfigDraft,
@@ -26,6 +27,7 @@ enum Tab {
     Ip,
     Prompt,
     Console,
+    Browser,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,9 +214,14 @@ impl ComputerDesktop {
                 tr("Command Prompt", "Командная строка"),
             );
             ui.selectable_value(&mut self.tab, Tab::Console, tr("Console", "Консоль"));
+            ui.selectable_value(&mut self.tab, Tab::Browser, tr("Web Browser", "Браузер"));
             close = ui.button(locale.get(Text::Close)).clicked();
         });
         ui.separator();
+        if self.tab == Tab::Browser {
+            self.browser.show(ui, workspace, id, locale);
+            return close;
+        }
         if self.tab == Tab::Console {
             self.console_ui(ui, workspace, id, locale);
             return close;
@@ -362,7 +369,7 @@ impl ComputerDesktop {
         let args: Vec<_> = lower.split_ascii_whitespace().collect();
         match args.as_slice() {
             ["help"] => one(
-                "ipconfig · ipconfig /all · ipconfig /renew · ipconfig /release · ping <IPv4> · arp -a · nslookup <hostname>",
+                "ipconfig · ipconfig /all · ipconfig /renew · ipconfig /release · ping <IPv4|hostname> · arp -a · nslookup <hostname>",
             ),
             ["ipconfig", mode @ ("/renew" | "/release")] => {
                 if !project.dhcp_client(id, false) {
@@ -417,13 +424,43 @@ impl ComputerDesktop {
                 lines
             }
             ["ping", target] => {
-                let Ok(ip) = target.parse::<Ipv4Addr>() else {
-                    return one(tr(
-                        "Use a literal virtual IPv4 address: ping <IPv4>.",
-                        "Укажите IPv4 виртуального устройства: ping <IPv4>.",
-                    ));
-                };
+                use netlab_packet_core::dns::{Error, Name, Outcome};
                 self.last_probe = None;
+                let ip = match target.parse::<Ipv4Addr>() {
+                    Ok(ip) => ip,
+                    Err(_) => {
+                        let Some(name) = Name::parse(target) else {
+                            return one(tr(
+                                "Invalid IPv4 address or hostname.",
+                                "Некорректный IPv4 или имя узла.",
+                            ));
+                        };
+                        match workspace.lookup_dns(id, &name) {
+                            Ok(Outcome::Address(record)) => record.address,
+                            Ok(Outcome::NxDomain) => {
+                                return vec![format!("NXDOMAIN: {}", name.as_str())];
+                            }
+                            Ok(Outcome::Timeout) => {
+                                return one(tr(
+                                    "Virtual DNS request timed out.",
+                                    "Время ожидания виртуального DNS истекло.",
+                                ));
+                            }
+                            Err(Error::NoLease | Error::NoDnsOption) => {
+                                return one(tr(
+                                    "Acquire a DHCP address with a DNS server first.",
+                                    "Сначала получите адрес с DNS-сервером через DHCP.",
+                                ));
+                            }
+                            Err(_) => {
+                                return one(tr(
+                                    "Virtual DNS is unavailable.",
+                                    "Виртуальный DNS недоступен.",
+                                ));
+                            }
+                        }
+                    }
+                };
                 let result = if let Some((revision, runtime)) = &workspace.dhcp
                     && *revision == workspace.revision
                 {
@@ -643,6 +680,10 @@ mod tests {
             view.command(&mut ws, pc, "nslookup LAB.example.", Locale::En),
             ["lab.example: 192.168.10.2 · TTL 30"]
         );
+        assert!(
+            view.command(&mut ws, pc, "ping lab.example", Locale::En)[0]
+                .starts_with("Reply from 192.168.10.2")
+        );
         assert_eq!(
             view.command(&mut ws, pc, "nslookup unknown.example", Locale::En),
             ["NXDOMAIN: unknown.example"]
@@ -744,7 +785,7 @@ mod tests {
         assert_eq!(workspace.undo.len(), history_before);
         assert!(
             pc.command(&mut workspace, a, "ping example.com", Locale::En)[0]
-                .starts_with("Use a literal")
+                .starts_with("Acquire a DHCP")
         );
         assert!(
             pc.command(&mut workspace, a, "nslookup example.com", Locale::En)[0]

@@ -1,6 +1,7 @@
 mod pc;
 mod recovery;
 mod services;
+mod web;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -696,6 +697,10 @@ impl Workspace {
 
     fn record(&mut self, previous: Project) {
         self.dhcp = None;
+        self.record_history(previous);
+    }
+
+    fn record_history(&mut self, previous: Project) {
         remember(&mut self.undo, previous);
         self.redo.clear();
         self.dirty = true;

@@ -935,6 +935,15 @@ impl<'a> DhcpSession<'a> {
         )
     }
 
+    /// Change DNS records or enable state, but not the DNS address supplied by DHCP.
+    pub fn refresh_dns_config(
+        &mut self,
+        node: netlab_topology::NodeId,
+        config: Option<netlab_topology::DnsConfig>,
+    ) -> Result<(), netlab_topology::Error> {
+        self.project.to_mut().set_running_dns_config(node, config)
+    }
+
     fn leased_hosts(&self) -> Vec<Host> {
         self.project
             .nodes()

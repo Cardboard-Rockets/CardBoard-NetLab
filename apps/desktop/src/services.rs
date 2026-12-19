@@ -82,12 +82,21 @@ impl Workspace {
         let previous = self.topology.clone();
         if self
             .topology
-            .set_running_dns_config(id, Some(config))
+            .set_running_dns_config(id, Some(config.clone()))
             .is_err()
         {
             return false;
         }
-        self.record_if_changed(previous);
+        if previous != self.topology {
+            self.record_history(previous);
+            if let Some((revision, runtime)) = &mut self.dhcp {
+                if runtime.refresh_dns_config(id, Some(config)).is_ok() {
+                    *revision = self.revision;
+                } else {
+                    self.dhcp = None;
+                }
+            }
+        }
         true
     }
 
@@ -171,6 +180,14 @@ impl Workspace {
     }
 }
 
+#[derive(Default, Eq, PartialEq)]
+enum ServerTab {
+    #[default]
+    Dhcp,
+    Dns,
+    Http,
+}
+
 #[derive(Default)]
 pub(crate) struct ServerDesktop {
     ipv4: ConfigDraft,
@@ -182,7 +199,8 @@ pub(crate) struct ServerDesktop {
     dns: String,
     exclusions: String,
     invalid: bool,
-    dns_tab: bool,
+    tab: ServerTab,
+    site: crate::web::SiteEditor,
     dns_name: String,
     dns_address: String,
     dns_ttl: String,
@@ -212,11 +230,16 @@ impl ServerDesktop {
         ui.separator();
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.dns_tab, false, "DHCP");
-            ui.selectable_value(&mut self.dns_tab, true, "DNS");
+            ui.selectable_value(&mut self.tab, ServerTab::Dhcp, "DHCP");
+            ui.selectable_value(&mut self.tab, ServerTab::Dns, "DNS");
+            ui.selectable_value(&mut self.tab, ServerTab::Http, "HTTP");
             close = ui.button(locale.get(Text::Close)).clicked();
         });
-        if self.dns_tab {
+        if self.tab == ServerTab::Http {
+            self.site.show(ui, workspace, id, locale);
+            return close;
+        }
+        if self.tab == ServerTab::Dns {
             self.show_dns(ui, workspace, id, locale);
             return close;
         }
