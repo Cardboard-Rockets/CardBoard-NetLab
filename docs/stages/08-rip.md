@@ -1,0 +1,14 @@
+# Stage 08 — Virtual RIPv2
+
+Base: Stage 07, 29e88f0. Scope: REQ-17/22/23/42, TEST-RIP-01/02 and
+LAB-06A/B/C/D/E. No external socket APIs, host addresses, host shell or
+non-virtual network activity. Copper forwarding is the tested Stage 07 base.
+
+Initial checkpoint: RIPv2 response codec and bounded per-router distance vector,
+with hop saturation, 180-second expiration, 120-second garbage collection and
+poison reverse. Source: [RFC 2453](https://www.rfc-editor.org/rfc/rfc2453.html),
+sections 3.4, 3.8, 3.9.2, 3.10 and 4. Still to connect: interface
+configuration, real virtual UDP delivery, periodic/triggered scheduler,
+learned routes driving forwarding, GUI/CLI and the original lab variants.
+The codec deliberately excludes RIP-1, authentication and address families
+other than IPv4; request messages are not implemented yet.

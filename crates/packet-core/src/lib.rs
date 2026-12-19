@@ -4,6 +4,7 @@
 pub mod dhcp;
 pub mod dns;
 pub mod http;
+pub mod rip;
 mod routing;
 pub use routing::{TraceHop, TraceOutcome, project_trace_route};
 pub mod serial;
