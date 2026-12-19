@@ -7,9 +7,9 @@ cargo run --locked --offline -p netlab -- demo 42
 sh scripts/verify-foundation.sh
 ```
 
-The demo prints its event trace and final counters. Repeating the same seed produces the same output. It does not open network sockets or change host networking. The current fixture uses the seed to offset virtual time; no packet protocols are implemented yet.
+The demo prints its event trace and final counters. Repeating the same seed produces the same output. It does not open network sockets or change host networking. The timer fixture uses the seed to offset virtual time; it is separate from the packet lab.
 
-The synthetic packet lab is standalone and does not change the open project:
+The synthetic packet lab is standalone and does not change the open project. Open **Ping lab** in the desktop app or run:
 
 ```sh
 cargo run --locked --offline -p netlab -- lab-echo

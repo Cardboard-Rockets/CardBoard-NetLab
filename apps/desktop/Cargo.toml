@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+netlab-packet-core = { path = "../../crates/packet-core" }
 eframe = { version = "=0.33.3", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
 netlab-simulation-core = { path = "../../crates/simulation-core" }
 netlab-topology = { path = "../../crates/topology" }

@@ -51,6 +51,21 @@ enum Locale {
 
 #[derive(Clone, Copy)]
 enum Text {
+    EchoLab,
+    EchoReady,
+    EchoBlocked,
+    EchoIntro,
+    EchoUnrun,
+    EchoSuccess,
+    EchoNoReply,
+    EchoError,
+    TraceSent,
+    TraceReceived,
+    TraceLearned,
+    TraceDropped,
+    TraceDone,
+    TraceTruncated,
+
     Workspace,
     Devices,
     AddPc,
@@ -132,6 +147,36 @@ impl Locale {
     fn get(self, key: Text) -> &'static str {
         use Text::*;
         let (en, ru) = match key {
+            EchoLab => ("Ping lab", "Лаборатория ping"),
+            EchoReady => ("Run ping", "Запустить ping"),
+            EchoBlocked => (
+                "Run with disabled destination port",
+                "Запустить с отключённым портом назначения",
+            ),
+            EchoIntro => (
+                "Isolated example: PC → Switch → PC. The open project is not changed.",
+                "Изолированный пример: ПК → коммутатор → ПК. Открытый проект не меняется.",
+            ),
+            EchoUnrun => (
+                "Run an example to see the events.",
+                "Запустите пример, чтобы увидеть события.",
+            ),
+            EchoSuccess => (
+                "Echo reply received; virtual ticks",
+                "Ответ получен; виртуальные такты",
+            ),
+            EchoNoReply => ("No echo reply", "Ответ не получен"),
+            EchoError => (
+                "Could not start the lab",
+                "Не удалось запустить лабораторию",
+            ),
+            TraceSent => ("sent", "отправлено"),
+            TraceReceived => ("received", "получено"),
+            TraceLearned => ("switch learned MAC", "коммутатор запомнил MAC"),
+            TraceDropped => ("dropped", "отброшено"),
+            TraceDone => ("completed", "завершено"),
+            TraceTruncated => ("Trace limit reached", "Достигнут предел трассы"),
+
             Workspace => ("Workspace", "Рабочая область"),
             Devices => ("Device catalog", "Каталог устройств"),
             AddServer => ("Add server", "Добавить сервер"),
@@ -533,6 +578,8 @@ struct Desktop {
     pending_port: Option<Endpoint>,
     selected_cable: Option<LinkId>,
     rename: Option<(NodeId, String)>,
+    lab_open: bool,
+    lab_report: Option<Result<netlab_packet_core::EchoReport, netlab_packet_core::Error>>,
     path: Option<PathBuf>,
     migrated_source: Option<PathBuf>,
     pending_file: Option<FileAction>,
@@ -557,6 +604,8 @@ impl Desktop {
             pending_port: None,
             selected_cable: None,
             rename: None,
+            lab_open: false,
+            lab_report: None,
             path: None,
             migrated_source: None,
             pending_file: None,
@@ -611,6 +660,53 @@ impl Desktop {
                         self.notice = (!self.workspace.add(kind)).then_some(Text::QueueError);
                     }
                     ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn ping_lab(&mut self, ctx: &Context) {
+        if !self.lab_open {
+            return;
+        }
+        let tr = |key| self.locale.get(key);
+        egui::Window::new(tr(Text::EchoLab))
+            .id(egui::Id::new("isolated-ping-lab"))
+            .open(&mut self.lab_open)
+            .collapsible(false)
+            .default_width(510.0)
+            .show(ctx, |ui| {
+                ui.label(tr(Text::EchoIntro));
+                if ui.button(tr(Text::EchoReady)).clicked() {
+                    self.lab_report = Some(netlab_packet_core::training_echo(false));
+                }
+                if ui.button(tr(Text::EchoBlocked)).clicked() {
+                    self.lab_report = Some(netlab_packet_core::training_echo(true));
+                }
+                ui.separator();
+                match &self.lab_report {
+                    None => {
+                        ui.label(tr(Text::EchoUnrun));
+                    }
+                    Some(Err(_)) => {
+                        ui.label(tr(Text::EchoError));
+                    }
+                    Some(Ok(report)) => {
+                        if let Some(rtt) = report.rtt {
+                            ui.label(format!("{}: {}", tr(Text::EchoSuccess), rtt.0));
+                        } else {
+                            ui.label(tr(Text::EchoNoReply));
+                        }
+                        if report.trace_truncated {
+                            ui.label(tr(Text::TraceTruncated));
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(280.0)
+                            .show(ui, |ui| {
+                                for entry in &report.trace {
+                                    ui.monospace(lab_trace(self.locale, entry));
+                                }
+                            });
+                    }
                 }
             });
     }
@@ -1267,6 +1363,33 @@ fn save_dialog() -> Option<PathBuf> {
     None
 }
 
+fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
+    use netlab_packet_core::Action;
+    let location = |port: Endpoint| format!("{}:{}", port.node.get(), port.port + 1);
+    let tr = |key| locale.get(key);
+    let detail = match entry.action {
+        Action::Sent { from, to, protocol } => format!(
+            "{protocol:?} · {} · {} → {}",
+            tr(Text::TraceSent),
+            location(from),
+            location(to)
+        ),
+        Action::Received { at, protocol } => format!(
+            "{protocol:?} · {} · {}",
+            tr(Text::TraceReceived),
+            location(at)
+        ),
+        Action::Learned { at } => format!("{} · {}", tr(Text::TraceLearned), location(at)),
+        Action::Dropped { at, reason } => {
+            format!("{} · {reason:?} · {}", tr(Text::TraceDropped), location(at))
+        }
+        Action::Complete { at, rtt } => {
+            format!("{} · {} · RTT={}", tr(Text::TraceDone), location(at), rtt.0)
+        }
+    };
+    format!("{:>3}  {detail}", entry.time.0)
+}
+
 fn state_text(locale: Locale, state: Snapshot) -> String {
     format!(
         "{}  {}     ·     {}  {}     ·     {}  {}",
@@ -1383,6 +1506,9 @@ impl eframe::App for Desktop {
                     }
                 });
                 ui.separator();
+                if ui.button(self.locale.get(Text::EchoLab)).clicked() {
+                    self.lab_open = true;
+                }
                 if ui
                     .add_enabled(
                         self.workspace.selected.is_some(),
@@ -1425,6 +1551,7 @@ impl eframe::App for Desktop {
         self.catalog(ctx);
         self.inspector(ctx);
         self.canvas(ctx);
+        self.ping_lab(ctx);
         let locale = self.locale;
         if let Some(action) = self.pending_file {
             egui::Window::new(locale.get(Text::Unsaved))

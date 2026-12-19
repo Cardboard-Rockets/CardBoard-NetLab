@@ -20,3 +20,8 @@ disabled/disconnected links, wrong subnet and unresolved ARP, and invalid
 configs; CLI integration covers distinct success/failure codes and trace. The
 full workspace gate passed 26 tests, release build and 201 dependency licenses
 on macOS ARM64. This is not a release or acceptance of the full stage.
+
+Native macOS check: opened Ping lab in the packaged app, ran the built-in
+scenario and saw the ARP and ICMP trace plus the 4-tick echo result. Re-running
+with the destination port disabled reported No echo reply and DisabledPort
+without an EchoReply. The project is not used or changed by this lab.
