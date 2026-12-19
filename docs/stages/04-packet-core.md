@@ -25,3 +25,13 @@ Native macOS check: opened Ping lab in the packaged app, ran the built-in
 scenario and saw the ARP and ICMP trace plus the 4-tick echo result. Re-running
 with the destination port disabled reported No echo reply and DisabledPort
 without an EchoReply. The project is not used or changed by this lab.
+
+Second checkpoint: PC/server IPv4 settings are editable in the inspector as
+address/prefix. They round-trip in CNL, support running/startup separation and
+participate in undo. Ping lab can probe from the selected configured device to a
+destination IPv4 in the open project without modifying the project. This is
+still an IPv4 local-subnet-only simulation (no routers in the packet path).
+On macOS, built a new two-PC topology in the app, connected the copper ports,
+set 192.0.2.1/24 and 192.0.2.2/24, and got a 2-tick reply. Disconnecting the cable
+changed the result to No echo reply with a Disconnected trace. Closed the
+disposable project without saving. Full workspace gate: 29 tests passed.

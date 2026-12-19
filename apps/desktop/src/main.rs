@@ -52,6 +52,14 @@ enum Locale {
 #[derive(Clone, Copy)]
 enum Text {
     EchoLab,
+    EchoProject,
+    EchoSelectSource,
+    EchoTarget,
+    EchoInvalidTarget,
+    EchoDuplicate,
+    HostAddress,
+    HostApply,
+    HostInvalid,
     EchoReady,
     EchoBlocked,
     EchoIntro,
@@ -148,6 +156,29 @@ impl Locale {
         use Text::*;
         let (en, ru) = match key {
             EchoLab => ("Ping lab", "Лаборатория ping"),
+            EchoProject => ("Ping from selected device", "Ping с выбранного устройства"),
+            EchoSelectSource => (
+                "Select a PC or server with an IPv4 address on the canvas.",
+                "Выберите на схеме ПК или сервер с адресом IPv4.",
+            ),
+            EchoTarget => ("Destination IPv4", "IPv4 назначения"),
+            EchoInvalidTarget => (
+                "Enter a valid IPv4 address different from the source.",
+                "Введите корректный IPv4-адрес, отличный от адреса отправителя.",
+            ),
+            EchoDuplicate => (
+                "Two devices have the same IPv4 address.",
+                "У двух устройств совпадает IPv4-адрес.",
+            ),
+            HostAddress => (
+                "IPv4 / prefix (empty to clear)",
+                "IPv4 / префикс (пусто, чтобы удалить)",
+            ),
+            HostApply => ("Apply IPv4", "Применить IPv4"),
+            HostInvalid => (
+                "Enter an address and prefix, for example 192.0.2.10/24.",
+                "Введите адрес и префикс, например 192.0.2.10/24.",
+            ),
             EchoReady => ("Run ping", "Запустить ping"),
             EchoBlocked => (
                 "Run with disabled destination port",
@@ -158,8 +189,8 @@ impl Locale {
                 "Изолированный пример: ПК → коммутатор → ПК. Открытый проект не меняется.",
             ),
             EchoUnrun => (
-                "Run an example to see the events.",
-                "Запустите пример, чтобы увидеть события.",
+                "Run a ping to see the events.",
+                "Запустите ping, чтобы увидеть события.",
             ),
             EchoSuccess => (
                 "Echo reply received; virtual ticks",
@@ -579,6 +610,9 @@ struct Desktop {
     selected_cable: Option<LinkId>,
     rename: Option<(NodeId, String)>,
     lab_open: bool,
+    ipv4_edit: Option<(NodeId, String, bool)>,
+    echo_destination: String,
+    echo_invalid_destination: bool,
     lab_report: Option<Result<netlab_packet_core::EchoReport, netlab_packet_core::Error>>,
     path: Option<PathBuf>,
     migrated_source: Option<PathBuf>,
@@ -605,6 +639,9 @@ impl Desktop {
             selected_cable: None,
             rename: None,
             lab_open: false,
+            ipv4_edit: None,
+            echo_destination: String::new(),
+            echo_invalid_destination: false,
             lab_report: None,
             path: None,
             migrated_source: None,
@@ -623,6 +660,7 @@ impl Desktop {
             self.pending_port = None;
             self.selected_cable = None;
             self.rename = None;
+            self.ipv4_edit = None;
             self.notice = None;
         }
     }
@@ -675,11 +713,49 @@ impl Desktop {
             .collapsible(false)
             .default_width(510.0)
             .show(ctx, |ui| {
+                if let Some((source, ip)) = self.workspace.selected.and_then(|id| {
+                    self.workspace
+                        .topology
+                        .host_ipv4(id, false)
+                        .map(|ip| (id, ip))
+                }) {
+                    if let Some(node) = self.workspace.topology.node(source) {
+                        ui.label(format!("{} · {}", node.name, ip.address()));
+                    }
+                    ui.label(tr(Text::EchoTarget));
+                    if ui
+                        .text_edit_singleline(&mut self.echo_destination)
+                        .changed()
+                    {
+                        self.echo_invalid_destination = false;
+                    }
+                    if ui.button(tr(Text::EchoProject)).clicked() {
+                        if let Ok(target) = self.echo_destination.trim().parse() {
+                            self.echo_invalid_destination = false;
+                            self.lab_report = Some(netlab_packet_core::project_echo(
+                                &self.workspace.topology,
+                                source,
+                                target,
+                            ));
+                        } else {
+                            self.echo_invalid_destination = true;
+                            self.lab_report = None;
+                        }
+                    }
+                    if self.echo_invalid_destination {
+                        ui.colored_label(ui.visuals().error_fg_color, tr(Text::EchoInvalidTarget));
+                    }
+                } else {
+                    ui.label(tr(Text::EchoSelectSource));
+                }
+                ui.separator();
                 ui.label(tr(Text::EchoIntro));
                 if ui.button(tr(Text::EchoReady)).clicked() {
+                    self.echo_invalid_destination = false;
                     self.lab_report = Some(netlab_packet_core::training_echo(false));
                 }
                 if ui.button(tr(Text::EchoBlocked)).clicked() {
+                    self.echo_invalid_destination = false;
                     self.lab_report = Some(netlab_packet_core::training_echo(true));
                 }
                 ui.separator();
@@ -687,8 +763,14 @@ impl Desktop {
                     None => {
                         ui.label(tr(Text::EchoUnrun));
                     }
-                    Some(Err(_)) => {
-                        ui.label(tr(Text::EchoError));
+                    Some(Err(error)) => {
+                        use netlab_packet_core::Error;
+                        let message = match error {
+                            Error::InvalidDestination => Text::EchoInvalidTarget,
+                            Error::DuplicateHost => Text::EchoDuplicate,
+                            _ => Text::EchoError,
+                        };
+                        ui.colored_label(ui.visuals().error_fg_color, tr(message));
                     }
                     Some(Ok(report)) => {
                         if let Some(rtt) = report.rtt {
@@ -839,6 +921,46 @@ impl Desktop {
                                 self.pending_port = Some(end);
                             }
                         }
+                        if matches!(profile, Profile::Computer | Profile::Server) {
+                            if !self
+                                .ipv4_edit
+                                .as_ref()
+                                .is_some_and(|(node, _, _)| *node == id)
+                            {
+                                let draft = self.workspace.topology.host_ipv4(id, false);
+                                self.ipv4_edit = Some((id, format_ipv4(draft), false));
+                            }
+                            if let Some((_, draft, invalid)) = &mut self.ipv4_edit {
+                                ui.separator();
+                                ui.label(tr(Text::HostAddress));
+                                if ui.text_edit_singleline(draft).changed() {
+                                    *invalid = false;
+                                }
+                                if ui.button(tr(Text::HostApply)).clicked() {
+                                    let previous = self.workspace.topology.clone();
+                                    match parse_ipv4(draft).and_then(|value| {
+                                        self.workspace
+                                            .topology
+                                            .set_running_host_ipv4(id, value)
+                                            .map_err(|_| ())?;
+                                        Ok(value)
+                                    }) {
+                                        Ok(value) => {
+                                            *draft = format_ipv4(value);
+                                            *invalid = false;
+                                            self.workspace.record_if_changed(previous);
+                                        }
+                                        Err(()) => *invalid = true,
+                                    }
+                                }
+                                if *invalid {
+                                    ui.colored_label(
+                                        ui.visuals().error_fg_color,
+                                        tr(Text::HostInvalid),
+                                    );
+                                }
+                            }
+                        }
                         ui.collapsing(tr(Text::Config), |ui| {
                             for (port, &medium) in profile.ports().iter().enumerate() {
                                 let endpoint = Endpoint {
@@ -883,6 +1005,7 @@ impl Desktop {
                             if ui.button(tr(Text::RestoreStartup)).clicked() {
                                 let previous = self.workspace.topology.clone();
                                 let _ = self.workspace.topology.restore_startup(id);
+                                self.ipv4_edit = None;
                                 self.workspace.record_if_changed(previous);
                             }
                         });
@@ -964,6 +1087,10 @@ impl Desktop {
             self.recovery.adopt(&ws.topology);
         }
         self.workspace = ws;
+        self.ipv4_edit = None;
+        self.lab_report = None;
+        self.echo_destination.clear();
+        self.echo_invalid_destination = false;
         self.drag = None;
         self.zoom = 1.0;
         self.path = path;
@@ -1363,6 +1490,26 @@ fn save_dialog() -> Option<PathBuf> {
     None
 }
 
+fn format_ipv4(value: Option<netlab_topology::HostIpv4>) -> String {
+    value.map_or_else(String::new, |ip| {
+        format!("{}/{}", ip.address(), ip.prefix())
+    })
+}
+
+fn parse_ipv4(input: &str) -> Result<Option<netlab_topology::HostIpv4>, ()> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let (address, prefix) = input.split_once('/').ok_or(())?;
+    netlab_topology::HostIpv4::new(
+        address.trim().parse().map_err(|_| ())?,
+        prefix.trim().parse().map_err(|_| ())?,
+    )
+    .map(Some)
+    .map_err(|_| ())
+}
+
 fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
     use netlab_packet_core::Action;
     let location = |port: Endpoint| format!("{}:{}", port.node.get(), port.port + 1);
@@ -1648,6 +1795,15 @@ impl eframe::App for Desktop {
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
+    #[test]
+    fn host_editor_requires_valid_cidr_but_can_clear_it() {
+        let ip = parse_ipv4("192.0.2.9 / 24").unwrap();
+        assert_eq!(format_ipv4(ip), "192.0.2.9/24");
+        assert_eq!(parse_ipv4(" "), Ok(None));
+        assert!(parse_ipv4("192.0.2.9").is_err());
+        assert!(parse_ipv4("192.0.2.9/99").is_err());
+    }
+
     #[test]
     fn metal_backend_is_compiled_in() {
         assert!(wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
