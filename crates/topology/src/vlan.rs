@@ -29,7 +29,8 @@ impl From<Id> for u16 {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Registry(BTreeMap<Id, String>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +40,21 @@ pub enum RegistryError {
 }
 
 impl Registry {
+    fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (Id, &str)> {
+        let default = (!self.0.contains_key(&Id::DEFAULT)).then_some((Id::DEFAULT, "default"));
+        default
+            .into_iter()
+            .chain(self.0.iter().map(|(&id, name)| (id, name.as_str())))
+    }
+
     pub fn contains(&self, id: Id) -> bool {
         id == Id::DEFAULT || self.0.contains_key(&id)
     }
@@ -51,15 +67,14 @@ impl Registry {
     }
 
     pub fn configure(&mut self, id: Id, name: String) -> Result<(), RegistryError> {
-        if name.is_empty()
-            || name.len() > 32
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
+        if !Self::valid_name(&name) {
             return Err(RegistryError::InvalidName);
         }
-        self.0.insert(id, name);
+        if id == Id::DEFAULT && name == "default" {
+            self.0.remove(&id);
+        } else {
+            self.0.insert(id, name);
+        }
         Ok(())
     }
 
@@ -149,6 +164,51 @@ impl Port {
             }),
             _ => None,
         }
+    }
+}
+
+/// Running or startup switch policy. Runtime MAC learning belongs elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchConfig {
+    #[serde(default, skip_serializing_if = "registry_is_default")]
+    registry: Registry,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ports: BTreeMap<u16, Port>,
+}
+
+fn registry_is_default(registry: &Registry) -> bool {
+    registry.0.is_empty()
+}
+
+impl SwitchConfig {
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+
+    pub fn port(&self, port: u16) -> Port {
+        self.ports.get(&port).cloned().unwrap_or_default()
+    }
+
+    pub fn set_port(&mut self, port: u16, setting: Port) {
+        if setting == Port::default() {
+            self.ports.remove(&port);
+        } else {
+            self.ports.insert(port, setting);
+        }
+    }
+
+    pub(crate) fn valid(&self, is_copper: impl Fn(u16) -> bool) -> bool {
+        self.registry.0.iter().all(|(&id, name)| {
+            Registry::valid_name(name) && (id != Id::DEFAULT || name != "default")
+        }) && self
+            .ports
+            .iter()
+            .all(|(&port, setting)| is_copper(port) && *setting != Port::default())
     }
 }
 

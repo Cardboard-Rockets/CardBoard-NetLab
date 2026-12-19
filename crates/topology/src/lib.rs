@@ -121,6 +121,7 @@ pub enum Error {
     IdExhausted,
     InvalidIpv4,
     InvalidCopperSettings,
+    InvalidSwitchVlan,
     InvalidSerialClock,
     InvalidName,
     InvalidHostname,

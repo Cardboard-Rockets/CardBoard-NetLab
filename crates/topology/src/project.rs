@@ -1,3 +1,4 @@
+use crate::vlan::SwitchConfig;
 use crate::{Applied, Command, CopperWiring, Endpoint, Error, Medium, NodeId, Profile, Topology};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,6 +119,8 @@ pub struct PortConfig {
     serial_clocks: BTreeMap<u16, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     copper: BTreeMap<u16, CopperSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch_vlan: Option<SwitchConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +535,37 @@ impl Project {
         })
     }
 
+    fn accepts_switch_vlan(&self, node: NodeId, config: &SwitchConfig) -> bool {
+        self.node(node)
+            .is_some_and(|node| node.profile == Profile::Switch)
+            && config.valid(|port| self.copper_port(Endpoint { node, port }))
+    }
+
+    /// VLAN 1 / untagged access is implicit when no override is present.
+    pub fn switch_vlan(&self, node: NodeId, startup: bool) -> Option<&SwitchConfig> {
+        self.config_for(node, startup)?.switch_vlan.as_ref()
+    }
+
+    pub fn set_running_switch_vlan(
+        &mut self,
+        node: NodeId,
+        config: SwitchConfig,
+    ) -> Result<(), Error> {
+        if !self.accepts_switch_vlan(node, &config) {
+            return Err(Error::InvalidSwitchVlan);
+        }
+        let override_config = (config != SwitchConfig::default()).then_some(config);
+        self.configs.entry(node).or_default().running.switch_vlan = override_config;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_switch_vlan(&self) -> bool {
+        self.configs.values().any(|config| {
+            config.running.switch_vlan.is_some() || config.startup.switch_vlan.is_some()
+        })
+    }
+
     fn accepts_hostname(&self, node: NodeId) -> bool {
         self.node(node)
             .is_some_and(|node| matches!(node.profile, Profile::Router | Profile::Switch))
@@ -700,6 +734,11 @@ impl Project {
                     }) || ports.interface_ipv4.iter().any(|(&port, ip)| {
                         !self.permits_interface_ipv4(Endpoint { node, port })
                             || HostIpv4::new(ip.address(), ip.prefix()).is_err()
+                    })
+                })
+                || [&config.running, &config.startup].into_iter().any(|ports| {
+                    ports.switch_vlan.as_ref().is_some_and(|cfg| {
+                        *cfg == SwitchConfig::default() || !self.accepts_switch_vlan(node, cfg)
                     })
                 })
                 || self.configs.insert(node, config).is_some()
