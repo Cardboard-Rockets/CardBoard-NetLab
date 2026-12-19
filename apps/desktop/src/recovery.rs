@@ -1,6 +1,6 @@
 //! Separate crash-recovery copies. This module never receives a user project path.
 use eframe::egui;
-use netlab_topology::Topology;
+use netlab_project_format::Project;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -14,14 +14,14 @@ pub struct Recovery {
     directory: Option<PathBuf>,
     active: Option<PathBuf>,
     candidate: Option<PathBuf>,
-    written: Option<Topology>,
+    written: Option<Project>,
     next_write: Instant,
     pending: Option<Pending>,
 }
 
 struct Pending {
     path: PathBuf,
-    topology: Topology,
+    topology: Project,
     worker: JoinHandle<bool>,
     retired: bool,
 }
@@ -68,13 +68,13 @@ impl Recovery {
         self.written = None;
     }
 
-    pub fn adopt(&mut self, loaded: &Topology) {
+    pub fn adopt(&mut self, loaded: &Project) {
         self.active = self.candidate.take();
         self.written = Some(loaded.clone());
     }
 
     /// Poll an off-thread, atomic write; never wait for disk on the GUI thread.
-    pub fn tick(&mut self, ctx: &egui::Context, dirty: bool, topology: &Topology) -> bool {
+    pub fn tick(&mut self, ctx: &egui::Context, dirty: bool, topology: &Project) -> bool {
         let mut failed = false;
         if self
             .pending
@@ -172,7 +172,7 @@ mod tests {
     fn separate_draft_survives_relaunch_and_is_removed_on_explicit_clear() {
         let root = draft_path(&std::env::temp_dir());
         let mut recovery = Recovery::at(Some(root.clone()));
-        let mut topology = Topology::default();
+        let mut topology = Project::default();
         topology
             .apply(Command::Add {
                 profile: Profile::Computer,
@@ -190,7 +190,9 @@ mod tests {
         assert!(!recovery.busy());
         drop(recovery);
         let mut new_session = Recovery::at(Some(root.clone()));
-        let restored = netlab_project_format::open(new_session.candidate().unwrap()).unwrap();
+        let restored = netlab_project_format::open(new_session.candidate().unwrap())
+            .unwrap()
+            .project;
         assert_eq!(restored, topology);
         new_session.adopt(&restored);
         new_session.clear_current();

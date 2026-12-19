@@ -1,4 +1,5 @@
-//! Strict native CNL draft v1. Projects are parsed as data; archives are never extracted.
+//! Strict native CNL drafts. Projects are parsed as data; archives are never extracted.
+pub use netlab_topology::Project;
 use netlab_topology::{Topology, TopologySnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,13 +11,15 @@ use std::{
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const FORMAT: &str = "CardBoard NetLab";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
+const MAX_CONFIG: u64 = 2 * 1024 * 1024;
 const MAX_TOPOLOGY: u64 = 4 * 1024 * 1024;
 const MANIFEST: &str = "manifest.json";
 const TOPOLOGY: &str = "topology.json";
 const CHECKSUMS: &str = "checksums.json";
+const CONFIGS: &str = "configuration.json";
 
 #[derive(Debug)]
 pub enum Error {
@@ -58,31 +61,39 @@ struct Manifest {
 struct Checksums {
     manifest_sha256: String,
     topology_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configuration_sha256: Option<String>,
 }
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub fn write_to<W: Write + Seek>(writer: W, topology: &Topology) -> Result<W, Error> {
+pub fn write_to<W: Write + Seek>(writer: W, project: &Project) -> Result<W, Error> {
     let manifest = serde_json::to_vec(&Manifest {
         format: FORMAT.into(),
         schema_version: VERSION,
         minimum_reader_version: VERSION,
         required_features: vec![],
     })?;
-    let topology = serde_json::to_vec(&topology.snapshot())?;
+    let topology = serde_json::to_vec(&project.snapshot())?;
+    let configs = serde_json::to_vec(&project.configuration_snapshot())?;
+    if configs.len() as u64 > MAX_CONFIG {
+        return Err(Error::Invalid("configuration too large"));
+    }
     if topology.len() as u64 > MAX_TOPOLOGY {
         return Err(Error::Invalid("topology too large"));
     }
     let checksums = serde_json::to_vec(&Checksums {
         manifest_sha256: sha256(&manifest),
         topology_sha256: sha256(&topology),
+        configuration_sha256: Some(sha256(&configs)),
     })?;
     let mut zip = ZipWriter::new(writer);
     for (name, data) in [
         (MANIFEST, manifest),
         (TOPOLOGY, topology),
+        (CONFIGS, configs),
         (CHECKSUMS, checksums),
     ] {
         zip.start_file(
@@ -94,23 +105,30 @@ pub fn write_to<W: Write + Seek>(writer: W, topology: &Topology) -> Result<W, Er
     Ok(zip.finish()?)
 }
 
-pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Topology, Error> {
+#[derive(Debug)]
+pub struct Opened {
+    pub project: Project,
+    pub migrated: bool,
+}
+
+pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
     if reader.seek(std::io::SeekFrom::End(0))? > MAX_ARCHIVE {
         return Err(Error::Invalid("archive too large"));
     }
     reader.rewind()?;
     let mut zip = ZipArchive::new(reader)?;
-    if zip.len() != 3 {
+    if !matches!(zip.len(), 3 | 4) {
         return Err(Error::Invalid("unexpected archive members"));
     }
     zip.validate_header_consistency()?;
-    let (mut manifest, mut topology, mut checksums) = (None, None, None);
+    let (mut manifest, mut topology, mut checksums, mut configs) = (None, None, None, None);
     for index in 0..zip.len() {
         let mut file = zip.by_index(index)?;
         let (slot, limit) = match file.name_raw() {
             name if name == MANIFEST.as_bytes() => (&mut manifest, MAX_META),
             name if name == TOPOLOGY.as_bytes() => (&mut topology, MAX_TOPOLOGY),
             name if name == CHECKSUMS.as_bytes() => (&mut checksums, MAX_META),
+            name if name == CONFIGS.as_bytes() => (&mut configs, MAX_CONFIG),
             _ => return Err(Error::Invalid("unexpected archive path")),
         };
         if !file.is_file()
@@ -141,17 +159,30 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Topology, Error> {
     }
     let manifest: Manifest = serde_json::from_slice(&manifest)?;
     if manifest.format != FORMAT
-        || manifest.schema_version != VERSION
+        || !matches!(manifest.schema_version, 1 | VERSION)
+        || manifest.minimum_reader_version == 0
+        || manifest.minimum_reader_version > manifest.schema_version
         || manifest.minimum_reader_version > VERSION
         || !manifest.required_features.is_empty()
     {
         return Err(Error::Unsupported);
     }
     let snapshot: TopologySnapshot = serde_json::from_slice(&topology)?;
-    Topology::restore(snapshot).map_err(Error::Topology)
+    let migrated = manifest.schema_version == 1;
+    let mut project = Project::from_topology(Topology::restore(snapshot).map_err(Error::Topology)?);
+    match (migrated, configs, checksums.configuration_sha256) {
+        (true, None, None) => {}
+        (false, Some(configs), Some(checksum)) if sha256(&configs) == checksum => {
+            project = project
+                .with_configuration(serde_json::from_slice(&configs)?)
+                .map_err(Error::Topology)?;
+        }
+        _ => return Err(Error::Invalid("configuration member or checksum mismatch")),
+    }
+    Ok(Opened { project, migrated })
 }
 
-pub fn open(path: &Path) -> Result<Topology, Error> {
+pub fn open(path: &Path) -> Result<Opened, Error> {
     if !path.metadata()?.is_file() {
         return Err(Error::Invalid("not a regular file"));
     }
@@ -159,15 +190,15 @@ pub fn open(path: &Path) -> Result<Topology, Error> {
 }
 
 /// Build and re-open the temporary ZIP before atomically replacing the destination.
-pub fn save(path: &Path, topology: &Topology) -> Result<(), Error> {
+pub fn save(path: &Path, project: &Project) -> Result<(), Error> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    write_to(temporary.as_file_mut(), topology)?;
+    write_to(temporary.as_file_mut(), project)?;
     temporary.as_file_mut().sync_all()?;
-    if read_from(temporary.as_file_mut())? != *topology {
+    if read_from(temporary.as_file_mut())?.project != *project {
         return Err(Error::Invalid("round-trip mismatch"));
     }
     temporary.persist(path).map_err(|e| Error::Io(e.error))?;
@@ -214,11 +245,46 @@ mod tests {
     fn actual_file_round_trip_and_replace() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("example.cnl");
-        save(&file, &fixture()).unwrap();
-        assert_eq!(open(&file).unwrap(), fixture());
-        save(&file, &Topology::default()).unwrap();
-        assert_eq!(open(&file).unwrap(), Topology::default());
+        save(&file, &Project::from_topology(fixture())).unwrap();
+        assert_eq!(
+            open(&file).unwrap().project,
+            Project::from_topology(fixture())
+        );
+        save(&file, &Project::default()).unwrap();
+        assert_eq!(open(&file).unwrap().project, Project::default());
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn port_settings_round_trip_without_combining_running_and_startup() {
+        let mut project = Project::from_topology(fixture());
+        let pc = project.nodes().next().unwrap().0;
+        let endpoint = Endpoint { node: pc, port: 0 };
+        project.set_running_port(endpoint, false).unwrap();
+        project.copy_running_to_startup(pc).unwrap();
+        project.set_running_port(endpoint, true).unwrap();
+        let data = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut opened = read_from(data).unwrap();
+        assert!(!opened.migrated);
+        assert_eq!(opened.project.enabled(endpoint, false), Some(true));
+        assert_eq!(opened.project.enabled(endpoint, true), Some(false));
+        opened.project.restore_startup(pc).unwrap();
+        assert_eq!(opened.project.enabled(endpoint, false), Some(false));
+        assert_eq!(opened.project.links().count(), 1);
+    }
+
+    #[test]
+    fn invalid_config_references_are_not_applied() {
+        let project = Project::from_topology(fixture());
+        for malformed in [
+            r#"[[999,{"running":{"disabled_ports":[0]},"startup":{"disabled_ports":[]}}]]"#,
+            r#"[[1,{"running":{"disabled_ports":[65535]},"startup":{"disabled_ports":[]}}]]"#,
+            r#"[[1,{"running":{"disabled_ports":[1]},"startup":{"disabled_ports":[]}}]]"#,
+            r#"[[1,{"running":{"disabled_ports":[0]},"startup":{"disabled_ports":[]}}],[1,{"running":{"disabled_ports":[0]},"startup":{"disabled_ports":[]}}]]"#,
+        ] {
+            let config = serde_json::from_str(malformed).unwrap();
+            assert!(project.clone().with_configuration(config).is_err());
+        }
     }
 
     #[test]
@@ -234,6 +300,7 @@ mod tests {
             let topology = serde_json::to_vec(&fixture().snapshot()).unwrap();
             let checksums = serde_json::to_vec(&Checksums {
                 manifest_sha256: sha256(&manifest),
+                configuration_sha256: None,
                 topology_sha256: if valid_checksum {
                     sha256(&topology)
                 } else {
@@ -257,6 +324,9 @@ mod tests {
             }
             writer.finish().unwrap()
         }
+        let legacy = read_from(archive(1, TOPOLOGY, true)).unwrap();
+        assert!(legacy.migrated);
+        assert_eq!(legacy.project, Project::from_topology(fixture()));
         assert!(matches!(
             read_from(archive(1, "../topology.json", true)),
             Err(Error::Invalid("unexpected archive path"))
@@ -266,7 +336,7 @@ mod tests {
             Err(Error::Invalid("checksum mismatch"))
         ));
         assert!(matches!(
-            read_from(archive(2, TOPOLOGY, true)),
+            read_from(archive(3, TOPOLOGY, true)),
             Err(Error::Unsupported)
         ));
     }

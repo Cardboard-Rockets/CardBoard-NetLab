@@ -6,9 +6,10 @@ use std::{
 };
 
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Stroke, Vec2};
+use netlab_project_format::Project;
 use netlab_simulation_core::{Applied, Command, DeviceId, Engine, Limits, Snapshot, Step, Tick};
 use netlab_topology::{
-    Applied as Edit, Command as Change, Endpoint, Medium, NodeId, Position, Profile, Topology,
+    Applied as Edit, Command as Change, Endpoint, Medium, NodeId, Position, Profile,
 };
 use std::path::PathBuf;
 
@@ -67,6 +68,14 @@ enum Text {
     Unsaved,
     Saved,
     Opened,
+    Migrated,
+    OriginalProtected,
+    Config,
+    RunningEnabled,
+    StartupEnabled,
+    StartupDisabled,
+    SaveStartup,
+    RestoreStartup,
     FileError,
     RecoverDraft,
     Recovered,
@@ -129,6 +138,26 @@ impl Locale {
             Unsaved => ("Unsaved changes", "Несохранённые изменения"),
             Saved => ("Project saved", "Проект сохранён"),
             Opened => ("Project opened", "Проект открыт"),
+            Migrated => (
+                "Older project opened. Save migration to a new file.",
+                "Открыт старый проект. Сохраните миграцию в новый файл.",
+            ),
+            OriginalProtected => (
+                "Choose another file to preserve the original.",
+                "Выберите другой файл, чтобы сохранить оригинал.",
+            ),
+            Config => ("Port configuration", "Настройки портов"),
+            RunningEnabled => ("Enabled now", "Сейчас включен"),
+            StartupEnabled => ("Saved: enabled", "Сохранён: включен"),
+            StartupDisabled => ("Saved: disabled", "Сохранён: выключен"),
+            SaveStartup => (
+                "Save current port settings",
+                "Сохранить текущие настройки портов",
+            ),
+            RestoreStartup => (
+                "Restore saved port settings",
+                "Восстановить сохранённые настройки портов",
+            ),
             FileError => (
                 "Could not read or write this project.",
                 "Не удалось открыть или сохранить проект.",
@@ -252,7 +281,7 @@ impl Kind {
 }
 const HISTORY_LIMIT: usize = 24;
 
-fn remember(history: &mut VecDeque<Topology>, state: Topology) {
+fn remember(history: &mut VecDeque<Project>, state: Project) {
     if history.len() >= HISTORY_LIMIT {
         history.pop_front();
     }
@@ -261,12 +290,12 @@ fn remember(history: &mut VecDeque<Topology>, state: Topology) {
 
 struct Workspace {
     engine: Engine,
-    topology: Topology,
+    topology: Project,
     runtime: BTreeMap<NodeId, DeviceId>,
     selected: Option<NodeId>,
     dirty: bool,
-    undo: VecDeque<Topology>,
-    redo: VecDeque<Topology>,
+    undo: VecDeque<Project>,
+    redo: VecDeque<Project>,
 }
 impl Workspace {
     fn new() -> Self {
@@ -275,7 +304,7 @@ impl Workspace {
                 queue: NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
                 per_tick: NonZeroUsize::new(512).unwrap_or(NonZeroUsize::MIN),
             }),
-            topology: Topology::default(),
+            topology: Project::default(),
             runtime: BTreeMap::new(),
             selected: None,
             dirty: false,
@@ -283,7 +312,7 @@ impl Workspace {
             redo: VecDeque::new(),
         }
     }
-    fn with_topology(topology: Topology) -> Option<Self> {
+    fn with_topology(topology: Project) -> Option<Self> {
         let mut ws = Self::new();
         for (id, _) in topology.nodes() {
             let Ok(Applied::Device(runtime)) = ws.engine.apply(Command::AddDevice) else {
@@ -316,7 +345,7 @@ impl Workspace {
         self.record(previous);
         true
     }
-    fn record(&mut self, previous: Topology) {
+    fn record(&mut self, previous: Project) {
         remember(&mut self.undo, previous);
         self.redo.clear();
         self.dirty = true;
@@ -326,10 +355,13 @@ impl Workspace {
         if self.topology.apply(command).is_err() {
             return false;
         }
+        self.record_if_changed(previous);
+        true
+    }
+    fn record_if_changed(&mut self, previous: Project) {
         if self.topology != previous {
             self.record(previous);
         }
-        true
     }
     fn history(&mut self, redo: bool) -> bool {
         let source = if redo { &mut self.redo } else { &mut self.undo };
@@ -441,6 +473,7 @@ struct Desktop {
     device_windows: std::collections::BTreeSet<NodeId>,
     pending_port: Option<Endpoint>,
     path: Option<PathBuf>,
+    migrated_source: Option<PathBuf>,
     pending_file: Option<FileAction>,
     drag: Option<DeviceDrag>,
     zoom: f32,
@@ -462,6 +495,7 @@ impl Desktop {
             device_windows: Default::default(),
             pending_port: None,
             path: None,
+            migrated_source: None,
             pending_file: None,
             drag: None,
             zoom: 1.0,
@@ -601,6 +635,53 @@ impl Desktop {
                                 self.pending_port = Some(end);
                             }
                         }
+                        ui.collapsing(tr(Text::Config), |ui| {
+                            for (port, &medium) in profile.ports().iter().enumerate() {
+                                let endpoint = Endpoint {
+                                    node: id,
+                                    port: port as u16,
+                                };
+                                let Some(mut enabled) =
+                                    self.workspace.topology.enabled(endpoint, false)
+                                else {
+                                    continue;
+                                };
+                                let startup = self
+                                    .workspace
+                                    .topology
+                                    .enabled(endpoint, true)
+                                    .unwrap_or_default();
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{medium:?} {}", port + 1));
+                                    if ui
+                                        .checkbox(&mut enabled, tr(Text::RunningEnabled))
+                                        .changed()
+                                    {
+                                        let previous = self.workspace.topology.clone();
+                                        let _ = self
+                                            .workspace
+                                            .topology
+                                            .set_running_port(endpoint, enabled);
+                                        self.workspace.record_if_changed(previous);
+                                    }
+                                    ui.label(tr(if startup {
+                                        Text::StartupEnabled
+                                    } else {
+                                        Text::StartupDisabled
+                                    }));
+                                });
+                            }
+                            if ui.button(tr(Text::SaveStartup)).clicked() {
+                                let previous = self.workspace.topology.clone();
+                                let _ = self.workspace.topology.copy_running_to_startup(id);
+                                self.workspace.record_if_changed(previous);
+                            }
+                            if ui.button(tr(Text::RestoreStartup)).clicked() {
+                                let previous = self.workspace.topology.clone();
+                                let _ = self.workspace.topology.restore_startup(id);
+                                self.workspace.record_if_changed(previous);
+                            }
+                        });
                         if ui.button(tr(Text::RemoveDevice)).clicked() {
                             if self.pending_port.is_some_and(|end| end.node == id) {
                                 self.pending_port = None;
@@ -632,18 +713,19 @@ impl Desktop {
     }
 
     fn apply_file_action(&mut self, action: FileAction) {
-        let (ws, path) = match action {
+        let (ws, path, migrated_source) = match action {
             FileAction::Quit => {
                 self.recovery.clear_current();
                 self.allow_close = true;
                 return;
             }
-            FileAction::New => (Workspace::new(), None),
+            FileAction::New => (Workspace::new(), None, None),
             FileAction::Recover => {
                 let Some(topology) = self
                     .recovery
                     .candidate()
                     .and_then(|path| netlab_project_format::open(path).ok())
+                    .map(|opened| opened.project)
                 else {
                     self.notice = Some(Text::FileError);
                     return;
@@ -653,15 +735,19 @@ impl Desktop {
                     return;
                 };
                 ws.dirty = true;
-                (ws, None)
+                (ws, None, None)
             }
             FileAction::Open => {
                 let Some(path) = open_dialog() else {
                     return;
                 };
                 let result = netlab_project_format::open(&path);
-                match result.ok().and_then(Workspace::with_topology) {
-                    Some(ws) => (ws, Some(path)),
+                match result.ok().and_then(|opened| {
+                    let migrated = opened.migrated;
+                    Workspace::with_topology(opened.project).map(|ws| (ws, migrated))
+                }) {
+                    Some((ws, true)) => (ws, None, Some(path)),
+                    Some((ws, false)) => (ws, Some(path), None),
                     None => {
                         self.notice = Some(Text::FileError);
                         return;
@@ -677,10 +763,13 @@ impl Desktop {
         self.drag = None;
         self.zoom = 1.0;
         self.path = path;
+        self.migrated_source = migrated_source;
         self.device_windows.clear();
         self.pending_port = None;
         self.notice = if matches!(action, FileAction::Recover) {
             Some(Text::Recovered)
+        } else if self.migrated_source.is_some() {
+            Some(Text::Migrated)
         } else {
             self.path.as_ref().map(|_| Text::Opened)
         };
@@ -708,6 +797,16 @@ impl Desktop {
         } else {
             return;
         };
+        if self.migrated_source.as_ref().is_some_and(|source| {
+            *source == path
+                || source
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|source| path.canonicalize().is_ok_and(|target| source == target))
+        }) {
+            self.notice = Some(Text::OriginalProtected);
+            return;
+        }
         match netlab_project_format::save(&path, &self.workspace.topology) {
             Ok(()) => {
                 self.workspace.dirty = false;
