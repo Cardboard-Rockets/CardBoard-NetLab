@@ -36,3 +36,17 @@ A separate book may use the same subnet. Static occupied addresses supplied
 by the simulation are not offered or committed. This is not yet a packet
 exchange or an active address-conflict probe. Full local gate: 78 tests,
 Clippy, release build and 202 dependency licenses.
+
+## Checkpoint: real virtual DISCOVER delivery
+
+A PC sends the bounded BOOTP/DHCP DISCOVER subset as UDP 68→67 from
+0.0.0.0 to 255.255.255.255 over the simulated Ethernet broadcast path.
+It uses the same wire validation, queue, virtual clock, switch and link
+settings as the existing packet probes, not a connectivity shortcut.
+See [RFC 2131](https://www.rfc-editor.org/rfc/rfc2131.html) and
+[RFC 2132](https://www.rfc-editor.org/rfc/rfc2132.html) for the packet fields.
+Only the explicitly selected, eligible virtual service endpoint accepts this
+probe. In Mac tests, a server and router each received in two ticks via the
+switch; powered-off and unplugged scenarios did not deliver. Full local gate:
+80 tests, Clippy, release build and 202 dependency licenses. No OFFER/REQUEST/ACK
+on the wire yet, no address assignment, and no UI claim.

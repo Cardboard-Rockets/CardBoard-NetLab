@@ -84,6 +84,7 @@ pub enum Drop {
     BadFrameCheckSequence,
     UdpPortUnbound,
     NoUdpDelivery,
+    NoDhcpDelivery,
 }
 
 /// The exact Ethernet, ARP or fixed IPv4+transport headers from one observed
@@ -216,8 +217,20 @@ pub struct UdpReport {
     pub trace_truncated: bool,
 }
 
+const DHCP_CLIENT_PORT: NonZeroU16 = NonZeroU16::new(68).unwrap();
+const DHCP_SERVER_PORT: NonZeroU16 = NonZeroU16::new(67).unwrap();
+const DHCP_DISCOVERY: Protocol = Protocol::Udp {
+    source: DHCP_CLIENT_PORT,
+    destination: DHCP_SERVER_PORT,
+};
+
 enum Probe<'a> {
     Echo(usize),
+    DhcpDiscover {
+        receiver: Endpoint,
+        mac: Mac,
+        transaction: u32,
+    },
     Udp {
         send: UdpSend<'a>,
         bindings: BTreeSet<UdpBinding>,
@@ -228,6 +241,7 @@ impl Probe<'_> {
     fn data_len(&self) -> usize {
         match self {
             Self::Echo(n) => *n,
+            Self::DhcpDiscover { .. } => dhcp::DISCOVER_LEN,
             Self::Udp { send, .. } => send.data.len(),
         }
     }
@@ -518,6 +532,58 @@ pub fn run_udp(
     })
 }
 
+/// Sends one DHCP DISCOVER across a virtual Ethernet segment, from a PC
+/// without an IPv4 address to one eligible service endpoint. This checkpoint
+/// does not make an offer or claim an address. The only possible I/O is
+/// scheduled frame delivery inside this project snapshot.
+pub fn discover_dhcp(
+    project: &Project,
+    source: Endpoint,
+    receiver: Endpoint,
+    transaction: u32,
+) -> Result<UdpReport, Error> {
+    let source_node = project.node(source.node).ok_or(Error::UnknownSource)?;
+    let server_node = project.node(receiver.node).ok_or(Error::InvalidBinding)?;
+    if source_node.profile != Profile::Computer || source.port != 0 {
+        return Err(Error::UnknownSource);
+    }
+    if !matches!(server_node.profile, Profile::Server | Profile::Router)
+        || server_node.profile.ports().get(usize::from(receiver.port)) != Some(&Medium::Copper)
+    {
+        return Err(Error::InvalidBinding);
+    }
+    // Up to 40 ID bits fit behind the locally administered unicast octet.
+    // Reject oversized IDs rather than alias two clients to the same address.
+    let bytes = source.node.get().to_be_bytes();
+    if bytes[..3] != [0; 3] {
+        return Err(Error::InvalidHost);
+    }
+    let mac = Mac([2, bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let probe = Probe::DhcpDiscover {
+        receiver,
+        mac,
+        transaction,
+    };
+    let mut lab = empty_lab(Cow::Borrowed(project), source, Ipv4Addr::BROADCAST, probe)?;
+    let mut frame = Frame::new(
+        mac,
+        Mac::BROADCAST,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::BROADCAST,
+        DHCP_DISCOVERY,
+    );
+    frame.data = dhcp::discover_payload(dhcp::ClientId(mac.0), transaction).to_vec();
+    lab.emit(source, frame);
+    lab.settle(false);
+    while lab.step() {}
+    Ok(UdpReport {
+        received: lab.datagram,
+        ports: lab.counters,
+        trace: lab.trace,
+        trace_truncated: lab.trace_truncated,
+    })
+}
+
 fn run_probe(
     project: &Project,
     hosts: &[Host],
@@ -559,20 +625,6 @@ fn start_probe<'a>(
     if !HostIpv4::valid_address(destination) || destination == eligible.address {
         return Err(Error::InvalidDestination);
     }
-    let mut engine = Engine::new(Limits {
-        queue: MAX_PENDING,
-        per_tick: MAX_PENDING,
-    });
-    let mut devices = BTreeMap::new();
-    for (node, _) in project.nodes() {
-        let Applied::Device(id) = engine
-            .apply(Command::AddDevice)
-            .map_err(|_| Error::Scheduler)?
-        else {
-            return Err(Error::Scheduler);
-        };
-        devices.insert(node, id);
-    }
     let mut ports = BTreeMap::new();
     let mut addresses = BTreeSet::new();
     let mut ordered = hosts.to_vec();
@@ -609,6 +661,43 @@ fn start_probe<'a>(
     {
         return Err(Error::InvalidBinding);
     }
+    let source_ip = eligible.address;
+    let prefix = eligible.prefix;
+    let mut lab = empty_lab(project, source, destination, probe)?;
+    lab.hosts = ports;
+    if lab.probe.data_len() > wire::MAX_TRANSPORT_DATA {
+        lab.frame_drop(source, Drop::MtuExceeded);
+        lab.complete = true;
+    } else if same_network(source_ip, destination, prefix) {
+        lab.resolve_neighbor();
+        lab.settle(false);
+    } else {
+        lab.drop(source, Drop::OffSubnet);
+        lab.complete = true;
+    }
+    Ok(lab)
+}
+
+fn empty_lab<'a>(
+    project: Cow<'a, Project>,
+    source: Endpoint,
+    destination: Ipv4Addr,
+    probe: Probe<'a>,
+) -> Result<Lab<'a>, Error> {
+    let mut engine = Engine::new(Limits {
+        queue: MAX_PENDING,
+        per_tick: MAX_PENDING,
+    });
+    let mut devices = BTreeMap::new();
+    for (node, _) in project.nodes() {
+        let Applied::Device(id) = engine
+            .apply(Command::AddDevice)
+            .map_err(|_| Error::Scheduler)?
+        else {
+            return Err(Error::Scheduler);
+        };
+        devices.insert(node, id);
+    }
     let mut neighbors = BTreeMap::new();
     for (_, link) in project
         .links()
@@ -618,7 +707,7 @@ fn start_probe<'a>(
         neighbors.insert(a, (b, link.copper_wiring));
         neighbors.insert(b, (a, link.copper_wiring));
     }
-    let mut lab = Lab {
+    Ok(Lab {
         engine,
         project,
         devices,
@@ -626,7 +715,7 @@ fn start_probe<'a>(
         tx_available: BTreeMap::new(),
         tx_pending: BTreeMap::new(),
         rx_pending: BTreeMap::new(),
-        hosts: ports,
+        hosts: BTreeMap::new(),
         learned: BTreeMap::new(),
         arp_cache: BTreeMap::new(),
         arp_timer: None,
@@ -645,18 +734,7 @@ fn start_probe<'a>(
         arp_completed: false,
         echo_sent_at: None,
         rtt: None,
-    };
-    if lab.probe.data_len() > wire::MAX_TRANSPORT_DATA {
-        lab.frame_drop(source, Drop::MtuExceeded);
-        lab.complete = true;
-    } else if same_network(eligible.address, destination, eligible.prefix) {
-        lab.resolve_neighbor();
-        lab.settle(false);
-    } else {
-        lab.drop(source, Drop::OffSubnet);
-        lab.complete = true;
-    }
-    Ok(lab)
+    })
 }
 
 fn frame_drop_reason(error: wire::Error) -> Drop {
@@ -719,12 +797,15 @@ impl Lab<'_> {
             self.source,
             if exhausted {
                 Drop::QueueBudget
+            } else if matches!(self.probe, Probe::DhcpDiscover { .. }) {
+                Drop::NoDhcpDelivery
             } else if !self.arp_completed {
                 Drop::NoArpReply
             } else {
                 match self.probe {
                     Probe::Echo(_) => Drop::NoEchoReply,
                     Probe::Udp { .. } => Drop::NoUdpDelivery,
+                    Probe::DhcpDiscover { .. } => Drop::NoDhcpDelivery,
                 }
             },
         );
@@ -783,6 +864,7 @@ impl Lab<'_> {
     fn send_probe(&mut self, host: &HostState, target_mac: Mac) {
         self.arp_completed = true;
         let (kind, data) = match &self.probe {
+            Probe::DhcpDiscover { .. } => return,
             Probe::Echo(size) => {
                 self.echo_sent_at = Some(self.engine.snapshot().now);
                 (Protocol::EchoRequest, vec![0xa5; *size])
@@ -968,6 +1050,35 @@ impl Lab<'_> {
             protocol: frame.kind,
             headers,
         });
+        if let Probe::DhcpDiscover {
+            receiver,
+            mac,
+            transaction,
+        } = self.probe
+            && receiver == at
+            && frame.kind == DHCP_DISCOVERY
+            && frame.from == mac
+            && frame.to == Mac::BROADCAST
+            && frame.source == Ipv4Addr::UNSPECIFIED
+            && frame.target == Ipv4Addr::BROADCAST
+            && dhcp::read_discover(&frame.data) == Some((dhcp::ClientId(mac.0), transaction))
+        {
+            self.log(Action::DatagramDelivered {
+                at,
+                port: DHCP_SERVER_PORT,
+                bytes: frame.data.len(),
+            });
+            self.datagram = Some(Datagram {
+                from: (frame.source, DHCP_CLIENT_PORT),
+                to: UdpBinding {
+                    host: at,
+                    port: DHCP_SERVER_PORT,
+                },
+                data: frame.data,
+                time: self.engine.snapshot().now,
+            });
+            return;
+        }
         match self.project.node(at.node).map(|node| node.profile) {
             Some(Profile::Switch) => self.switch(at, frame),
             Some(Profile::Computer | Profile::Server) => {
@@ -1172,6 +1283,95 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discovery_fixture(profile: Profile) -> (Project, Endpoint, Endpoint) {
+        use netlab_topology::{Applied, Command, Position};
+        let (mut project, hosts) = training_topology().unwrap();
+        let switch = project
+            .nodes()
+            .find_map(|(id, node)| (node.profile == Profile::Switch).then_some(id))
+            .unwrap();
+        let Applied::NodeAdded(node) = project
+            .apply(Command::Add {
+                profile,
+                name: "DHCP device".into(),
+                position: Position { x: 180, y: 120 },
+            })
+            .unwrap()
+        else {
+            panic!("test topology should create a node");
+        };
+        let receiver = Endpoint { node, port: 0 };
+        project
+            .apply(Command::Connect {
+                a: receiver,
+                b: Endpoint {
+                    node: switch,
+                    port: 2,
+                },
+                cable: None,
+            })
+            .unwrap();
+        (project, hosts[0].port, receiver)
+    }
+
+    #[test]
+    fn dhcp_discover_reaches_server_and_router_over_the_same_switch_path() {
+        for profile in [Profile::Server, Profile::Router] {
+            let (project, source, receiver) = discovery_fixture(profile);
+            assert!(project.host_ipv4(source.node, false).is_none());
+            let report = discover_dhcp(&project, source, receiver, 0x0800_0042).unwrap();
+            assert_eq!(
+                report,
+                discover_dhcp(&project, source, receiver, 0x0800_0042).unwrap()
+            );
+            let received = report.received.unwrap();
+            assert_eq!(received.time, Tick(2));
+            assert_eq!(received.to.host, receiver);
+            assert_eq!(received.from, (Ipv4Addr::UNSPECIFIED, DHCP_CLIENT_PORT));
+            assert_eq!(received.to.port, DHCP_SERVER_PORT);
+            assert_eq!(&received.data[236..244], &[99, 130, 83, 99, 53, 1, 1, 255]);
+            assert_eq!(dhcp::read_discover(&received.data).unwrap().1, 0x0800_0042);
+            assert!(report.trace.iter().any(|entry| matches!(entry.action,
+                Action::Sent { from, protocol: DHCP_DISCOVERY, headers, .. }
+                    if from == source && headers.addresses() == (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST)
+            )));
+            assert!(!report.trace.iter().any(|entry| matches!(
+                entry.action,
+                Action::Sent {
+                    protocol: Protocol::ArpRequest,
+                    ..
+                }
+            )));
+            assert_eq!(report.ports[&receiver].frames_received, 1);
+            assert!(project.host_ipv4(source.node, false).is_none());
+        }
+    }
+
+    #[test]
+    fn dhcp_discover_respects_power_and_actual_cable() {
+        let (mut project, source, receiver) = discovery_fixture(Profile::Server);
+        project.set_power(receiver.node, false).unwrap();
+        let off = discover_dhcp(&project, source, receiver, 7).unwrap();
+        assert!(off.received.is_none());
+        assert!(off.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason: Drop::DeviceUnpowered } if at == receiver
+        )));
+        project.set_power(receiver.node, true).unwrap();
+        let cable = project
+            .links()
+            .find(|(_, cable)| cable.ends.contains(&source))
+            .unwrap()
+            .0;
+        project
+            .apply(netlab_topology::Command::Disconnect(cable))
+            .unwrap();
+        let unplugged = discover_dhcp(&project, source, receiver, 7).unwrap();
+        assert!(unplugged.received.is_none());
+        assert!(unplugged.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason: Drop::Disconnected } if at == source
+        )));
+    }
 
     fn udp_fixture(hosts: &[Host; 2]) -> (UdpSend<'static>, UdpBinding) {
         let from = UdpBinding {

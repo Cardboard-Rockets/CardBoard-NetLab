@@ -321,6 +321,33 @@ fn deadline(now: Tick, duration: NonZeroU64) -> Result<Tick, LeaseError> {
         .ok_or(LeaseError::InvalidTime)
 }
 
+// BOOTP fixed header and DHCP option layout; selected subset only.
+// RFC 2131 §2, RFC 2132 §9.6. No relay, optional client hints or arbitrary input.
+pub(crate) const DISCOVER_LEN: usize = 300;
+const COOKIE: [u8; 4] = [99, 130, 83, 99];
+
+pub(crate) fn discover_payload(client: ClientId, transaction: u32) -> [u8; DISCOVER_LEN] {
+    let mut payload = [0; DISCOVER_LEN];
+    payload[..4].copy_from_slice(&[1, 1, 6, 0]); // BOOTREQUEST, Ethernet, 6 octets, hops
+    payload[4..8].copy_from_slice(&transaction.to_be_bytes());
+    payload[10] = 0x80; // broadcast flag
+    payload[28..34].copy_from_slice(&client.0);
+    payload[236..240].copy_from_slice(&COOKIE);
+    payload[240..244].copy_from_slice(&[53, 1, 1, 255]); // DHCPDISCOVER, END
+    payload
+}
+
+/// Recognize only the canonical DISCOVER profile we produce. No options or
+/// payload leave the simulator. The round-trip check also rejects relay fields.
+pub(crate) fn read_discover(payload: &[u8]) -> Option<(ClientId, u32)> {
+    if payload.len() != DISCOVER_LEN {
+        return None;
+    }
+    let client = ClientId(payload[28..34].try_into().ok()?);
+    let transaction = u32::from_be_bytes(payload[4..8].try_into().ok()?);
+    (payload == discover_payload(client, transaction)).then_some((client, transaction))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
