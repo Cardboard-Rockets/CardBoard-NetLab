@@ -28,6 +28,14 @@ struct Pending {
 
 impl Recovery {
     pub fn new() -> Self {
+        // The isolated dev bundle uses its own recovery area during native QA.
+        // Release builds always use the standard per-user location.
+        #[cfg(debug_assertions)]
+        if let Some(directory) = std::env::var_os("NETLAB_DEV_RECOVERY_DIR").map(PathBuf::from)
+            && directory.is_absolute()
+        {
+            return Self::at(Some(directory));
+        }
         let directory = std::env::var_os("HOME").map(|home| {
             PathBuf::from(home).join("Library/Application Support/CardBoard NetLab/Recovery")
         });

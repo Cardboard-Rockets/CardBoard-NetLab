@@ -3,7 +3,11 @@ set -eu
 test "$(uname -s)" = Darwin
 cd "$(dirname "$0")/.."
 cargo build --locked --offline -p netlab-desktop
-app="$PWD/target/local-ui/CardBoard NetLab.app"
+case "${1:-}" in
+    '') app="$PWD/target/local-ui/CardBoard NetLab.app" ;;
+    --isolated) app="$PWD/target/local-ui/CardBoard NetLab QA.app" ;;
+    *) printf 'Usage: %s [--isolated]\n' "$0" >&2; exit 2 ;;
+esac
 mkdir -p "$app/Contents/MacOS"
 cp target/debug/netlab-desktop "$app/Contents/MacOS/netlab-desktop"
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -21,6 +25,12 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+if [ "${1:-}" = --isolated ]; then
+    /usr/bin/plutil -replace CFBundleIdentifier -string org.cardboardrockets.netlab.development.qa "$app/Contents/Info.plist"
+    /usr/bin/plutil -replace CFBundleName -string "CardBoard NetLab QA" "$app/Contents/Info.plist"
+    /usr/bin/plutil -insert LSEnvironment -json '{}' "$app/Contents/Info.plist"
+    /usr/bin/plutil -insert LSEnvironment.NETLAB_DEV_RECOVERY_DIR -string "$PWD/target/local-ui/qa-recovery" "$app/Contents/Info.plist"
+fi
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"

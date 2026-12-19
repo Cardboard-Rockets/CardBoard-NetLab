@@ -1636,6 +1636,7 @@ name = "netlab-desktop"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "netlab-device-cli",
  "netlab-packet-core",
  "netlab-project-format",
  "netlab-simulation-core",

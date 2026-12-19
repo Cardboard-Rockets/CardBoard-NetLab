@@ -93,6 +93,14 @@ enum Text {
     EchoDrops,
     EchoDuplicate,
     HostAddress,
+    DeviceTerminal,
+    TerminalOffline,
+    TerminalInput,
+    TerminalRun,
+    DeviceHostname,
+    InterfaceAddress,
+    ConfigApply,
+    ConfigInvalid,
     HostApply,
     HostInvalid,
     EchoReady,
@@ -281,6 +289,20 @@ impl Locale {
             EchoDuplicate => (
                 "Two devices have the same IPv4 address.",
                 "У двух устройств совпадает IPv4-адрес.",
+            ),
+            DeviceTerminal => ("Device terminal", "Терминал устройства"),
+            TerminalOffline => (
+                "Virtual commands only. No access to macOS or the Internet.",
+                "Только виртуальные команды. Без доступа к macOS и Интернету.",
+            ),
+            TerminalInput => ("Command", "Команда"),
+            TerminalRun => ("Run", "Выполнить"),
+            DeviceHostname => ("Device hostname", "Имя устройства в терминале"),
+            InterfaceAddress => ("Interface IPv4 / prefix", "IPv4 интерфейса / префикс"),
+            ConfigApply => ("Apply", "Применить"),
+            ConfigInvalid => (
+                "Enter a valid value or leave it empty to clear.",
+                "Введите допустимое значение или очистите поле.",
             ),
             HostAddress => (
                 "IPv4 / prefix (empty to clear)",
@@ -799,6 +821,89 @@ impl EventFilter {
     }
 }
 
+#[derive(Default)]
+struct DeviceTerminal {
+    session: netlab_device_cli::Session,
+    input: String,
+    transcript: VecDeque<String>,
+}
+
+impl DeviceTerminal {
+    fn append(&mut self, line: String) {
+        const HISTORY: usize = 96;
+        const LINE: usize = 2048;
+        if self.transcript.len() == HISTORY {
+            self.transcript.pop_front();
+        }
+        self.transcript.push_back(line.chars().take(LINE).collect());
+    }
+
+    fn execute(&mut self, workspace: &mut Workspace, id: NodeId, locale: Locale) {
+        if self.input.trim().is_empty() {
+            self.input.clear();
+            return;
+        }
+        let line = std::mem::take(&mut self.input);
+        let prompt = self
+            .session
+            .prompt(&workspace.topology, id)
+            .unwrap_or_default();
+        self.append(format!("{prompt} {line}"));
+        let previous = workspace.topology.clone();
+        match self.session.execute(&mut workspace.topology, id, &line) {
+            Ok(reply) => {
+                workspace.record_if_changed(previous);
+                for line in reply.output.lines() {
+                    self.append(line.into());
+                }
+            }
+            Err(error) => {
+                let message = match locale {
+                    Locale::Ru => format!("Ошибка {:?}, столбец {}", error.kind, error.column),
+                    _ => format!("Error {:?}, column {}", error.kind, error.column),
+                };
+                self.append(message);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConfigDraft {
+    model: String,
+    input: String,
+    invalid: bool,
+}
+
+impl ConfigDraft {
+    fn update(&mut self, current: String) {
+        if self.model != current {
+            self.input.clone_from(&current);
+            self.model = current;
+            self.invalid = false;
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, locale: Locale, label: Text, limit: usize) -> bool {
+        ui.label(locale.get(label));
+        let applied = ui
+            .horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.input)
+                    .desired_width(125.0)
+                    .char_limit(limit);
+                if ui.add(edit).changed() {
+                    self.invalid = false;
+                }
+                ui.button(locale.get(Text::ConfigApply)).clicked()
+            })
+            .inner;
+        if self.invalid {
+            ui.colored_label(ui.visuals().error_fg_color, locale.get(Text::ConfigInvalid));
+        }
+        applied
+    }
+}
+
 struct Desktop {
     workspace: Workspace,
     locale: Locale,
@@ -807,6 +912,9 @@ struct Desktop {
     inspector_left: bool,
     inspector_visible: bool,
     device_windows: std::collections::BTreeSet<NodeId>,
+    terminals: BTreeMap<NodeId, DeviceTerminal>,
+    hostname_drafts: BTreeMap<NodeId, ConfigDraft>,
+    interface_drafts: BTreeMap<Endpoint, ConfigDraft>,
     pending_port: Option<Endpoint>,
     selected_cable: Option<LinkId>,
     rename: Option<(NodeId, String)>,
@@ -846,6 +954,9 @@ impl Desktop {
             inspector_left: false,
             inspector_visible: true,
             device_windows: Default::default(),
+            terminals: Default::default(),
+            hostname_drafts: Default::default(),
+            interface_drafts: Default::default(),
             pending_port: None,
             selected_cable: None,
             rename: None,
@@ -1530,6 +1641,32 @@ impl Desktop {
                             }
                         }
                         ui.collapsing(tr(Text::Config), |ui| {
+                            if matches!(profile, Profile::Router | Profile::Switch) {
+                                let draft = self.hostname_drafts.entry(id).or_default();
+                                draft.update(
+                                    self.workspace
+                                        .topology
+                                        .device_hostname(id, false)
+                                        .unwrap_or("")
+                                        .into(),
+                                );
+                                if draft.show(ui, self.locale, Text::DeviceHostname, 63) {
+                                    let previous = self.workspace.topology.clone();
+                                    let value = draft.input.trim();
+                                    draft.invalid = self
+                                        .workspace
+                                        .topology
+                                        .set_running_hostname(
+                                            id,
+                                            (!value.is_empty()).then(|| value.to_owned()),
+                                        )
+                                        .is_err();
+                                    if !draft.invalid {
+                                        self.workspace.record_if_changed(previous);
+                                    }
+                                }
+                            }
+
                             for (port, &medium) in profile.ports().iter().enumerate() {
                                 let endpoint = Endpoint {
                                     node: id,
@@ -1567,6 +1704,36 @@ impl Desktop {
                                 if let Some(state) = self.workspace.topology.link_state(endpoint) {
                                     ui.label(tr(link_state_label(state)));
                                 }
+                                if self.workspace.topology.permits_interface_ipv4(endpoint) {
+                                    ui.push_id(("interface-ipv4", id.get(), port), |ui| {
+                                        let draft =
+                                            self.interface_drafts.entry(endpoint).or_default();
+                                        draft.update(format_ipv4(
+                                            self.workspace.topology.interface_ipv4(endpoint, false),
+                                        ));
+                                        if let Some(name) = netlab_device_cli::interface_name(
+                                            profile,
+                                            endpoint.port,
+                                        ) {
+                                            ui.weak(name);
+                                        }
+                                        if draft.show(ui, self.locale, Text::InterfaceAddress, 24) {
+                                            let previous = self.workspace.topology.clone();
+                                            draft.invalid = parse_ipv4(&draft.input)
+                                                .and_then(|value| {
+                                                    self.workspace
+                                                        .topology
+                                                        .set_running_interface_ipv4(endpoint, value)
+                                                        .map_err(|_| ())
+                                                })
+                                                .is_err();
+                                            if !draft.invalid {
+                                                self.workspace.record_if_changed(previous);
+                                            }
+                                        }
+                                    });
+                                }
+
                                 if let Some(settings) =
                                     self.workspace.topology.copper_settings(endpoint, false)
                                 {
@@ -1786,6 +1953,9 @@ impl Desktop {
         self.path = path;
         self.migrated_source = migrated_source;
         self.device_windows.clear();
+        self.terminals.clear();
+        self.hostname_drafts.clear();
+        self.interface_drafts.clear();
         self.pending_port = None;
         self.selected_cable = None;
         self.rename = None;
@@ -2600,21 +2770,70 @@ impl eframe::App for Desktop {
         if self.allow_close && !self.recovery.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.terminals
+            .retain(|id, _| self.workspace.topology.node(*id).is_some());
+        self.hostname_drafts
+            .retain(|id, _| self.workspace.topology.node(*id).is_some());
+        self.interface_drafts
+            .retain(|end, _| self.workspace.topology.node(end.node).is_some());
+        let workspace = &mut self.workspace;
+        let terminals = &mut self.terminals;
         self.device_windows.retain(|&id| {
-            let Some(node) = self.workspace.topology.node(id) else {
+            let Some(node) = workspace.topology.node(id) else {
                 return false;
             };
             let name = node.name.clone();
+            let supports_cli = matches!(node.profile, Profile::Router | Profile::Switch);
             !ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("device", id.get())),
                 egui::ViewportBuilder::default()
                     .with_title(&name)
-                    .with_inner_size([350.0, 220.0]),
+                    .with_inner_size(if supports_cli {
+                        [550.0, 410.0]
+                    } else {
+                        [350.0, 220.0]
+                    }),
                 |dialog, class| {
                     let mut close = dialog.input(|i| i.viewport().close_requested());
                     let mut content = |ui: &mut egui::Ui| {
                         ui.heading(&name);
                         ui.label(format!("{} #{}", locale.get(Text::Device), id.get()));
+                        if supports_cli {
+                            ui.heading(locale.get(Text::DeviceTerminal));
+                            ui.weak(locale.get(Text::TerminalOffline));
+                            let terminal = terminals.entry(id).or_default();
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt(("terminal-log", id.get()))
+                                .stick_to_bottom(true)
+                                .max_height((ui.available_height() - 70.0).max(85.0))
+                                .show(ui, |ui| {
+                                    for line in &terminal.transcript {
+                                        ui.monospace(line);
+                                    }
+                                });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                let prompt = terminal
+                                    .session
+                                    .prompt(&workspace.topology, id)
+                                    .unwrap_or_default();
+                                ui.monospace(prompt);
+                                let field = ui.add(
+                                    egui::TextEdit::singleline(&mut terminal.input)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text(locale.get(Text::TerminalInput))
+                                        .desired_width(220.0)
+                                        .char_limit(512),
+                                );
+                                let enter = field.lost_focus()
+                                    && ui.input(|input| input.key_pressed(Key::Enter));
+                                if ui.button(locale.get(Text::TerminalRun)).clicked() || enter {
+                                    terminal.execute(workspace, id, locale);
+                                    field.request_focus();
+                                }
+                            });
+                        }
                         close |= ui.button(locale.get(Text::Close)).clicked();
                     };
                     if class == egui::ViewportClass::Embedded {
@@ -2632,6 +2851,38 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_changes_record_only_real_workspace_edits() {
+        let mut ws = Workspace::new();
+        ws.change(Change::Add {
+            profile: Profile::Router,
+            name: "Router".into(),
+            position: Position { x: 0, y: 0 },
+        });
+        let id = ws.topology.nodes().next().unwrap().0;
+        let mut term = DeviceTerminal::default();
+        for line in [
+            "enable", "conf t", "int g0/0", "shutdown", "shutdown", "invalid",
+        ] {
+            term.input = line.into();
+            term.execute(&mut ws, id, Locale::En);
+        }
+        let port = Endpoint { node: id, port: 0 };
+        assert_eq!(ws.topology.enabled(port, false), Some(false));
+        assert!(ws.history(false));
+        assert_eq!(ws.topology.enabled(port, false), Some(true));
+        assert!(
+            term.transcript
+                .iter()
+                .any(|line| line.contains("UnknownCommand"))
+        );
+        for _ in 0..110 {
+            term.append("test".into());
+        }
+        assert_eq!(term.transcript.len(), 96);
+        assert!(term.transcript.iter().all(|line| line == "test"));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn host_editor_requires_valid_cidr_but_can_clear_it() {

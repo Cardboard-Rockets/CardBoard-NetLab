@@ -57,3 +57,16 @@ verified. G1 is still tracked separately. Nothing is merged or published.
   round-trips both snapshots and keeps the topology name unchanged.
   Full offline workspace gate: 63 tests, Clippy, release build and 202
   dependency license passes. Nothing is visible in the native terminal yet.
+
+## Third checkpoint — native router/switch terminal
+- Each virtual router/switch owns a separate CLI session and bounded transcript.
+  The terminal and inspector use the same project state; failed and read-only
+  commands do not introduce history entries. Project replacement clears sessions.
+- Native macOS check in an isolated QA bundle: entered privileged, global and
+  interface modes; set `Edge-A` and `10.1.2.3/24`; shut the port down; saved
+  the settings; and confirmed the error for an unknown command. The inspector
+  independently displayed the matching hostname, address and disabled startup
+  state. The original workspace and Cisco application were not used for QA.
+- Offline workspace gate: 64 tests, Clippy, release build and 202 dependency
+  licenses. Still pending: interface changes in the reverse direction, two
+  simultaneous device windows, native CNL reload and the remaining CLI/PC tasks.
