@@ -16,6 +16,12 @@ impl NodeId {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct LinkId(u64);
 
+impl LinkId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Endpoint {
     pub node: NodeId,

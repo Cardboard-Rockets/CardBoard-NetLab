@@ -9,7 +9,7 @@ use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense,
 use netlab_project_format::Project;
 use netlab_simulation_core::{Applied, Command, DeviceId, Engine, Limits, Snapshot, Step, Tick};
 use netlab_topology::{
-    Applied as Edit, Command as Change, Endpoint, Medium, NodeId, Position, Profile,
+    Applied as Edit, Command as Change, Endpoint, LinkId, Medium, NodeId, Position, Profile,
 };
 use std::path::PathBuf;
 
@@ -85,6 +85,9 @@ enum Text {
     CancelLink,
     RemoveDevice,
     Disconnect,
+    Cable,
+    AdminDown,
+    CableRejected,
     AddSwitch,
     AddRouter,
     Inspector,
@@ -178,6 +181,15 @@ impl Locale {
             ),
             CancelLink => ("Cancel cable", "Отменить соединение"),
             RemoveDevice => ("Remove device", "Удалить устройство"),
+            Cable => ("Cable", "Кабель"),
+            AdminDown => (
+                "A connected port is disabled",
+                "Один из подключённых портов выключен",
+            ),
+            CableRejected => (
+                "Select distinct, compatible free ports.",
+                "Выберите разные совместимые свободные порты.",
+            ),
             Disconnect => ("Disconnect", "Отключить"),
             AddPc => ("Add PC", "Добавить ПК"),
             AddSwitch => ("Add switch", "Добавить коммутатор"),
@@ -472,6 +484,7 @@ struct Desktop {
     inspector_visible: bool,
     device_windows: std::collections::BTreeSet<NodeId>,
     pending_port: Option<Endpoint>,
+    selected_cable: Option<LinkId>,
     path: Option<PathBuf>,
     migrated_source: Option<PathBuf>,
     pending_file: Option<FileAction>,
@@ -494,6 +507,7 @@ impl Desktop {
             inspector_visible: true,
             device_windows: Default::default(),
             pending_port: None,
+            selected_cable: None,
             path: None,
             migrated_source: None,
             pending_file: None,
@@ -509,6 +523,7 @@ impl Desktop {
         if self.pending_file.is_none() && self.workspace.history(redo) {
             self.drag = None;
             self.pending_port = None;
+            self.selected_cable = None;
             self.notice = None;
         }
     }
@@ -542,6 +557,7 @@ impl Desktop {
                     }))
                     .min_size(egui::vec2(ui.available_width(), 31.0));
                     if ui.add(button).clicked() {
+                        self.selected_cable = None;
                         self.notice = (!self.workspace.add(kind)).then_some(Text::QueueError);
                     }
                     ui.add_space(4.0);
@@ -566,7 +582,42 @@ impl Desktop {
                 ui.add_space(12.0);
                 ui.heading(tr(Text::Inspector));
                 ui.add_space(9.0);
-                if let Some(id) = self.workspace.selected {
+                let cable = self.selected_cable.and_then(|selected| {
+                    self.workspace
+                        .topology
+                        .links()
+                        .find(|&(id, _)| id == selected)
+                        .map(|(id, link)| (id, *link))
+                });
+                if let Some((id, cable)) = cable {
+                    ui.label(format!(
+                        "{} · {:?} #{}",
+                        tr(Text::Cable),
+                        cable.medium,
+                        id.get()
+                    ));
+                    for end in cable.ends {
+                        if let Some(node) = self.workspace.topology.node(end.node) {
+                            ui.label(format!(
+                                "{} · {:?} {}",
+                                node.name,
+                                cable.medium,
+                                end.port + 1
+                            ));
+                        }
+                    }
+                    if cable
+                        .ends
+                        .iter()
+                        .any(|&port| self.workspace.topology.enabled(port, false) == Some(false))
+                    {
+                        ui.label(tr(Text::AdminDown));
+                    }
+                    if ui.button(tr(Text::Disconnect)).clicked() {
+                        self.workspace.change(Change::Disconnect(id));
+                        self.selected_cable = None;
+                    }
+                } else if let Some(id) = self.workspace.selected {
                     if let Some(node) = self.workspace.topology.node(id) {
                         ui.label(
                             RichText::new(format!(
@@ -629,7 +680,7 @@ impl Desktop {
                                     self.pending_port = None;
                                     self.notice = None;
                                 } else {
-                                    self.notice = Some(Text::QueueError);
+                                    self.notice = Some(Text::CableRejected);
                                 }
                             } else {
                                 self.pending_port = Some(end);
@@ -766,6 +817,7 @@ impl Desktop {
         self.migrated_source = migrated_source;
         self.device_windows.clear();
         self.pending_port = None;
+        self.selected_cable = None;
         self.notice = if matches!(action, FileAction::Recover) {
             Some(Text::Recovered)
         } else if self.migrated_source.is_some() {
@@ -935,6 +987,7 @@ impl Desktop {
                                                 });
                                             if let Some(drag) = self.drag {
                                                 self.workspace.selected = Some(drag.node);
+                                                self.selected_cable = None;
                                             }
                                         }
                                         egui::Event::PointerButton {
@@ -998,25 +1051,76 @@ impl Desktop {
                                     ui.visuals().text_color(),
                                 );
                             }
-                            for (_, link) in self.workspace.topology.links() {
+                            for (id, link) in self.workspace.topology.links() {
                                 let [a_end, b_end] = link.ends;
                                 if let (Some(a), Some(b)) = (
                                     self.workspace.topology.node(a_end.node),
                                     self.workspace.topology.node(b_end.node),
                                 ) {
                                     let offset = tile_size * 0.5;
-                                    let color = match link.medium {
-                                        Medium::Copper => Color32::from_rgb(58, 158, 133),
-                                        Medium::Serial => Color32::from_rgb(191, 131, 56),
-                                        Medium::Console => Color32::from_rgb(117, 128, 194),
+                                    let disabled = link.ends.iter().any(|&end| {
+                                        self.workspace.topology.enabled(end, false) == Some(false)
+                                    });
+                                    let color = if disabled {
+                                        ui.visuals().widgets.inactive.fg_stroke.color
+                                    } else {
+                                        match link.medium {
+                                            Medium::Copper => Color32::from_rgb(58, 158, 133),
+                                            Medium::Serial => Color32::from_rgb(191, 131, 56),
+                                            Medium::Console => Color32::from_rgb(117, 128, 194),
+                                        }
                                     };
+                                    let a_point =
+                                        to_screen(position(a_end.node, a.position)) + offset;
+                                    let b_point =
+                                        to_screen(position(b_end.node, b.position)) + offset;
+                                    let selected = self.selected_cable == Some(id);
                                     painter.line_segment(
-                                        [
-                                            to_screen(position(a_end.node, a.position)) + offset,
-                                            to_screen(position(b_end.node, b.position)) + offset,
-                                        ],
-                                        Stroke::new(2.0_f32, color),
+                                        [a_point, b_point],
+                                        Stroke::new(
+                                            if selected { 3.5_f32 } else { 2.0_f32 },
+                                            color,
+                                        ),
                                     );
+                                    let label = (a_point + (b_point - a_point) * 0.5)
+                                        + egui::vec2(0.0, -17.0);
+                                    let badge = egui::Rect::from_center_size(
+                                        label,
+                                        egui::vec2((16.0 * scale).clamp(8.0, 25.0), 19.0),
+                                    );
+                                    let in_node = [(a_end.node, a), (b_end.node, b)]
+                                        .into_iter()
+                                        .any(|(node_id, node)| {
+                                            egui::Rect::from_min_size(
+                                                to_screen(position(node_id, node.position)),
+                                                tile_size,
+                                            )
+                                            .intersects(badge)
+                                        });
+                                    if clipped.intersects(badge) && !in_node {
+                                        let caption = format!("{}", id.get());
+                                        let button = ui
+                                            .put(
+                                                badge,
+                                                egui::Button::new(
+                                                    RichText::new(caption).size(10.0),
+                                                )
+                                                .selected(selected),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{} · {:?} · {}:{} ↔ {}:{}",
+                                                tr(Text::Cable),
+                                                link.medium,
+                                                a.name,
+                                                a_end.port + 1,
+                                                b.name,
+                                                b_end.port + 1
+                                            ));
+                                        if button.clicked() && self.pending_file.is_none() {
+                                            self.selected_cable = Some(id);
+                                            self.workspace.selected = None;
+                                        }
+                                    }
                                 }
                             }
                             for (id, node) in nodes {

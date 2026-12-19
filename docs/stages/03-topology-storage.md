@@ -15,3 +15,5 @@ Verified on macOS: New Project offered Keep editing / Discard changes. Native Qu
 Verified the zoom controls on native macOS: 100% → 156% → 100%. A regression test converts pointer delta to world units at 200%; physical trackpad pan and zoom gestures are not certified. Full offline foundation verification (including release build and 200 dependency licenses) passed at the recovery checkpoint.
 
 Schema 2 persists current and saved port settings independently. On the Mac, a PC port was opened as currently enabled and saved disabled; restoring saved settings turned the current setting off. A v1 file was opened, then migrated into a separate v2 file: the original was still schema 1 and the topology bytes matched. See ADR 0003.
+
+Native cable inspector checked: selected the cable by number, saw both endpoints, detached it and restored it with Undo. Turning off one current port was shown in the cable inspector without deleting the physical cable.
