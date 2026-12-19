@@ -100,6 +100,9 @@ enum Text {
     Switch,
     Router,
     CanvasHint,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
     Device,
     Close,
     Showing,
@@ -180,6 +183,9 @@ impl Locale {
             Pc => ("PC", "ПК"),
             Switch => ("Switch", "Коммутатор"),
             Router => ("Router", "Маршрутизатор"),
+            ZoomIn => ("Zoom in", "Приблизить"),
+            ZoomOut => ("Zoom out", "Отдалить"),
+            ResetZoom => ("Reset zoom", "Сбросить масштаб"),
             CanvasHint => (
                 "Click to inspect · double-click to open",
                 "Нажмите для выбора · дважды для открытия",
@@ -407,11 +413,12 @@ struct DeviceDrag {
     origin: Position,
     pointer: egui::Pos2,
     preview: Option<Position>,
+    scale: f32,
 }
 
 impl DeviceDrag {
     fn position(self, cursor: egui::Pos2) -> Position {
-        let delta = cursor - self.pointer;
+        let delta = (cursor - self.pointer) / self.scale;
         let axis = |origin: i32, pixels: f32| {
             origin
                 .saturating_add(pixels.round() as i32)
@@ -436,6 +443,7 @@ struct Desktop {
     path: Option<PathBuf>,
     pending_file: Option<FileAction>,
     drag: Option<DeviceDrag>,
+    zoom: f32,
     allow_close: bool,
     recovery: recovery::Recovery,
     notice: Option<Text>,
@@ -456,6 +464,7 @@ impl Desktop {
             path: None,
             pending_file: None,
             drag: None,
+            zoom: 1.0,
             allow_close: false,
             recovery: recovery::Recovery::new(),
             notice: None,
@@ -666,6 +675,7 @@ impl Desktop {
         }
         self.workspace = ws;
         self.drag = None;
+        self.zoom = 1.0;
         self.path = path;
         self.device_windows.clear();
         self.pending_port = None;
@@ -712,9 +722,39 @@ impl Desktop {
     fn canvas(&mut self, ctx: &Context) {
         let tr = |key| self.locale.get(key);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(tr(Text::Workspace));
+            ui.horizontal(|ui| {
+                ui.heading(tr(Text::Workspace));
+                ui.separator();
+                let enabled = self.drag.is_none();
+                if ui
+                    .add_enabled(enabled, egui::Button::new("−"))
+                    .on_hover_text(tr(Text::ZoomOut))
+                    .clicked()
+                {
+                    self.zoom = (self.zoom / 1.25).clamp(0.5, 2.0);
+                }
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new(format!("{:.0}%", self.zoom * 100.0)),
+                    )
+                    .on_hover_text(tr(Text::ResetZoom))
+                    .clicked()
+                {
+                    self.zoom = 1.0;
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("+"))
+                    .on_hover_text(tr(Text::ZoomIn))
+                    .clicked()
+                {
+                    self.zoom = (self.zoom * 1.25).clamp(0.5, 2.0);
+                }
+            });
             ui.label(tr(Text::CanvasHint));
             ui.add_space(8.0);
+            let scale = self.zoom;
+            let tile_size = egui::vec2(122.0, 54.0) * scale;
             let scene = ui.visuals().extreme_bg_color;
             let grid = ui.visuals().widgets.noninteractive.bg_stroke.color;
             egui::Frame::new()
@@ -745,10 +785,10 @@ impl Desktop {
                             let (min_x, min_y, max_x, max_y) = extents;
                             let width = ui
                                 .available_width()
-                                .max((max_x as f32 - min_x as f32) + 154.0);
+                                .max(((max_x as f32 - min_x as f32) + 154.0) * scale);
                             let height = ui
                                 .available_height()
-                                .max((max_y as f32 - min_y as f32) + 76.0);
+                                .max(((max_y as f32 - min_y as f32) + 76.0) * scale);
                             let (response, painter) =
                                 ui.allocate_painter(Vec2::new(width, height), Sense::hover());
                             let rect = response.rect;
@@ -761,7 +801,7 @@ impl Desktop {
                                     + egui::vec2(
                                         p.x as f32 - min_x as f32,
                                         p.y as f32 - min_y as f32,
-                                    )
+                                    ) * scale
                             };
                             if self.pending_file.is_none() {
                                 let events = ui.input(|input| input.events.clone());
@@ -782,7 +822,7 @@ impl Desktop {
                                                 .filter(|(_, node)| {
                                                     egui::Rect::from_min_size(
                                                         to_screen(node.position),
-                                                        egui::vec2(122.0, 54.0),
+                                                        tile_size,
                                                     )
                                                     .contains(pos)
                                                 })
@@ -792,6 +832,7 @@ impl Desktop {
                                                     origin: data.position,
                                                     pointer: pos,
                                                     preview: None,
+                                                    scale,
                                                 });
                                             if let Some(drag) = self.drag {
                                                 self.workspace.selected = Some(drag.node);
@@ -864,7 +905,7 @@ impl Desktop {
                                     self.workspace.topology.node(a_end.node),
                                     self.workspace.topology.node(b_end.node),
                                 ) {
-                                    let offset = egui::vec2(61.0, 27.0);
+                                    let offset = tile_size * 0.5;
                                     let color = match link.medium {
                                         Medium::Copper => Color32::from_rgb(58, 158, 133),
                                         Medium::Serial => Color32::from_rgb(191, 131, 56),
@@ -883,7 +924,7 @@ impl Desktop {
                                 let kind = Kind::from(node.profile);
                                 let card = egui::Rect::from_min_size(
                                     to_screen(position(id, node.position)),
-                                    egui::vec2(122.0, 54.0),
+                                    tile_size,
                                 );
                                 if !card.intersects(clipped) {
                                     continue;
@@ -915,15 +956,15 @@ impl Desktop {
                                     egui::StrokeKind::Inside,
                                 );
                                 painter.circle_filled(
-                                    card.left_center() + egui::vec2(10.0, 0.0),
-                                    2.5,
+                                    card.left_center() + egui::vec2(10.0 * scale, 0.0),
+                                    2.5 * scale,
                                     kind.color(),
                                 );
                                 painter.with_clip_rect(card.shrink(5.0)).text(
-                                    card.center() + egui::vec2(4.0, 0.0),
+                                    card.center() + egui::vec2(4.0 * scale, 0.0),
                                     Align2::CENTER_CENTER,
                                     &node.name,
-                                    FontId::proportional(11.0),
+                                    FontId::proportional((11.0 * scale).max(8.0)),
                                     ui.visuals().text_color(),
                                 );
                             }
@@ -1177,6 +1218,23 @@ mod tests {
     fn metal_backend_is_compiled_in() {
         assert!(wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
     }
+    #[test]
+    fn moving_at_zoom_uses_world_units() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Pc));
+        let drag = DeviceDrag {
+            node: ws.selected.unwrap(),
+            origin: Position { x: 16, y: 16 },
+            pointer: egui::pos2(300.0, 100.0),
+            preview: None,
+            scale: 2.0,
+        };
+        assert_eq!(
+            drag.position(egui::pos2(400.0, 60.0)),
+            Position { x: 66, y: 0 }
+        );
+    }
+
     #[test]
     fn history_keeps_runtime_for_kept_nodes_and_does_not_recycle_ids() {
         let mut ws = Workspace::new();
