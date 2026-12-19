@@ -219,3 +219,15 @@ expired or other router's leases appear. The standalone config interpreter
 correctly reports that it has no runtime rather than inventing bindings.
 An automated desktop test verifies real allocation and expiry without
 any saved configuration changes. Native router QA is still pending.
+
+## DHCP lease maintenance on the virtual wire
+
+PC Command Prompt adds `ipconfig /renew` and `ipconfig /release`.
+A client without an address acquires it; an active lease sends unicast
+DHCPREQUEST, observes the matching ACK and only then updates local expiry.
+DHCPRELEASE has no ACK; the client stops using the address, but the
+server only frees it on delivery or expiry. The server and client keep
+separate lease state, and repeating a successful renewal with the same
+transaction does not lengthen the lease twice. See [RFC 2131 §4.4.5–6](https://www.rfc-editor.org/rfc/rfc2131.html#section-4.4.5).
+Checks include framing, failed delivery, expiry, reuse and the PC console.
+This is manual same-segment maintenance, not automatic T1/T2 or rebinding.

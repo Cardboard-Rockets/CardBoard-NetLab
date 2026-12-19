@@ -11,6 +11,7 @@ pub(crate) fn label(locale: Locale, en: &'static str, ru: &'static str) -> &'sta
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DhcpProblem {
+    NoLease,
     NoService,
     ManyServices,
     InvalidService,
@@ -22,6 +23,7 @@ impl DhcpProblem {
     pub(crate) fn message(self, locale: Locale) -> String {
         let tr = |en, ru| label(locale, en, ru);
         match self {
+            Self::NoLease => tr("No active DHCP lease.", "Нет действующей аренды DHCP.").into(),
             Self::NoService => {
                 tr("No DHCP service configured.", "Служба DHCP не настроена.").into()
             }
@@ -99,6 +101,26 @@ impl Workspace {
     }
 
     pub(crate) fn acquire_ipv4(&mut self, id: NodeId) -> Result<DhcpReport, DhcpProblem> {
+        self.request_ipv4(id, false)
+    }
+
+    pub(crate) fn renew_ipv4(&mut self, id: NodeId) -> Result<DhcpReport, DhcpProblem> {
+        self.request_ipv4(id, true)
+    }
+
+    pub(crate) fn release_ipv4(&mut self, id: NodeId) -> Result<bool, DhcpProblem> {
+        if self.dhcp_address(id).is_none() {
+            return Err(DhcpProblem::NoLease);
+        }
+        let (_, runtime) = self.dhcp.as_mut().ok_or(DhcpProblem::NoLease)?;
+        self.transaction = self.transaction.wrapping_add(1);
+        runtime
+            .release(Endpoint { node: id, port: 0 }, self.transaction)
+            .map(|report| report.released)
+            .map_err(|_| DhcpProblem::InvalidService)
+    }
+
+    fn request_ipv4(&mut self, id: NodeId, renew: bool) -> Result<DhcpReport, DhcpProblem> {
         if self.topology.nodes().count() > MAX_INTERACTIVE_NODES {
             return Err(DhcpProblem::TooLarge);
         }
@@ -127,9 +149,13 @@ impl Workspace {
         }
         let (_, runtime) = self.dhcp.as_mut().ok_or(DhcpProblem::InvalidService)?;
         self.transaction = self.transaction.wrapping_add(1);
-        let report = runtime
-            .acquire(Endpoint { node: id, port: 0 }, self.transaction)
-            .map_err(|_| DhcpProblem::InvalidService)?;
+        let client = Endpoint { node: id, port: 0 };
+        let report = if renew {
+            runtime.renew(client, self.transaction)
+        } else {
+            runtime.acquire(client, self.transaction)
+        }
+        .map_err(|_| DhcpProblem::InvalidService)?;
         if report.address.is_none() {
             let cause = report
                 .trace

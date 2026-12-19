@@ -617,12 +617,42 @@ pub struct DhcpAddress {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DhcpReport {
     pub address: Option<DhcpAddress>,
+    /// True only when the virtual server processed DHCPRELEASE; there is no ACK.
+    pub released: bool,
     pub ports: BTreeMap<Endpoint, PortCounters>,
     pub trace: Vec<Entry>,
     pub trace_truncated: bool,
 }
 
+#[derive(Clone, Copy)]
+enum DhcpFlow {
+    Acquire,
+    Renew {
+        address: Ipv4Addr,
+        requested_at: Tick,
+    },
+    Release(Ipv4Addr),
+}
+
+impl DhcpFlow {
+    fn existing(self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Acquire => None,
+            Self::Renew { address, .. } | Self::Release(address) => Some(address),
+        }
+    }
+
+    fn first(self) -> dhcp::Message {
+        match self {
+            Self::Acquire => dhcp::Message::Discover,
+            Self::Renew { .. } => dhcp::Message::Renew,
+            Self::Release(_) => dhcp::Message::Release,
+        }
+    }
+}
+
 struct DhcpExchange<'a> {
+    flow: DhcpFlow,
     receiver: Endpoint,
     server: Ipv4Addr,
     server_mac: Mac,
@@ -636,6 +666,7 @@ struct DhcpExchange<'a> {
     candidate: Option<Ipv4Addr>,
     pending_ack: Option<dhcp::Lease>,
     address: Option<DhcpAddress>,
+    released: bool,
 }
 
 impl DhcpExchange<'_> {
@@ -652,22 +683,34 @@ impl DhcpExchange<'_> {
     fn frame(&self, message: dhcp::Message) -> Frame {
         use dhcp::Message::*;
         let reply = matches!(message, Offer | Ack);
+        let existing = self.flow.existing();
+        let options = self.options(self.candidate.unwrap_or(Ipv4Addr::UNSPECIFIED));
+        // Retain the virtual server MAC from the original exchange. Manual
+        // renewal and release are unicast on the same simulated segment.
         let mut frame = Frame::new(
             if reply {
                 self.server_mac
             } else {
                 self.client_mac
             },
-            Mac::BROADCAST,
+            existing.map_or(Mac::BROADCAST, |_| {
+                if reply {
+                    self.client_mac
+                } else {
+                    self.server_mac
+                }
+            }),
             if reply {
                 self.server
             } else {
-                Ipv4Addr::UNSPECIFIED
+                existing.unwrap_or(Ipv4Addr::UNSPECIFIED)
             },
-            Ipv4Addr::BROADCAST,
+            existing.map_or(
+                Ipv4Addr::BROADCAST,
+                |ip| if reply { ip } else { self.server },
+            ),
             if reply { DHCP_REPLY } else { DHCP_DISCOVERY },
         );
-        let options = self.options(self.candidate.unwrap_or(Ipv4Addr::UNSPECIFIED));
         frame.data = dhcp::exchange_payload(
             message,
             dhcp::ClientId(self.client_mac.0),
@@ -688,9 +731,15 @@ pub struct DhcpSession<'a> {
     pool: dhcp::Pool,
     book: dhcp::LeaseBook,
     in_use: BTreeSet<Ipv4Addr>,
-    acknowledged: BTreeSet<Endpoint>,
+    acknowledged: BTreeMap<Endpoint, ClientLease>,
     require_client_mode: bool,
     now: Tick,
+}
+
+#[derive(Clone, Copy)]
+struct ClientLease {
+    address: DhcpAddress,
+    renewal: Option<(u32, Tick)>,
 }
 
 impl<'a> DhcpSession<'a> {
@@ -745,7 +794,7 @@ impl<'a> DhcpSession<'a> {
             ),
             pool,
             in_use,
-            acknowledged: BTreeSet::new(),
+            acknowledged: BTreeMap::new(),
             require_client_mode: false,
             now: Tick(0),
         })
@@ -780,27 +829,13 @@ impl<'a> DhcpSession<'a> {
     pub fn advance(&mut self, now: Tick) -> Result<(), dhcp::LeaseError> {
         self.book.advance(now)?;
         self.now = now;
-        self.acknowledged.retain(|client| {
-            Mac::for_node(client.node)
-                .ok()
-                .and_then(|mac| self.book.lease(dhcp::ClientId(mac.0)))
-                .is_some()
-        });
+        self.acknowledged
+            .retain(|_, client| client.address.lease.expires > now);
         Ok(())
     }
 
     pub fn address(&self, client: Endpoint) -> Option<DhcpAddress> {
-        if !self.acknowledged.contains(&client) {
-            return None;
-        }
-        let mac = Mac::for_node(client.node).ok()?;
-        let lease = self.book.lease(dhcp::ClientId(mac.0))?;
-        Some(DhcpAddress {
-            lease,
-            prefix: self.pool.prefix(),
-            router: self.pool.gateway(),
-            dns: self.pool.dns(),
-        })
+        self.acknowledged.get(&client).map(|lease| lease.address)
     }
 
     /// Ping with virtual leases from this runtime and the snapshot's ordinary
@@ -859,26 +894,70 @@ impl<'a> DhcpSession<'a> {
     /// Schedule one same-segment acquisition and retain only an acknowledged
     /// address as client state. Traces use a single monotonic virtual timeline.
     pub fn acquire(&mut self, source: Endpoint, transaction: u32) -> Result<DhcpReport, Error> {
+        self.exchange(source, transaction, DhcpFlow::Acquire)
+    }
+
+    /// Explicit unicast REQUEST; the client changes its expiry only after ACK.
+    pub fn renew(&mut self, source: Endpoint, transaction: u32) -> Result<DhcpReport, Error> {
+        let flow = self
+            .acknowledged
+            .get_mut(&source)
+            .map_or(DhcpFlow::Acquire, |current| {
+                let origin = current
+                    .renewal
+                    .filter(|&(last, _)| last == transaction)
+                    .map_or(self.now, |(_, tick)| tick);
+                current.renewal = Some((transaction, origin));
+                DhcpFlow::Renew {
+                    address: current.address.lease.address,
+                    requested_at: origin,
+                }
+            });
+        self.exchange(source, transaction, flow)
+    }
+
+    /// Stop using this address after sending RELEASE, even if delivery fails.
+    /// The server does not free the address unless it receives RELEASE or the
+    /// independent server-side lease expires.
+    pub fn release(&mut self, source: Endpoint, transaction: u32) -> Result<DhcpReport, Error> {
+        let address = self.address(source).ok_or(Error::InvalidDhcpService)?;
+        let report = self.exchange(
+            source,
+            transaction,
+            DhcpFlow::Release(address.lease.address),
+        )?;
+        self.acknowledged.remove(&source);
+        Ok(report)
+    }
+
+    fn exchange(
+        &mut self,
+        source: Endpoint,
+        transaction: u32,
+        flow: DhcpFlow,
+    ) -> Result<DhcpReport, Error> {
         if self.require_client_mode && !self.project.dhcp_client(source.node, false) {
             return Err(Error::InvalidDhcpService);
         }
         let client_mac = dhcp_endpoints(self.project.as_ref(), source, self.receiver)?;
         let exchange = DhcpExchange {
+            flow,
             receiver: self.receiver,
             server: self.server,
             server_mac: Mac::for_node(self.receiver.node)?,
             client_mac,
             transaction,
-            expected: dhcp::Message::Discover,
+            expected: flow.first(),
             clock_base: self.now,
             pool: &self.pool,
             book: &mut self.book,
             in_use: &self.in_use,
-            candidate: None,
+            candidate: flow.existing(),
             pending_ack: None,
             address: None,
+            released: false,
         };
-        let frame = exchange.frame(dhcp::Message::Discover);
+        let frame = exchange.frame(flow.first());
         let mut lab = empty_lab(
             Cow::Borrowed(self.project.as_ref()),
             source,
@@ -894,19 +973,24 @@ impl<'a> DhcpSession<'a> {
         for entry in &mut trace {
             entry.time = offset_tick(self.now, entry.time).ok_or(Error::Scheduler)?;
         }
-        let address = lab
-            .dhcp_exchange
-            .take()
-            .and_then(|exchange| exchange.address);
+        let (address, released) = lab.dhcp_exchange.take().map_or((None, false), |exchange| {
+            (exchange.address, exchange.released)
+        });
         let report = DhcpReport {
             address,
+            released,
             ports: lab.counters,
             trace,
             trace_truncated: lab.trace_truncated,
         };
         self.advance(end).map_err(|_| Error::Scheduler)?;
-        if address.is_some() {
-            self.acknowledged.insert(source);
+        if let Some(address) = address.filter(|value| value.lease.expires > end) {
+            let renewal = match flow {
+                DhcpFlow::Renew { requested_at, .. } => Some((transaction, requested_at)),
+                _ => None,
+            };
+            self.acknowledged
+                .insert(source, ClientLease { address, renewal });
         }
         Ok(report)
     }
@@ -1412,7 +1496,7 @@ impl Lab<'_> {
         let Some(mut exchange) = self.dhcp_exchange.take() else {
             return false;
         };
-        let request = matches!(exchange.expected, Discover | Request);
+        let request = matches!(exchange.expected, Discover | Request | Renew | Release);
         let target = if request {
             exchange.receiver
         } else {
@@ -1460,6 +1544,33 @@ impl Lab<'_> {
                         exchange.pending_ack = Some(lease);
                         Some(Ack)
                     })
+            }
+            Renew => {
+                let address = exchange.candidate.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                exchange
+                    .book
+                    .renew(client, exchange.transaction, address, now, exchange.in_use)
+                    .map(|mut lease| {
+                        // The client uses its own REQUEST send tick as the lease origin.
+                        if let DhcpFlow::Renew { requested_at, .. } = exchange.flow
+                            && let Some(expiry) = offset_tick(
+                                requested_at,
+                                Tick(u64::from(dhcp::LEASE_SECONDS) * TICKS_PER_SECOND),
+                            )
+                        {
+                            lease.expires = lease.expires.min(expiry);
+                        }
+                        exchange.pending_ack = Some(lease);
+                        Some(Ack)
+                    })
+            }
+            Release => {
+                let address = exchange.candidate.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                exchange.book.release(client, address, now).map(|()| {
+                    exchange.released = true;
+                    self.complete = true;
+                    None
+                })
             }
             Ack => {
                 exchange.address = exchange.pending_ack.map(|lease| DhcpAddress {
@@ -2136,6 +2247,95 @@ mod tests {
             assert_eq!(lease.dns, Some(ip(2)));
         }
         assert!(service.echo(first, ip(14)).unwrap().rtt.is_some());
+    }
+
+    #[test]
+    fn dhcp_renews_and_releases_with_unicast_packets_then_reuses_the_address() {
+        let (mut project, first, server) = discovery_fixture(Profile::Server);
+        configure_dhcp_server(&mut project, server, Profile::Server);
+        let second = project
+            .nodes()
+            .find(|(id, n)| *id != first.node && n.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        let ip = Ipv4Addr::new(192, 168, 10, 10);
+        let server_ip = project.host_ipv4(server.node, false).unwrap().address();
+        let pool = dhcp::Pool::new(ip, 24, 1, None, None, &[]).unwrap();
+        let mut service = DhcpSession::new(&project, server, pool).unwrap();
+        let initial = service.acquire(first, 1).unwrap().address.unwrap();
+        let after = service.renew(first, 2).unwrap();
+        let renewed = after.address.unwrap();
+        assert_eq!(renewed.lease.address, ip);
+        assert!(renewed.lease.expires > initial.lease.expires);
+        assert_eq!(service.address(first), Some(renewed));
+        let messages: Vec<_> = after
+            .trace
+            .iter()
+            .filter_map(|entry| match entry.action {
+                Action::DhcpMessage { at, message } => Some((at, message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [(server, dhcp::Message::Renew), (first, dhcp::Message::Ack)]
+        );
+        assert!(after.trace.iter().any(|entry| matches!(entry.action,
+            Action::Sent { from, headers, .. } if from == first
+                && headers.addresses() == (ip, server_ip)
+                && headers.macs().1 == Mac::for_node(server.node).unwrap().0
+        )));
+        assert_eq!(service.renew(first, 2).unwrap().address, Some(renewed));
+        let released = service.release(first, 3).unwrap();
+        assert!(released.released);
+        let messages: Vec<_> = released
+            .trace
+            .iter()
+            .filter_map(|entry| match entry.action {
+                Action::DhcpMessage { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages, [dhcp::Message::Release]);
+        assert!(service.address(first).is_none());
+        assert_eq!(service.bindings().count(), 0);
+        let next = service
+            .renew(
+                Endpoint {
+                    node: second,
+                    port: 0,
+                },
+                4,
+            )
+            .unwrap()
+            .address
+            .unwrap();
+        assert_eq!(next.lease.address, ip);
+    }
+
+    #[test]
+    fn failed_dhcp_delivery_does_not_extend_or_free_server_binding() {
+        let (mut project, pc, server) = discovery_fixture(Profile::Server);
+        configure_dhcp_server(&mut project, server, Profile::Server);
+        let pool =
+            dhcp::Pool::new(Ipv4Addr::new(192, 168, 10, 10), 24, 1, None, None, &[]).unwrap();
+        let mut service = DhcpSession::new(&project, server, pool).unwrap();
+        let lease = service.acquire(pc, 1).unwrap().address.unwrap();
+        // Fault fixture: change only the link snapshot, retaining runtime
+        // leases to exercise an interruption after successful acquisition.
+        service
+            .project
+            .to_mut()
+            .set_power(server.node, false)
+            .unwrap();
+        assert!(service.renew(pc, 2).unwrap().address.is_none());
+        assert_eq!(service.address(pc), Some(lease));
+        assert_eq!(service.bindings().next().unwrap().1, lease.lease);
+        assert!(!service.release(pc, 3).unwrap().released);
+        assert!(service.address(pc).is_none());
+        assert_eq!(service.bindings().next().unwrap().1, lease.lease);
+        service.advance(lease.lease.expires).unwrap();
+        assert_eq!(service.bindings().count(), 0);
     }
 
     #[test]

@@ -327,7 +327,7 @@ impl ComputerDesktop {
 
     fn command(
         &mut self,
-        workspace: &Workspace,
+        workspace: &mut Workspace,
         id: NodeId,
         input: &str,
         locale: Locale,
@@ -361,8 +361,37 @@ impl ComputerDesktop {
         let lower = input.to_ascii_lowercase();
         let args: Vec<_> = lower.split_ascii_whitespace().collect();
         match args.as_slice() {
-            ["help"] => {
-                one("ipconfig · ipconfig /all · ping <IPv4> · arp -a · nslookup <hostname>")
+            ["help"] => one(
+                "ipconfig · ipconfig /all · ipconfig /renew · ipconfig /release · ping <IPv4> · arp -a · nslookup <hostname>",
+            ),
+            ["ipconfig", mode @ ("/renew" | "/release")] => {
+                if !project.dhcp_client(id, false) {
+                    return one(tr(
+                        "Switch IPv4 to Automatic (DHCP) first.",
+                        "Сначала включите автоматический IPv4 (DHCP).",
+                    ));
+                }
+                self.last_probe = None;
+                if *mode == "/renew" {
+                    match workspace.renew_ipv4(id) {
+                        Ok(report) => report.address.map_or_else(Vec::new, |address| {
+                            vec![format!(
+                                "IPv4: {}/{} (DHCP)",
+                                address.lease.address, address.prefix
+                            )]
+                        }),
+                        Err(problem) => vec![problem.message(locale)],
+                    }
+                } else {
+                    match workspace.release_ipv4(id) {
+                        Ok(true) => one(tr("DHCP lease released.", "Аренда DHCP освобождена.")),
+                        Ok(false) => one(tr(
+                            "Local address cleared. The DHCP server did not receive RELEASE.",
+                            "Локальный адрес очищен. Сервер DHCP не получил RELEASE.",
+                        )),
+                        Err(problem) => vec![problem.message(locale)],
+                    }
+                }
             }
             ["ipconfig"] | ["ipconfig", "/all"] => {
                 let configured = workspace
@@ -485,7 +514,7 @@ impl ComputerDesktop {
                     )),
                 }
             }
-            ["tracert", ..] | ["ipconfig", "/release" | "/renew"] => one(tr(
+            ["tracert", ..] => one(tr(
                 "This command needs a virtual protocol not available yet.",
                 "Протокол для этой команды пока не реализован.",
             )),
@@ -605,20 +634,21 @@ mod tests {
         ws.record_if_changed(before);
         let mut view = ComputerDesktop::default();
         assert!(
-            view.command(&ws, pc, "nslookup lab.example", Locale::En)[0].contains("Acquire a DHCP")
+            view.command(&mut ws, pc, "nslookup lab.example", Locale::En)[0]
+                .contains("Acquire a DHCP")
         );
         ws.acquire_ipv4(pc).unwrap();
         let revision = ws.revision;
         assert_eq!(
-            view.command(&ws, pc, "nslookup LAB.example.", Locale::En),
+            view.command(&mut ws, pc, "nslookup LAB.example.", Locale::En),
             ["lab.example: 192.168.10.2 · TTL 30"]
         );
         assert_eq!(
-            view.command(&ws, pc, "nslookup unknown.example", Locale::En),
+            view.command(&mut ws, pc, "nslookup unknown.example", Locale::En),
             ["NXDOMAIN: unknown.example"]
         );
         assert!(
-            view.command(&ws, pc, "nslookup https://lab.example", Locale::En)[0]
+            view.command(&mut ws, pc, "nslookup https://lab.example", Locale::En)[0]
                 .contains("Invalid")
         );
         assert_eq!(ws.revision, revision);
@@ -629,7 +659,60 @@ mod tests {
             .unwrap();
         ws.record_if_changed(before);
         ws.acquire_ipv4(pc).unwrap();
-        assert!(view.command(&ws, pc, "nslookup lab.example", Locale::En)[0].contains("timed out"));
+        assert!(
+            view.command(&mut ws, pc, "nslookup lab.example", Locale::En)[0].contains("timed out")
+        );
+    }
+
+    #[test]
+    fn pc_commands_renew_and_release_without_editing_saved_configuration() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(crate::Kind::Pc));
+        let pc = ws.selected.unwrap();
+        assert!(ws.add(crate::Kind::Server));
+        let server = ws.selected.unwrap();
+        let endpoint = |node| Endpoint { node, port: 0 };
+        assert!(ws.change(Command::Connect {
+            a: endpoint(pc),
+            b: endpoint(server),
+            cable: Some(Medium::Copper)
+        }));
+        set_ip(&mut ws, server, "192.168.10.2/24").unwrap();
+        let pool =
+            netlab_topology::DhcpPool::new(Ipv4Addr::new(192, 168, 10, 10), 24, 1, None, None, &[])
+                .unwrap();
+        ws.topology
+            .set_running_dhcp_pool(endpoint(server), Some(pool))
+            .unwrap();
+        let mut view = ComputerDesktop::default();
+        assert!(view.command(&mut ws, pc, "ipconfig /renew", Locale::En)[0].contains("Automatic"));
+        assert!(ws.auto_ipv4(pc, true));
+        let revision = ws.revision;
+        assert!(
+            view.command(&mut ws, pc, "ipconfig /release", Locale::En)[0].contains("No active")
+        );
+        let expected = ["IPv4: 192.168.10.10/24 (DHCP)"];
+        assert_eq!(
+            view.command(&mut ws, pc, "ipconfig /renew", Locale::En),
+            expected
+        );
+        let first = ws.dhcp_address(pc).unwrap();
+        assert_eq!(
+            view.command(&mut ws, pc, "ipconfig /renew", Locale::En),
+            expected
+        );
+        assert!(ws.dhcp_address(pc).unwrap().lease.expires > first.lease.expires);
+        assert_eq!(
+            view.command(&mut ws, pc, "ipconfig /release", Locale::En),
+            ["DHCP lease released."]
+        );
+        assert!(ws.dhcp_address(pc).is_none());
+        assert_eq!(
+            view.command(&mut ws, pc, "ipconfig /renew", Locale::En),
+            expected
+        );
+        assert!(ws.topology.host_ipv4(pc, false).is_none());
+        assert_eq!(ws.revision, revision);
     }
 
     #[test]
@@ -649,35 +732,35 @@ mod tests {
         set_ip(&mut workspace, b, "10.1.2.4/24").unwrap();
         let mut pc = ComputerDesktop::default();
         assert_eq!(
-            pc.command(&workspace, a, "IPCONFIG", Locale::En),
+            pc.command(&mut workspace, a, "IPCONFIG", Locale::En),
             ["IPv4: 10.1.2.3/24"]
         );
         let history_before = workspace.undo.len();
         assert!(
-            pc.command(&workspace, a, "ping 10.1.2.4", Locale::En)[0]
+            pc.command(&mut workspace, a, "ping 10.1.2.4", Locale::En)[0]
                 .starts_with("Reply from 10.1.2.4")
         );
-        assert!(pc.command(&workspace, a, "arp -a", Locale::En)[0].contains("10.1.2.4"));
+        assert!(pc.command(&mut workspace, a, "arp -a", Locale::En)[0].contains("10.1.2.4"));
         assert_eq!(workspace.undo.len(), history_before);
         assert!(
-            pc.command(&workspace, a, "ping example.com", Locale::En)[0]
+            pc.command(&mut workspace, a, "ping example.com", Locale::En)[0]
                 .starts_with("Use a literal")
         );
         assert!(
-            pc.command(&workspace, a, "nslookup example.com", Locale::En)[0]
+            pc.command(&mut workspace, a, "nslookup example.com", Locale::En)[0]
                 .contains("Acquire a DHCP address")
         );
-        assert!(pc.command(&workspace, a, "open file", Locale::En)[0].starts_with("Unknown"));
+        assert!(pc.command(&mut workspace, a, "open file", Locale::En)[0].starts_with("Unknown"));
         let previous = workspace.topology.clone();
         workspace.topology.set_running_port(ends[1], false).unwrap();
         workspace.record_if_changed(previous);
-        assert!(pc.command(&workspace, a, "arp -a", Locale::En)[0].starts_with("No ARP"));
+        assert!(pc.command(&mut workspace, a, "arp -a", Locale::En)[0].starts_with("No ARP"));
         assert!(
-            pc.command(&workspace, a, "ping 10.1.2.4", Locale::En)[0]
+            pc.command(&mut workspace, a, "ping 10.1.2.4", Locale::En)[0]
                 .starts_with("No virtual reply")
         );
         assert!(workspace.history(false));
-        assert!(pc.command(&workspace, a, "ping 10.1.2.4", Locale::En)[0].starts_with("Reply"));
+        assert!(pc.command(&mut workspace, a, "ping 10.1.2.4", Locale::En)[0].starts_with("Reply"));
         let other = ComputerDesktop::default();
         assert!(other.last_probe.is_none());
     }

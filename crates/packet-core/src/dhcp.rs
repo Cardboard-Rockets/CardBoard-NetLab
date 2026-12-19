@@ -248,6 +248,8 @@ pub enum Message {
     Offer,
     Request,
     Ack,
+    Renew,
+    Release,
 }
 
 #[derive(Clone, Copy)]
@@ -271,9 +273,14 @@ pub(crate) fn exchange_payload(
     let kind = match message {
         Message::Discover => return payload,
         Message::Offer => 2,
-        Message::Request => 3,
+        Message::Request | Message::Renew => 3,
         Message::Ack => 5,
+        Message::Release => 7,
     };
+    if matches!(message, Message::Renew | Message::Release) {
+        payload[10] = 0;
+        payload[12..16].copy_from_slice(&options.address.octets());
+    }
     payload[242] = kind;
     let mut cursor = 243;
     let mut option = |code, bytes: &[u8]| {
@@ -285,7 +292,9 @@ pub(crate) fn exchange_payload(
     if message == Message::Request {
         option(50, &options.address.octets());
         option(54, &options.server.octets());
-    } else {
+    } else if message == Message::Release {
+        option(54, &options.server.octets());
+    } else if message != Message::Renew {
         let mask = u32::MAX << (32 - options.prefix);
         option(1, &mask.to_be_bytes());
         if let Some(router) = options.router {
@@ -309,6 +318,34 @@ mod tests {
 
     fn ip(last: u8) -> Ipv4Addr {
         Ipv4Addr::new(192, 168, 10, last)
+    }
+
+    #[test]
+    fn wire_maintenance_sets_ciaddr_and_uses_the_right_options() {
+        let address = ip(10);
+        let server = ip(2);
+        let options = Options {
+            address,
+            server,
+            prefix: 24,
+            router: None,
+            dns: None,
+        };
+        let client = ClientId([2, 0, 0, 0, 0, 1]);
+        for message in [Message::Renew, Message::Release] {
+            let payload = exchange_payload(message, client, 17, options);
+            assert_eq!(payload[0], 1);
+            assert_eq!(&payload[4..8], &17u32.to_be_bytes());
+            assert_eq!(&payload[10..12], &[0, 0]);
+            assert_eq!(&payload[12..16], &address.octets());
+            assert_eq!(&payload[16..20], &[0; 4]);
+            assert_eq!(&payload[28..34], &client.0);
+            if message == Message::Renew {
+                assert_eq!(&payload[240..244], &[53, 1, 3, 255]);
+            } else {
+                assert_eq!(&payload[240..250], &[53, 1, 7, 54, 4, 192, 168, 10, 2, 255]);
+            }
+        }
     }
 
     #[test]
