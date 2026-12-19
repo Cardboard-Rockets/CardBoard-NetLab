@@ -129,6 +129,7 @@ enum Text {
     TraceReceived,
     TraceLearned,
     TraceArpRetry,
+    TraceDhcpRetry,
     OperUp,
     OperDisconnected,
     OperLocalDisabled,
@@ -411,6 +412,7 @@ impl Locale {
             SerialLast => ("Last serial transfer", "Последняя передача Serial"),
             SerialTransferError => ("Serial transfer failed", "Передача по Serial не удалась"),
             TraceArpRetry => ("ARP retry", "Повтор ARP"),
+            TraceDhcpRetry => ("DHCP retry", "Повтор DHCP"),
             TraceLearned => ("switch learned MAC", "коммутатор запомнил MAC"),
             TraceDropped => ("dropped", "отброшено"),
             TraceDone => ("completed", "завершено"),
@@ -2809,6 +2811,14 @@ fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
         }
         Action::DhcpMessage { at, message } => {
             format!("DHCP {message:?} · {}", location(at))
+        }
+        Action::DhcpRetry { at, attempt } => {
+            format!(
+                "{} {} · {}",
+                tr(Text::TraceDhcpRetry),
+                attempt,
+                location(at)
+            )
         }
         Action::ArpRetry { at, attempt } => {
             format!("{} {} · {}", tr(Text::TraceArpRetry), attempt, location(at))

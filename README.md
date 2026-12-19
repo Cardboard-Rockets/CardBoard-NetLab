@@ -85,6 +85,14 @@ DHCP pool on the same subnet. In each PC's IP Configuration select
 Automatic (DHCP), then request an IPv4 address. Configure all PCs before
 requesting addresses: edits to the project clear runtime leases.
 
+On a Router, use the device console: configure the wired interface and
+enter `ip dhcp excluded-address` and `ip dhcp pool <name>`. Define its exact
+`network` and optional `default-router` and `dns-server`; `exit` applies
+the validated pool and `abort` discards its draft. In privileged mode,
+`show ip dhcp pool` lists the configured pools, and
+`show ip dhcp binding` shows their current runtime leases for that router.
+The PC prompt supports `ipconfig /renew` and `ipconfig /release`.
+
 For a local DNS lab, set the pool's DNS IPv4 to the Server's address.
 In the Server's DNS tab enable the service and save an A record (for
 example, `lab.example` → `192.168.10.2`). After requesting the DHCP

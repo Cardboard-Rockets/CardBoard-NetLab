@@ -150,12 +150,9 @@ impl Workspace {
         let (_, runtime) = self.dhcp.as_mut().ok_or(DhcpProblem::InvalidService)?;
         self.transaction = self.transaction.wrapping_add(1);
         let client = Endpoint { node: id, port: 0 };
-        let report = if renew {
-            runtime.renew(client, self.transaction)
-        } else {
-            runtime.acquire(client, self.transaction)
-        }
-        .map_err(|_| DhcpProblem::InvalidService)?;
+        let report = runtime
+            .request_with_retry(client, self.transaction, renew)
+            .map_err(|_| DhcpProblem::InvalidService)?;
         if report.address.is_none() {
             let cause = report
                 .trace

@@ -162,6 +162,10 @@ pub enum Action {
         at: Endpoint,
         message: dhcp::Message,
     },
+    DhcpRetry {
+        at: Endpoint,
+        attempt: u8,
+    },
     Complete {
         at: Endpoint,
         rtt: Tick,
@@ -914,6 +918,76 @@ impl<'a> DhcpSession<'a> {
                 }
             });
         self.exchange(source, transaction, flow)
+    }
+
+    /// One initial attempt and at most two retries on the virtual clock.
+    /// This lab uses deterministic 4/8 second gaps, not wall time or T1/T2.
+    /// Exhaustion is conclusive and is not retried.
+    pub fn request_with_retry(
+        &mut self,
+        source: Endpoint,
+        transaction: u32,
+        renew: bool,
+    ) -> Result<DhcpReport, Error> {
+        let renewing = renew && self.address(source).is_some();
+        let run = |service: &mut Self| {
+            if renewing {
+                service.renew(source, transaction)
+            } else {
+                service.acquire(source, transaction)
+            }
+        };
+        let mut report = run(self)?;
+        let exhausted = |report: &DhcpReport| {
+            report.trace.iter().any(|entry| {
+                matches!(
+                    entry.action,
+                    Action::Dropped {
+                        reason: Drop::DhcpExhausted,
+                        ..
+                    }
+                )
+            })
+        };
+        let mut terminal = exhausted(&report);
+        for (index, seconds) in [4, 8].into_iter().enumerate() {
+            if report.address.is_some() || terminal {
+                break;
+            }
+            let at =
+                offset_tick(self.now, Tick(seconds * TICKS_PER_SECOND)).ok_or(Error::Scheduler)?;
+            self.advance(at).map_err(|_| Error::Scheduler)?;
+            if renewing && self.address(source).is_none() {
+                break;
+            }
+            if report.trace.len() < MAX_TRACE {
+                report.trace.push(Entry {
+                    time: at,
+                    action: Action::DhcpRetry {
+                        at: source,
+                        attempt: index as u8 + 2,
+                    },
+                });
+            } else {
+                report.trace_truncated = true;
+            }
+            let next = run(self)?;
+            terminal = exhausted(&next);
+            report.address = next.address;
+            let room = MAX_TRACE.saturating_sub(report.trace.len());
+            report.trace_truncated |= next.trace_truncated || next.trace.len() > room;
+            report.trace.extend(next.trace.into_iter().take(room));
+            for (endpoint, counts) in next.ports {
+                let total = report.ports.entry(endpoint).or_default();
+                total.frames_sent = total.frames_sent.saturating_add(counts.frames_sent);
+                total.frames_received =
+                    total.frames_received.saturating_add(counts.frames_received);
+                total.bytes_sent = total.bytes_sent.saturating_add(counts.bytes_sent);
+                total.bytes_received = total.bytes_received.saturating_add(counts.bytes_received);
+                total.frame_drops = total.frame_drops.saturating_add(counts.frame_drops);
+            }
+        }
+        Ok(report)
     }
 
     /// Stop using this address after sending RELEASE, even if delivery fails.
@@ -2336,6 +2410,68 @@ mod tests {
         assert_eq!(service.bindings().next().unwrap().1, lease.lease);
         service.advance(lease.lease.expires).unwrap();
         assert_eq!(service.bindings().count(), 0);
+    }
+
+    #[test]
+    fn dhcp_retries_twice_on_virtual_time_but_not_for_exhaustion_or_success() {
+        let (mut project, first, server) = discovery_fixture(Profile::Server);
+        configure_dhcp_server(&mut project, server, Profile::Server);
+        let second = project
+            .nodes()
+            .find(|(id, n)| *id != first.node && n.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        let ip = Ipv4Addr::new(192, 168, 10, 10);
+        let pool = dhcp::Pool::new(ip, 24, 1, None, None, &[]).unwrap();
+        let mut service = DhcpSession::new(&project, server, pool.clone()).unwrap();
+        let retried = |report: &DhcpReport| {
+            report
+                .trace
+                .iter()
+                .filter_map(|entry| match entry.action {
+                    Action::DhcpRetry { attempt, .. } => Some((entry.time, attempt)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let success = service.request_with_retry(first, 111, false).unwrap();
+        assert_eq!(success.address.unwrap().lease.address, ip);
+        assert!(retried(&success).is_empty());
+        let blocked = service
+            .request_with_retry(
+                Endpoint {
+                    node: second,
+                    port: 0,
+                },
+                112,
+                false,
+            )
+            .unwrap();
+        assert!(retried(&blocked).is_empty());
+        assert!(blocked.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::DhcpExhausted,
+                ..
+            }
+        )));
+        project.set_power(server.node, false).unwrap();
+        let mut service = DhcpSession::new(&project, server, pool).unwrap();
+        let timeout = service.request_with_retry(first, 111, false).unwrap();
+        let retries = retried(&timeout);
+        assert!(timeout.address.is_none());
+        assert_eq!(retries.len(), 2);
+        assert_eq!((retries[0].1, retries[1].1), (2, 3));
+        assert!(retries[0].0 >= Tick(4 * TICKS_PER_SECOND));
+        assert!(retries[1].0.0 - retries[0].0.0 >= 8 * TICKS_PER_SECOND);
+        assert!(
+            timeout
+                .trace
+                .windows(2)
+                .all(|pair| pair[0].time <= pair[1].time)
+        );
+        assert_eq!(timeout.ports[&first].frames_sent, 3);
+        assert!(service.bindings().next().is_none());
     }
 
     #[test]

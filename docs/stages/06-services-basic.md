@@ -231,3 +231,9 @@ separate lease state, and repeating a successful renewal with the same
 transaction does not lengthen the lease twice. See [RFC 2131 §4.4.5–6](https://www.rfc-editor.org/rfc/rfc2131.html#section-4.4.5).
 Checks include framing, failed delivery, expiry, reuse and the PC console.
 This is manual same-segment maintenance, not automatic T1/T2 or rebinding.
+
+Interactive acquisition/renewal makes up to three bounded attempts when
+there is no reply, with deterministic gaps of four and eight virtual
+seconds. Retries reuse the transaction, have traced attempt numbers and
+do not run for an exhausted pool or after success. No sleep or host
+network is involved. Desktop remains a single-pool, 64-device runtime.
