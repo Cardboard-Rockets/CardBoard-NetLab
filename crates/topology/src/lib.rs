@@ -1,4 +1,5 @@
 //! Offline topology commands. IDs are stable and independent from display names.
+pub mod acl;
 mod dhcp;
 mod dhcp_router;
 mod dns;
@@ -135,6 +136,8 @@ pub enum Error {
     InvalidRoute,
     InvalidCopperSettings,
     InvalidSwitchVlan,
+    InvalidAcl,
+
     InvalidSerialClock,
     InvalidName,
     InvalidHostname,
