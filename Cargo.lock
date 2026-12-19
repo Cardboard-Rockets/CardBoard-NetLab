@@ -1645,6 +1645,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "netlab-device-cli"
+version = "0.1.0"
+dependencies = [
+ "netlab-topology",
+]
+
+[[package]]
 name = "netlab-packet-core"
 version = "0.1.0"
 dependencies = [

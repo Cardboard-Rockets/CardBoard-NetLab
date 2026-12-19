@@ -24,3 +24,19 @@ verified. G1 is still tracked separately. Nothing is merged or published.
    positive and negative checks, independent sessions, GUI↔CLI parity,
    running/startup reload after CNL reopen, and headless parity. Record
    deferred protocol-specific cases as not covered, not green.
+
+## First checkpoint — command modes and source of truth
+- `netlab-device-cli` is a workspace library with only the topology dependency.
+  Per-session modes: user, privileged, global and interface. The typed registry
+  supports case-insensitive unique prefixes (`conf t`, `sh int`), names and
+  short aliases for copper and Serial interfaces, and byte-column diagnostics.
+- Implemented `enable`, `disable`, `configure terminal`, `hostname`,
+  `interface`, `shutdown`, `no shutdown`, `show interfaces`, `exit`, `end`.
+  Shutdown writes the same port administration state as the inspector; read-only
+  output uses operational state. For now hostname updates the topology label;
+  it has not yet been split into running/startup values. Powered-off or
+  ineligible devices reject execution; unknown syntax is not delegated.
+- 4 focused tests (61 total) cover modes, case, ambiguous/missing tokens,
+  column positions, bounded input, disabled ports, model parity, isolation of
+  sessions and identification of unsupported devices. Format/Clippy, offline
+  release build and 202 dependency licenses checked. No native terminal yet.
