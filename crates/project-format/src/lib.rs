@@ -21,6 +21,7 @@ const DEVICE_CLI: &str = "device-cli-config";
 const DHCP_SETTINGS: &str = "dhcp-settings";
 const DNS_SETTINGS: &str = "dns-settings";
 const HTTP_SETTINGS: &str = "http-settings";
+const IPV4_ROUTING: &str = "ipv4-routing";
 const ROUTER_DHCP: &str = "router-dhcp";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
@@ -91,6 +92,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_dns_settings(), DNS_SETTINGS),
         (project.has_router_dhcp_settings(), ROUTER_DHCP),
         (project.has_http_settings(), HTTP_SETTINGS),
+        (project.has_routing_settings(), IPV4_ROUTING),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -206,6 +208,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | DNS_SETTINGS
                     | ROUTER_DHCP
                     | HTTP_SETTINGS
+                    | IPV4_ROUTING
             )
         })
     {
@@ -634,6 +637,80 @@ mod tests {
                 .with_configuration(snapshot)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ipv4_routes_and_gateways_round_trip_without_leaking_to_other_profiles() {
+        use netlab_topology::routing::{Network, Static, Table};
+        let mut project = Project::default();
+        let mut add = |profile, name: &str| {
+            let Applied::NodeAdded(id) = project
+                .apply(Command::Add {
+                    profile,
+                    name: name.into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!("missing device");
+            };
+            id
+        };
+        let pc = add(Profile::Computer, "PC");
+        let router = add(Profile::Router, "R");
+        project
+            .set_running_host_ipv4(
+                pc,
+                Some(netlab_topology::HostIpv4::new("10.0.0.2".parse().unwrap(), 24).unwrap()),
+            )
+            .unwrap();
+        let peer = "10.0.0.1".parse().unwrap();
+        assert!(
+            project
+                .set_running_host_gateway(router, Some(peer))
+                .is_err()
+        );
+        assert!(
+            project
+                .set_running_host_gateway(pc, Some("10.0.1.1".parse().unwrap()))
+                .is_err()
+        );
+        project.set_running_host_gateway(pc, Some(peer)).unwrap();
+        project.copy_running_to_startup(pc).unwrap();
+        let mut table = Table::default();
+        table
+            .put(Static {
+                destination: Network::new("0.0.0.0".parse().unwrap(), 0).unwrap(),
+                next_hop: peer,
+            })
+            .unwrap();
+        assert!(
+            project
+                .set_running_static_routes(pc, table.clone())
+                .is_err()
+        );
+        project
+            .set_running_static_routes(router, table.clone())
+            .unwrap();
+        project.copy_running_to_startup(router).unwrap();
+        project
+            .set_running_static_routes(router, Table::default())
+            .unwrap();
+        assert_eq!(required_features(&project), vec![HOST_IPV4, IPV4_ROUTING]);
+        let encoded = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut restored = read_from(encoded).unwrap().project;
+        assert_eq!(restored, project);
+        restored.restore_startup(router).unwrap();
+        assert_eq!(restored.static_routes(router, false), Some(&table));
+        restored.set_running_dhcp_client(pc, true).unwrap();
+        assert_eq!(restored.host_gateway(pc, false), None);
+        restored.restore_startup(pc).unwrap();
+        assert_eq!(restored.host_gateway(pc, false), Some(peer));
+        let malformed =
+            r#"[{"destination":{"address":"10.0.0.5","prefix":24},"next_hop":"10.0.0.1"}]"#;
+        assert!(serde_json::from_str::<Table>(malformed).is_err());
+        let duplicates = r#"[{"destination":{"address":"0.0.0.0","prefix":0},"next_hop":"10.0.0.1"},{"destination":{"address":"0.0.0.0","prefix":0},"next_hop":"10.0.0.3"}]"#;
+        assert!(serde_json::from_str::<Table>(duplicates).is_err());
     }
 
     #[test]

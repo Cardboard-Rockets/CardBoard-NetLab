@@ -1,8 +1,8 @@
-use crate::http;
 use crate::{
     Applied, Command, CopperWiring, DhcpPool, DnsConfig, Endpoint, Error, Medium, NodeId, Profile,
     RouterDhcp, Topology,
 };
+use crate::{http, routing};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -129,6 +129,10 @@ pub struct PortConfig {
     device_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     interface_ipv4: BTreeMap<u16, HostIpv4>,
+    #[serde(default, skip_serializing_if = "routing::Table::is_empty")]
+    static_routes: routing::Table,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_gateway: Option<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     serial_clocks: BTreeMap<u16, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -528,6 +532,11 @@ impl Project {
         }
         let running = &mut self.configs.entry(node).or_default().running;
         running.host_ipv4 = value;
+        if let Some(gateway) = running.host_gateway
+            && !value.is_some_and(|interface| routing::valid_gateway(interface, gateway))
+        {
+            running.host_gateway = None;
+        }
         running.dhcp_client = false;
         self.prune(node);
         Ok(())
@@ -557,6 +566,7 @@ impl Project {
         let running = &mut self.configs.entry(node).or_default().running;
         if enabled {
             running.host_ipv4 = None;
+            running.host_gateway = None;
         }
         running.dhcp_client = enabled;
         self.prune(node);
@@ -783,6 +793,93 @@ impl Project {
         Ok(())
     }
 
+    pub fn host_gateway(&self, node: NodeId, startup: bool) -> Option<Ipv4Addr> {
+        self.config_for(node, startup)?.host_gateway
+    }
+
+    pub fn set_running_host_gateway(
+        &mut self,
+        node: NodeId,
+        gateway: Option<Ipv4Addr>,
+    ) -> Result<(), Error> {
+        if !self.accepts_host_ipv4(node)
+            || gateway.is_some_and(|gateway| {
+                !self
+                    .host_ipv4(node, false)
+                    .is_some_and(|interface| routing::valid_gateway(interface, gateway))
+            })
+        {
+            return Err(Error::InvalidRoute);
+        }
+        self.configs.entry(node).or_default().running.host_gateway = gateway;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn static_routes(&self, node: NodeId, startup: bool) -> Option<&routing::Table> {
+        let routes = &self.config_for(node, startup)?.static_routes;
+        (!routes.is_empty()).then_some(routes)
+    }
+
+    pub fn set_running_static_routes(
+        &mut self,
+        node: NodeId,
+        routes: routing::Table,
+    ) -> Result<(), Error> {
+        if !self
+            .node(node)
+            .is_some_and(|device| device.profile == Profile::Router)
+        {
+            return Err(Error::InvalidRoute);
+        }
+        self.configs.entry(node).or_default().running.static_routes = routes;
+        self.prune(node);
+        Ok(())
+    }
+
+    /// The connected table is derived from the running, operational ports.
+    pub fn active_routed_links(&self, node: NodeId) -> Vec<(Endpoint, HostIpv4)> {
+        let Some(device) = self
+            .node(node)
+            .filter(|device| device.profile == Profile::Router)
+        else {
+            return Vec::new();
+        };
+        device
+            .profile
+            .ports()
+            .iter()
+            .enumerate()
+            .filter_map(|(port, medium)| {
+                if !matches!(medium, Medium::Copper | Medium::Serial) {
+                    return None;
+                }
+                let end = Endpoint {
+                    node,
+                    port: port as u16,
+                };
+                (self.link_state(end) == Some(LinkState::Up))
+                    .then(|| self.interface_ipv4(end, false).map(|ip| (end, ip)))?
+            })
+            .collect()
+    }
+
+    pub fn select_route(&self, node: NodeId, destination: Ipv4Addr) -> Option<routing::Choice> {
+        routing::select(
+            destination,
+            &self.active_routed_links(node),
+            self.static_routes(node, false),
+        )
+    }
+
+    pub fn has_routing_settings(&self) -> bool {
+        self.configs.values().any(|config| {
+            [&config.running, &config.startup]
+                .into_iter()
+                .any(|ports| ports.host_gateway.is_some() || !ports.static_routes.is_empty())
+        })
+    }
+
     pub fn has_device_cli_configuration(&self) -> bool {
         self.configs.values().any(|config| {
             [&config.running, &config.startup]
@@ -895,6 +992,18 @@ impl Project {
                         !self.permits_interface_ipv4(Endpoint { node, port })
                             || HostIpv4::new(ip.address(), ip.prefix()).is_err()
                     })
+                })
+                || [&config.running, &config.startup].into_iter().any(|ports| {
+                    (!ports.static_routes.is_empty()
+                        && !self
+                            .node(node)
+                            .is_some_and(|device| device.profile == Profile::Router))
+                        || ports.host_gateway.is_some_and(|gateway| {
+                            !self.accepts_host_ipv4(node)
+                                || !ports.host_ipv4.is_some_and(|interface| {
+                                    routing::valid_gateway(interface, gateway)
+                                })
+                        })
                 })
                 || self.configs.insert(node, config).is_some()
             {

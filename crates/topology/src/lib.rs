@@ -4,6 +4,7 @@ mod dhcp_router;
 mod dns;
 pub mod http;
 mod project;
+pub mod routing;
 pub use dhcp::{Pool as DhcpPool, PoolError as DhcpPoolError};
 pub use dhcp_router::{RouterDhcp, RouterDhcpError, RouterSubnet};
 pub use dns::{Config as DnsConfig, Name as DnsName, Record as DnsRecord, Zone as DnsZone};
@@ -129,6 +130,7 @@ pub enum Error {
     InvalidDhcpEndpoint,
     InvalidDnsEndpoint,
     InvalidHttpEndpoint,
+    InvalidRoute,
     InvalidCopperSettings,
     InvalidSerialClock,
     InvalidName,
