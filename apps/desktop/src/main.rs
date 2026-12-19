@@ -1,3 +1,5 @@
+mod recovery;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     num::NonZeroUsize,
@@ -66,6 +68,9 @@ enum Text {
     Saved,
     Opened,
     FileError,
+    RecoverDraft,
+    Recovered,
+    RecoveryFailed,
     ConnectPort,
     PickPort,
     CancelLink,
@@ -124,6 +129,15 @@ impl Locale {
             FileError => (
                 "Could not read or write this project.",
                 "Не удалось открыть или сохранить проект.",
+            ),
+            RecoverDraft => ("Recover last draft…", "Восстановить последний черновик…"),
+            Recovered => (
+                "Draft restored. Save to a project file.",
+                "Черновик восстановлен. Сохраните его как проект.",
+            ),
+            RecoveryFailed => (
+                "Draft recovery file could not be written.",
+                "Не удалось записать черновик для восстановления.",
             ),
             ConnectPort => ("Choose a port to connect", "Выберите порт для соединения"),
             PickPort => (
@@ -381,6 +395,7 @@ fn kind_token(kind: Kind) -> &'static str {
 
 #[derive(Clone, Copy)]
 enum FileAction {
+    Recover,
     Open,
     New,
     Quit,
@@ -422,6 +437,7 @@ struct Desktop {
     pending_file: Option<FileAction>,
     drag: Option<DeviceDrag>,
     allow_close: bool,
+    recovery: recovery::Recovery,
     notice: Option<Text>,
 }
 
@@ -441,6 +457,7 @@ impl Desktop {
             pending_file: None,
             drag: None,
             allow_close: false,
+            recovery: recovery::Recovery::new(),
             notice: None,
         }
     }
@@ -608,10 +625,27 @@ impl Desktop {
     fn apply_file_action(&mut self, action: FileAction) {
         let (ws, path) = match action {
             FileAction::Quit => {
+                self.recovery.clear_current();
                 self.allow_close = true;
                 return;
             }
             FileAction::New => (Workspace::new(), None),
+            FileAction::Recover => {
+                let Some(topology) = self
+                    .recovery
+                    .candidate()
+                    .and_then(|path| netlab_project_format::open(path).ok())
+                else {
+                    self.notice = Some(Text::FileError);
+                    return;
+                };
+                let Some(mut ws) = Workspace::with_topology(topology) else {
+                    self.notice = Some(Text::FileError);
+                    return;
+                };
+                ws.dirty = true;
+                (ws, None)
+            }
             FileAction::Open => {
                 let Some(path) = open_dialog() else {
                     return;
@@ -626,12 +660,20 @@ impl Desktop {
                 }
             }
         };
+        self.recovery.clear_current();
+        if matches!(action, FileAction::Recover) {
+            self.recovery.adopt(&ws.topology);
+        }
         self.workspace = ws;
         self.drag = None;
         self.path = path;
         self.device_windows.clear();
         self.pending_port = None;
-        self.notice = self.path.as_ref().map(|_| Text::Opened);
+        self.notice = if matches!(action, FileAction::Recover) {
+            Some(Text::Recovered)
+        } else {
+            self.path.as_ref().map(|_| Text::Opened)
+        };
     }
 
     fn save(&mut self, choose_path: bool) {
@@ -659,6 +701,7 @@ impl Desktop {
         match netlab_project_format::save(&path, &self.workspace.topology) {
             Ok(()) => {
                 self.workspace.dirty = false;
+                self.recovery.clear_current();
                 self.path = Some(path);
                 self.notice = Some(Text::Saved);
             }
@@ -970,6 +1013,12 @@ impl eframe::App for Desktop {
                         ui.close();
                         self.file_action(FileAction::Open);
                     }
+                    if self.recovery.candidate().is_some()
+                        && ui.button(self.locale.get(Text::RecoverDraft)).clicked()
+                    {
+                        ui.close();
+                        self.file_action(FileAction::Recover);
+                    }
                     if ui.button(self.locale.get(Text::Save)).clicked() {
                         ui.close();
                         self.save(false);
@@ -1081,7 +1130,14 @@ impl eframe::App for Desktop {
                     }
                 });
         }
-        if self.allow_close {
+        if self.recovery.tick(
+            ctx,
+            self.workspace.dirty && !self.allow_close,
+            &self.workspace.topology,
+        ) {
+            self.notice = Some(Text::RecoveryFailed);
+        }
+        if self.allow_close && !self.recovery.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.device_windows.retain(|&id| {

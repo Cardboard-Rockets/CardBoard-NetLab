@@ -19,7 +19,7 @@ sh scripts/package-dev-macos.sh
 open 'target/local-ui/CardBoard NetLab.app'
 ```
 
-The development app uses Metal and works offline once dependencies are downloaded. Add devices from the catalog, select them to inspect, or double-click to open separate windows. Select a free port in the inspector, then select another device and compatible free port to connect them. Select an occupied port to disconnect it. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from Language / Язык without restarting.
+The development app uses Metal and works offline once dependencies are downloaded. Add devices from the catalog, select them to inspect, or double-click to open separate windows. Select a free port in the inspector, then select another device and compatible free port to connect them. Select an occupied port to disconnect it. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from Language / Язык without restarting.
 
 ## License
 
