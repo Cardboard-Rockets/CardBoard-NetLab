@@ -50,3 +50,18 @@ probe. In Mac tests, a server and router each received in two ticks via the
 switch; powered-off and unplugged scenarios did not deliver. Full local gate:
 80 tests, Clippy, release build and 202 dependency licenses. No OFFER/REQUEST/ACK
 on the wire yet, no address assignment, and no UI claim.
+
+## Checkpoint: one complete virtual DORA exchange
+
+A PC finishes DISCOVER, OFFER, REQUEST, ACK with an explicitly configured
+Server or Router copper port on the same simulated Ethernet segment. The
+pool and configured interface must match, and configured addresses are
+excluded from allocation. The four messages use real scheduled packets
+and are traceable independently. Server state commits only on received
+REQUEST, and the simulated client reports an address only after ACK.
+The MAC is now stable by node ID across DHCP, ARP and ordinary probes.
+The offered mask/router/DNS and lease timing passed on both service types;
+unconfigured, exhausted and disconnected service cases return no address.
+Full local gate: 82 tests, Clippy, release build and 202 dependency licenses.
+This remains a single lab run: no shared multi-client lease runtime,
+on-wire renewal/release, retry or UI/CNL service wiring yet.

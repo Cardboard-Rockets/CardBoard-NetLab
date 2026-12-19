@@ -108,6 +108,14 @@ impl Pool {
         self.dns
     }
 
+    pub(crate) fn matches_interface(&self, address: Ipv4Addr, prefix: u8) -> bool {
+        if self.prefix != prefix {
+            return false;
+        }
+        let mask = u32::MAX << (32 - prefix);
+        u32::from(address) & mask == self.first & mask
+    }
+
     pub fn offers(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
         (self.first..=self.last)
             .map(Ipv4Addr::from)
@@ -346,6 +354,67 @@ pub(crate) fn read_discover(payload: &[u8]) -> Option<(ClientId, u32)> {
     let client = ClientId(payload[28..34].try_into().ok()?);
     let transaction = u32::from_be_bytes(payload[4..8].try_into().ok()?);
     (payload == discover_payload(client, transaction)).then_some((client, transaction))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Message {
+    Discover,
+    Offer,
+    Request,
+    Ack,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Options {
+    pub server: Ipv4Addr,
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub router: Option<Ipv4Addr>,
+    pub dns: Option<Ipv4Addr>,
+}
+
+pub(crate) const LEASE_SECONDS: u32 = 3600;
+
+pub(crate) fn exchange_payload(
+    message: Message,
+    client: ClientId,
+    transaction: u32,
+    options: Options,
+) -> [u8; DISCOVER_LEN] {
+    let mut payload = discover_payload(client, transaction);
+    let kind = match message {
+        Message::Discover => return payload,
+        Message::Offer => 2,
+        Message::Request => 3,
+        Message::Ack => 5,
+    };
+    payload[242] = kind;
+    let mut cursor = 243;
+    let mut option = |code, bytes: &[u8]| {
+        payload[cursor] = code;
+        payload[cursor + 1] = bytes.len() as u8;
+        payload[cursor + 2..cursor + 2 + bytes.len()].copy_from_slice(bytes);
+        cursor += bytes.len() + 2;
+    };
+    if message == Message::Request {
+        option(50, &options.address.octets());
+        option(54, &options.server.octets());
+    } else {
+        let mask = u32::MAX << (32 - options.prefix);
+        option(1, &mask.to_be_bytes());
+        if let Some(router) = options.router {
+            option(3, &router.octets());
+        }
+        if let Some(dns) = options.dns {
+            option(6, &dns.octets());
+        }
+        option(51, &LEASE_SECONDS.to_be_bytes());
+        option(54, &options.server.octets());
+        payload[0] = 2; // BOOTREPLY
+        payload[16..20].copy_from_slice(&options.address.octets());
+    }
+    payload[cursor] = 255;
+    payload
 }
 
 #[cfg(test)]

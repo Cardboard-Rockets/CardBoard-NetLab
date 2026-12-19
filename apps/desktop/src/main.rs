@@ -2778,6 +2778,9 @@ fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
         Action::DatagramDelivered { at, port, bytes } => {
             format!("UDP :{port} · {bytes} B · {}", location(at))
         }
+        Action::DhcpMessage { at, message } => {
+            format!("DHCP {message:?} · {}", location(at))
+        }
         Action::ArpRetry { at, attempt } => {
             format!("{} {} · {}", tr(Text::TraceArpRetry), attempt, location(at))
         }
