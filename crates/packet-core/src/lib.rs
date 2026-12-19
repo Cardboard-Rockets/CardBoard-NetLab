@@ -470,6 +470,7 @@ struct Frame {
     remaining: u8,
     ttl: u8,
     vlan: Option<VlanId>,
+    echo_id_sequence: [u8; 4],
     data: Vec<u8>,
 }
 
@@ -484,6 +485,7 @@ impl Frame {
             remaining: FRAME_HOPS,
             ttl: 64,
             vlan: None,
+            echo_id_sequence: [0; 4],
             data: Vec::new(),
         }
     }
@@ -543,7 +545,7 @@ struct Lab<'a> {
     source: Endpoint,
     destination: Ipv4Addr,
     arp_completed: bool,
-    echo_sent_at: Option<Tick>,
+    echo_sent_at: Option<(Tick, [u8; 4])>,
     rtt: Option<Tick>,
 }
 
@@ -1620,10 +1622,7 @@ impl Lab<'_> {
                 self.send_tcp(self.source, frame, 1);
                 return;
             }
-            Probe::Echo(size) => {
-                self.echo_sent_at = Some(self.engine.snapshot().now);
-                (Protocol::EchoRequest, vec![0xa5; *size])
-            }
+            Probe::Echo(size) => (Protocol::EchoRequest, vec![0xa5; *size]),
             Probe::Udp { send, .. } => (
                 Protocol::Udp {
                     source: send.from.port,
@@ -1642,6 +1641,11 @@ impl Lab<'_> {
         frame.data = data;
         if kind == Protocol::EchoRequest {
             frame.ttl = self.echo_ttl;
+            let tick = self.engine.snapshot().now;
+            let [a, b] = (host.host.port.node.get() as u16).to_be_bytes();
+            let [c, d] = (tick.0 as u16).to_be_bytes();
+            frame.echo_id_sequence = [a, b, c, d];
+            self.echo_sent_at = Some((tick, frame.echo_id_sequence));
         }
         self.emit(self.source, frame);
     }
@@ -2190,6 +2194,7 @@ impl Lab<'_> {
                     Protocol::EchoReply,
                 );
                 reply.data = frame.data;
+                reply.echo_id_sequence = frame.echo_id_sequence;
                 if next_hop == frame.source {
                     // The original same-segment probe already authenticated this peer
                     // as the virtual Ethernet sender; avoid redundant ARP.
@@ -2198,16 +2203,23 @@ impl Lab<'_> {
                     self.send_via(at, address, record.mac, next_hop, reply);
                 }
             }
-            Protocol::TimeExceeded if at == self.source && self.echo_sent_at.is_some() => {
-                if let Probe::Echo(size) = self.probe
-                    && wire::quote_matches_echo(&frame.data, address, self.destination, size)
+            Protocol::TimeExceeded if at == self.source => {
+                if let (Probe::Echo(size), Some((_, identity))) = (&self.probe, self.echo_sent_at)
+                    && wire::quote_matches_echo(
+                        &frame.data,
+                        address,
+                        self.destination,
+                        *size,
+                        identity,
+                    )
                 {
                     self.expired_at = Some(frame.source);
                 }
             }
             Protocol::EchoReply if at == self.source && frame.source == self.destination => {
-                if let Some(sent) = self.echo_sent_at.filter(|_| {
-                    matches!(self.probe, Probe::Echo(size) if frame.data.len() == size)
+                if let Some((sent, _)) = self.echo_sent_at.filter(|(_, identity)| {
+                    *identity == frame.echo_id_sequence
+                        && matches!(self.probe, Probe::Echo(size) if frame.data.len() == size)
                         && frame.data.iter().all(|&b| b == 0xa5)
                 }) {
                     let rtt = Tick(self.engine.snapshot().now.0 - sent.0);

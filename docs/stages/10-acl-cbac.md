@@ -32,3 +32,12 @@ The supported input remains bounded, sized for 32 lists of 128 rules.
 Mac gate after CLI integration: 165 workspace tests, strict Clippy, locked
 offline release build and 202 dependency reviews. GUI management and
 inspection sessions are still pending.
+
+## ICMP correlation checkpoint
+
+Virtual Echo Request now carries an identifier and sequence on the wire;
+Echo Reply copies them, and traceroute validates them in Time Exceeded
+quotes. This is matching within the simulator, not authentication.
+The 74 packet-core tests passed, including tagged frames, routes and a
+wire test that distinguishes otherwise equal request quotes. Inspection
+sessions themselves are not implemented yet in this checkpoint.

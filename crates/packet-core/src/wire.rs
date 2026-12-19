@@ -245,6 +245,9 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
             {
                 return Err(Error::Header);
             }
+            if matches!(frame.kind, Protocol::EchoRequest | Protocol::EchoReply) {
+                transport[4..8].copy_from_slice(&frame.echo_id_sequence);
+            }
             let sum = internet_checksum(transport);
             transport[2..4].copy_from_slice(&sum.to_be_bytes());
         }
@@ -265,6 +268,7 @@ pub(super) fn quote_matches_echo(
     source: Ipv4Addr,
     target: Ipv4Addr,
     echo_data: usize,
+    identity: [u8; 4],
 ) -> bool {
     if quote.len() != IPV4_HEADER + TRANSPORT_HEADER {
         return false;
@@ -278,7 +282,7 @@ pub(super) fn quote_matches_echo(
         && ip[16..20] == target.octets()
         && internet_checksum(ip) == 0
         && icmp[..2] == [8, 0]
-        && icmp[4..] == [0; 4]
+        && icmp[4..] == identity
 }
 
 // Only called with successfully encoded or decoded bytes.
@@ -398,6 +402,13 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
             }
             _ => return Err(Error::Unsupported),
         };
+    let echo_id_sequence = if matches!(kind, Protocol::EchoRequest | Protocol::EchoReply) {
+        body[IPV4_HEADER + 4..IPV4_HEADER + 8]
+            .try_into()
+            .map_err(|_| Error::Header)?
+    } else {
+        [0; 4]
+    };
     Ok(Frame {
         from,
         to,
@@ -407,6 +418,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
         remaining,
         ttl,
         vlan,
+        echo_id_sequence,
         data,
     })
 }
@@ -414,6 +426,39 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn echo_identifier_sequence_are_preserved_and_validated_in_quotes() {
+        let identity = [0x12, 0x34, 0, 0x07];
+        let mut frame = fixture(Protocol::EchoRequest);
+        frame.ttl = 1;
+        frame.echo_id_sequence = identity;
+        frame.data = vec![0xa5; 32];
+        let mut bytes = encode(&frame).unwrap();
+        assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+        let quote = icmp_quote(headers(&bytes).unwrap());
+        assert!(quote_matches_echo(
+            &quote,
+            frame.source,
+            frame.target,
+            32,
+            identity
+        ));
+        assert!(!quote_matches_echo(
+            &quote,
+            frame.source,
+            frame.target,
+            32,
+            [0x12, 0x34, 0, 0x08]
+        ));
+        let index = ETH_HEADER + IPV4_HEADER + 7;
+        bytes[index] = 8;
+        reseal_frame(&mut bytes);
+        assert_eq!(decode(&bytes, frame.remaining), Err(Error::Checksum));
+        frame.kind = Protocol::EchoReply;
+        let bytes = encode(&frame).unwrap();
+        assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+    }
 
     #[test]
     fn ipv4_ttl_is_in_wire_header_and_independent_from_link_budget() {
