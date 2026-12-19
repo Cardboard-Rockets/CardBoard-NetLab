@@ -31,3 +31,24 @@ Mac full gate: 128 tests and 202 dependency reviews.
 Operational route test: disconnected → up → admin-down → restored retains the
 configuration while changing lookup eligibility; directed broadcasts cannot fall
 through to the default route. Full Mac offline gate: 129 tests.
+
+## Copper forwarding checkpoint
+
+The virtual packet engine now distinguishes final IP addresses from their
+next-hop MAC addresses. A router answers ARP for its ingress interface address,
+selects an active route, resolves the egress neighbor with at most three timed
+attempts, and re-encodes the forwarded IPv4 packet with one less TTL. The source
+and destination IPs do not change. There is no host network I/O. For Echo the
+virtual PC uses its configured gateway, or the gateway from the DHCP ACK in a
+lease session, independently on each half of the exchange.
+
+Automated LAB-05A Copper fixture: two routers and two PCs; in both directions
+Echo returns over the two routes. Observed request TTL at send is 64 → 63 → 62.
+Removing the return route allows the request to reach PC1 but drops the reply
+at R1; putting it back restores Echo. Missing gateway and unresolved final-hop
+ARP are separate diagnostics. This is not yet full Stage 07 acceptance: native
+configuration, serial forwarding, TTL error packets/traceroute and LAB-05B/C
+are pending. Routed TCP and routed DHCP DNS/HTTP are not enabled in this
+checkpoint.
+
+Full Mac offline gate: 132 tests, release build and 202 dependency reviews.

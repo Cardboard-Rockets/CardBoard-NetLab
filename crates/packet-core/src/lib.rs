@@ -1,9 +1,10 @@
 //! Typed offline IPv4 Echo and UDP through simulated copper links and learning switches.
-//! No host I/O. One bounded lab probe per run; deliberately no routing.
+//! No host I/O. One bounded lab probe per run; forwarding is strictly virtual.
 
 pub mod dhcp;
 pub mod dns;
 pub mod http;
+mod routing;
 pub mod serial;
 pub mod tcp;
 mod wire;
@@ -118,6 +119,8 @@ pub enum Drop {
     DeviceUnpowered,
     OffSubnet,
     ReplyOffSubnet,
+    NoRoute,
+    TtlExpired,
     HopBudget,
     QueueBudget,
     TxQueueFull,
@@ -462,6 +465,9 @@ struct Lab<'a> {
     learned: BTreeMap<(NodeId, Mac), Timed<Endpoint>>,
     arp_cache: BTreeMap<(Endpoint, Ipv4Addr), Timed<Mac>>,
     arp_timer: Option<EventId>,
+    routed_arp: routing::NeighborQueue,
+    lease_gateways: BTreeMap<Endpoint, Ipv4Addr>,
+    first_hop: Ipv4Addr,
     tcp_timer: Option<EventId>,
     arp_attempts: u8,
     pending: BTreeMap<EventId, Delivery>,
@@ -910,12 +916,20 @@ impl<'a> DhcpSession<'a> {
     /// Ping with virtual leases from this runtime and the snapshot's ordinary
     /// configured host addresses. Does not read the host routing table.
     pub fn echo(&self, client: Endpoint, destination: Ipv4Addr) -> Result<EchoReport, Error> {
-        run_echo(
-            self.project.as_ref(),
+        let gateways = self
+            .acknowledged
+            .iter()
+            .filter_map(|(&port, lease)| Some((port, lease.address.router?)))
+            .collect();
+        start_probe_with_gateways(
+            Cow::Borrowed(self.project.as_ref()),
             &self.leased_hosts(),
             client,
             destination,
+            Probe::Echo(32),
+            gateways,
         )
+        .map(|lab| finish_probe(lab).echo)
     }
 
     /// Use the DNS server actually delivered to this client in its ACK.
@@ -1182,21 +1196,24 @@ fn run_probe(
     destination: Ipv4Addr,
     probe: Probe<'_>,
 ) -> Result<RunReport, Error> {
-    let mut lab = start_probe(Cow::Borrowed(project), hosts, source, destination, probe)?;
+    start_probe(Cow::Borrowed(project), hosts, source, destination, probe).map(finish_probe)
+}
+
+fn finish_probe(mut lab: Lab<'_>) -> RunReport {
     while lab.step() {}
-    Ok(RunReport {
+    RunReport {
         echo: EchoReport {
             neighbor: lab
                 .arp_cache
-                .get(&(source, destination))
-                .map(|entry| (destination, entry.value.0)),
+                .get(&(lab.source, lab.first_hop))
+                .map(|entry| (lab.first_hop, entry.value.0)),
             ports: lab.counters,
             rtt: lab.rtt,
             trace: lab.trace,
             trace_truncated: lab.trace_truncated,
         },
         datagram: lab.datagram,
-    })
+    }
 }
 
 fn lab_start_tcp<'a>(
@@ -1221,6 +1238,17 @@ fn start_probe<'a>(
     source: Endpoint,
     destination: Ipv4Addr,
     probe: Probe<'a>,
+) -> Result<Lab<'a>, Error> {
+    start_probe_with_gateways(project, hosts, source, destination, probe, BTreeMap::new())
+}
+
+fn start_probe_with_gateways<'a>(
+    project: Cow<'a, Project>,
+    hosts: &[Host],
+    source: Endpoint,
+    destination: Ipv4Addr,
+    probe: Probe<'a>,
+    lease_gateways: BTreeMap<Endpoint, Ipv4Addr>,
 ) -> Result<Lab<'a>, Error> {
     if hosts.len() > netlab_topology::MAX_NODES {
         return Err(Error::InvalidHost);
@@ -1268,9 +1296,14 @@ fn start_probe<'a>(
     {
         return Err(Error::InvalidBinding);
     }
-    let source_ip = eligible.address;
-    let prefix = eligible.prefix;
     let mut lab = empty_lab(project, source, destination, probe)?;
+    let next_hop = if matches!(lab.probe, Probe::Tcp(_)) {
+        // TCP's link-layer reply path is still same-segment only.
+        same_network(eligible.address, destination, eligible.prefix).then_some(destination)
+    } else {
+        lab.lease_gateways = lease_gateways;
+        lab.host_next_hop(eligible, destination)
+    };
     lab.hosts = ports;
     let max_data = if matches!(lab.probe, Probe::Tcp(_)) {
         wire::MAX_TCP_DATA
@@ -1280,7 +1313,8 @@ fn start_probe<'a>(
     if lab.probe.data_len() > max_data {
         lab.frame_drop(source, Drop::MtuExceeded);
         lab.complete = true;
-    } else if same_network(source_ip, destination, prefix) {
+    } else if let Some(hop) = next_hop {
+        lab.first_hop = hop;
         lab.resolve_neighbor();
         lab.settle(false);
     } else {
@@ -1331,6 +1365,9 @@ fn empty_lab<'a>(
         learned: BTreeMap::new(),
         arp_cache: BTreeMap::new(),
         arp_timer: None,
+        routed_arp: routing::NeighborQueue::default(),
+        lease_gateways: BTreeMap::new(),
+        first_hop: destination,
         tcp_timer: None,
         arp_attempts: 0,
         pending: BTreeMap::new(),
@@ -1377,6 +1414,8 @@ impl Lab<'_> {
             }
         } else if timer.tag == TCP_TIMER && self.tcp_timer == Some(timer.id) {
             self.retry_tcp();
+        } else if timer.tag == routing::ROUTED_NEIGHBOR {
+            self.retry_neighbor(timer.id);
         } else if let Some(delivery) = self.pending.remove(&timer.id) {
             Self::release_slot(&mut self.tx_pending, delivery.from);
             Self::release_slot(&mut self.rx_pending, delivery.at);
@@ -1436,7 +1475,7 @@ impl Lab<'_> {
         let Some(host) = self.hosts.get(&self.source).cloned() else {
             return;
         };
-        let key = (self.source, self.destination);
+        let key = (self.source, self.first_hop);
         let now = self.engine.snapshot().now;
         if let Some(mac) = self
             .arp_cache
@@ -1472,7 +1511,7 @@ impl Lab<'_> {
                 host.mac,
                 Mac::BROADCAST,
                 host.host.address,
-                self.destination,
+                self.first_hop,
                 Protocol::ArpRequest,
             ),
         );
@@ -1903,6 +1942,7 @@ impl Lab<'_> {
         }
         match self.project.node(at.node).map(|node| node.profile) {
             Some(Profile::Switch) => self.switch(at, frame),
+            Some(Profile::Router) => self.route_input(at, frame),
             Some(Profile::Computer | Profile::Server) => {
                 if let Some(host) = self.hosts.get(&at).cloned() {
                     self.host(at, host, frame);
@@ -1971,7 +2011,10 @@ impl Lab<'_> {
                 ),
             ),
             Protocol::ArpReply
-                if at == self.source && frame.source == self.destination && !self.arp_completed =>
+                if at == self.source
+                    && frame.source == self.first_hop
+                    && !self.arp_completed
+                    && self.arp_timer.is_some() =>
             {
                 if let Some(timer) = self.arp_timer.take() {
                     let _ = self.engine.apply(Command::Cancel(timer));
@@ -1985,11 +2028,12 @@ impl Lab<'_> {
                 );
                 self.resolve_neighbor();
             }
+            Protocol::ArpReply => self.accept_neighbor(at, frame),
             Protocol::EchoRequest => {
-                if !same_network(address, frame.source, record.host.prefix) {
+                let Some(next_hop) = self.host_next_hop(&record.host, frame.source) else {
                     self.drop(at, Drop::ReplyOffSubnet);
                     return;
-                }
+                };
                 let mut reply = Frame::new(
                     record.mac,
                     frame.from,
@@ -1998,7 +2042,13 @@ impl Lab<'_> {
                     Protocol::EchoReply,
                 );
                 reply.data = frame.data;
-                self.emit(at, reply);
+                if next_hop == frame.source {
+                    // The original same-segment probe already authenticated this peer
+                    // as the virtual Ethernet sender; avoid redundant ARP.
+                    self.emit(at, reply);
+                } else {
+                    self.send_via(at, address, record.mac, next_hop, reply);
+                }
             }
             Protocol::EchoReply if at == self.source && frame.source == self.destination => {
                 if let Some(sent) = self.echo_sent_at.filter(|_| {

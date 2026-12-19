@@ -1,0 +1,386 @@
+//! IPv4 forwarding over the same virtual Ethernet event queue as end hosts.
+use super::*;
+
+pub(super) const ROUTED_NEIGHBOR: u32 = 3;
+const MAX_NEIGHBORS: usize = 64;
+const MAX_FRAMES_PER_NEIGHBOR: usize = 4;
+type Key = (Endpoint, Ipv4Addr);
+
+#[derive(Default)]
+pub(super) struct NeighborQueue {
+    waiting: BTreeMap<Key, Resolution>,
+    timers: BTreeMap<EventId, Key>,
+}
+
+struct Resolution {
+    sender: Ipv4Addr,
+    mac: Mac,
+    timer: EventId,
+    attempts: u8,
+    frames: Vec<Frame>,
+}
+
+impl Lab<'_> {
+    pub(super) fn host_next_hop(&self, host: &Host, destination: Ipv4Addr) -> Option<Ipv4Addr> {
+        if same_network(host.address, destination, host.prefix) {
+            return Some(destination);
+        }
+        let gateway = self
+            .lease_gateways
+            .get(&host.port)
+            .copied()
+            .or_else(|| self.project.host_gateway(host.port.node, false))?;
+        let subnet = netlab_topology::routing::Network::containing(host.address, host.prefix)?;
+        (gateway != host.address && subnet.contains_host(gateway)).then_some(gateway)
+    }
+
+    pub(super) fn route_input(&mut self, at: Endpoint, mut frame: Frame) {
+        let Some(ip) = self.project.interface_ipv4(at, false) else {
+            return;
+        };
+        // One deterministic station identity per simulated router across its
+        // Ethernet interfaces, matching the DHCP service on this router.
+        let Ok(mac) = Mac::for_node(at.node) else {
+            return;
+        };
+        match frame.kind {
+            Protocol::ArpRequest => {
+                if frame.target == ip.address() && frame.to == Mac::BROADCAST {
+                    self.emit(
+                        at,
+                        Frame::new(
+                            mac,
+                            frame.from,
+                            ip.address(),
+                            frame.source,
+                            Protocol::ArpReply,
+                        ),
+                    );
+                }
+            }
+            Protocol::ArpReply => {
+                if frame.target == ip.address() && frame.to == mac {
+                    self.accept_neighbor(at, frame);
+                }
+            }
+            _ if frame.to == Mac::BROADCAST => {}
+            _ if frame.to != mac => self.frame_drop(at, Drop::WrongDestinationMac),
+            _ => {
+                let Some(route) = self.project.select_route(at.node, frame.target) else {
+                    self.drop(at, Drop::NoRoute);
+                    return;
+                };
+                if frame.ttl <= 1 {
+                    self.drop(at, Drop::TtlExpired);
+                    return;
+                }
+                let out = route.interface;
+                // Serial links have independent framing and cannot be emitted
+                // through the Copper pipeline.
+                if !self.neighbors.contains_key(&out) {
+                    self.drop(out, Drop::UnsupportedDevice);
+                    return;
+                }
+                let Some(sender) = self.project.interface_ipv4(out, false) else {
+                    return;
+                };
+                frame.ttl -= 1;
+                self.send_via(out, sender.address(), mac, route.next_hop, frame);
+            }
+        }
+    }
+
+    pub(super) fn send_via(
+        &mut self,
+        egress: Endpoint,
+        sender: Ipv4Addr,
+        mac: Mac,
+        next_hop: Ipv4Addr,
+        mut frame: Frame,
+    ) {
+        let key = (egress, next_hop);
+        frame.from = mac;
+        if let Some(neighbor) = self
+            .arp_cache
+            .get(&key)
+            .and_then(|entry| entry.fresh(self.engine.snapshot().now, ARP_LIFETIME))
+        {
+            frame.to = neighbor;
+            self.emit(egress, frame);
+            return;
+        }
+        self.arp_cache.remove(&key);
+        if let Some(wait) = self.routed_arp.waiting.get_mut(&key) {
+            if wait.frames.len() < MAX_FRAMES_PER_NEIGHBOR {
+                wait.frames.push(frame);
+            } else {
+                self.drop(egress, Drop::QueueBudget);
+            }
+            return;
+        }
+        if self.routed_arp.waiting.len() >= MAX_NEIGHBORS {
+            self.drop(egress, Drop::QueueBudget);
+            return;
+        }
+        self.ask_neighbor(key, sender, mac, 1, vec![frame]);
+    }
+
+    fn ask_neighbor(
+        &mut self,
+        key: Key,
+        sender: Ipv4Addr,
+        mac: Mac,
+        attempts: u8,
+        frames: Vec<Frame>,
+    ) {
+        let (at, address) = key;
+        let Some(target) = self.devices.get(&at.node).copied() else {
+            return;
+        };
+        let Ok(Applied::Timer(timer)) = self.engine.apply(Command::Schedule {
+            target,
+            delay: ARP_RETRY,
+            tag: ROUTED_NEIGHBOR,
+        }) else {
+            self.drop(at, Drop::QueueBudget);
+            return;
+        };
+        self.routed_arp.waiting.insert(
+            key,
+            Resolution {
+                sender,
+                mac,
+                timer,
+                attempts,
+                frames,
+            },
+        );
+        self.routed_arp.timers.insert(timer, key);
+        if attempts > 1 {
+            self.log(Action::ArpRetry {
+                at,
+                attempt: attempts,
+            });
+        }
+        self.emit(
+            at,
+            Frame::new(mac, Mac::BROADCAST, sender, address, Protocol::ArpRequest),
+        );
+    }
+
+    pub(super) fn retry_neighbor(&mut self, timer: EventId) {
+        let Some(key) = self.routed_arp.timers.remove(&timer) else {
+            return;
+        };
+        let Some(wait) = self.routed_arp.waiting.remove(&key) else {
+            return;
+        };
+        if wait.attempts < ARP_ATTEMPTS {
+            self.ask_neighbor(key, wait.sender, wait.mac, wait.attempts + 1, wait.frames);
+        } else {
+            self.drop(key.0, Drop::NoArpReply);
+        }
+    }
+
+    pub(super) fn accept_neighbor(&mut self, at: Endpoint, reply: Frame) {
+        let key = (at, reply.source);
+        if !self
+            .routed_arp
+            .waiting
+            .get(&key)
+            .is_some_and(|wait| reply.target == wait.sender && reply.to == wait.mac)
+            || reply.from.0[0] & 1 != 0
+        {
+            return;
+        }
+        let Some(wait) = self.routed_arp.waiting.remove(&key) else {
+            return;
+        };
+        self.routed_arp.timers.remove(&wait.timer);
+        let _ = self.engine.apply(Command::Cancel(wait.timer));
+        self.arp_cache.insert(
+            key,
+            Timed {
+                value: reply.from,
+                seen: self.engine.snapshot().now,
+            },
+        );
+        for mut frame in wait.frames {
+            frame.to = reply.from;
+            self.emit(at, frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netlab_topology::{
+        Applied as Edit, Command as Change, Position,
+        routing::{Network, Static, Table},
+    };
+
+    const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 10);
+    const SERVER: Ipv4Addr = Ipv4Addr::new(192, 168, 2, 10);
+    const LEFT: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
+    const RIGHT: Ipv4Addr = Ipv4Addr::new(192, 168, 2, 1);
+    const TRANSIT_LEFT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    const TRANSIT_RIGHT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+    fn lab05a() -> (Project, [Endpoint; 6]) {
+        let mut p = Project::default();
+        let mut add = |name: &str, profile, x| {
+            let Edit::NodeAdded(node) = p
+                .apply(Change::Add {
+                    profile,
+                    name: name.into(),
+                    position: Position { x, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!("expected virtual node");
+            };
+            host_port(node)
+        };
+        let client = add("PC0", Profile::Computer, 0);
+        let r0 = add("R0", Profile::Router, 160);
+        let r1 = add("R1", Profile::Router, 320);
+        let server = add("PC1", Profile::Computer, 480);
+        let r0_transit = Endpoint { port: 1, ..r0 };
+        let r1_lan = Endpoint { port: 1, ..r1 };
+        for (a, b) in [(client, r0), (r0_transit, r1), (r1_lan, server)] {
+            p.apply(Change::Connect { a, b, cable: None }).unwrap();
+        }
+        for (host, address, gateway) in [(client, CLIENT, LEFT), (server, SERVER, RIGHT)] {
+            p.set_running_host_ipv4(host.node, Some(HostIpv4::new(address, 24).unwrap()))
+                .unwrap();
+            p.set_running_host_gateway(host.node, Some(gateway))
+                .unwrap();
+        }
+        for (port, address, prefix) in [
+            (r0, LEFT, 24),
+            (r0_transit, TRANSIT_LEFT, 30),
+            (r1, TRANSIT_RIGHT, 30),
+            (r1_lan, RIGHT, 24),
+        ] {
+            p.set_running_interface_ipv4(port, Some(HostIpv4::new(address, prefix).unwrap()))
+                .unwrap();
+        }
+        for (router, target, next_hop) in [(r0, SERVER, TRANSIT_RIGHT), (r1, CLIENT, TRANSIT_LEFT)]
+        {
+            let mut table = Table::default();
+            table
+                .put(Static {
+                    destination: Network::containing(target, 24).unwrap(),
+                    next_hop,
+                })
+                .unwrap();
+            p.set_running_static_routes(router.node, table).unwrap();
+        }
+        (p, [client, r0, r0_transit, r1, r1_lan, server])
+    }
+
+    #[test]
+    fn echo_crosses_two_routers_and_preserves_ipv4_addresses() {
+        let (p, [client, r0, r0_transit, _, r1_lan, server]) = lab05a();
+        let report = project_echo(&p, client.node, SERVER).unwrap();
+        assert!(report.rtt.is_some(), "{:#?}", report.trace);
+        assert_eq!(
+            report.neighbor,
+            Some((LEFT, Mac::for_node(r0.node).unwrap().0))
+        );
+        let sent: Vec<_> = report
+            .trace
+            .iter()
+            .filter_map(|entry| match entry.action {
+                Action::Sent {
+                    from,
+                    protocol: Protocol::EchoRequest,
+                    headers,
+                    ..
+                } => {
+                    assert_eq!(headers.addresses(), (CLIENT, SERVER));
+                    Some((from, headers.ipv4().unwrap().0, headers.macs()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent.iter()
+                .map(|&(from, ttl, _)| (from, ttl))
+                .collect::<Vec<_>>(),
+            [(client, 64), (r0_transit, 63), (r1_lan, 62)]
+        );
+        assert_eq!(sent[2].2.1, Mac::for_node(server.node).unwrap().0);
+        assert_ne!(sent[0].2.0, sent[1].2.0);
+        assert_ne!(sent[1].2.0, sent[2].2.0);
+        assert!(project_echo(&p, server.node, CLIENT).unwrap().rtt.is_some());
+    }
+
+    #[test]
+    fn missing_return_route_or_host_gateway_does_not_fake_success() {
+        let (mut p, [client, _, _, _, r1_lan, server]) = lab05a();
+        let routes = p.static_routes(r1_lan.node, false).unwrap().clone();
+        p.set_running_static_routes(r1_lan.node, Table::default())
+            .unwrap();
+        let report = project_echo(&p, client.node, SERVER).unwrap();
+        assert!(report.rtt.is_none());
+        assert!(report.trace.iter().any(|e| matches!(e.action, Action::Received { at, protocol: Protocol::EchoRequest, .. } if at == server)));
+        assert!(report.trace.iter().any(|e| e.action
+            == Action::Dropped {
+                at: r1_lan,
+                reason: Drop::NoRoute
+            }));
+        p.set_running_static_routes(r1_lan.node, routes).unwrap();
+        assert!(project_echo(&p, client.node, SERVER).unwrap().rtt.is_some());
+        p.set_running_host_gateway(server.node, None).unwrap();
+        let report = project_echo(&p, client.node, SERVER).unwrap();
+        assert!(report.rtt.is_none());
+        assert!(report.trace.iter().any(|e| e.action
+            == Action::Dropped {
+                at: server,
+                reason: Drop::ReplyOffSubnet
+            }));
+        assert!(
+            project_echo(&p, server.node, CLIENT)
+                .unwrap()
+                .trace
+                .iter()
+                .any(|e| e.action
+                    == Action::Dropped {
+                        at: server,
+                        reason: Drop::OffSubnet
+                    })
+        );
+    }
+
+    #[test]
+    fn unresolved_router_neighbor_retries_only_on_selected_interface() {
+        let (mut p, [client, _, _, _, r1_lan, _]) = lab05a();
+        let unused = Ipv4Addr::new(192, 168, 2, 222);
+        let report = project_echo(&p, client.node, unused).unwrap();
+        assert!(report.rtt.is_none());
+        let requests: Vec<_> = report
+            .trace
+            .iter()
+            .filter_map(|e| match e.action {
+                Action::Sent {
+                    from,
+                    protocol: Protocol::ArpRequest,
+                    headers,
+                    ..
+                } if headers.addresses().1 == unused => Some(from),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests, vec![r1_lan; usize::from(ARP_ATTEMPTS)]);
+        assert!(report.trace.iter().any(|e| e.action
+            == Action::Dropped {
+                at: r1_lan,
+                reason: Drop::NoArpReply
+            }));
+        // Recover independently using the tested project without stale ARP state.
+        p.set_running_host_gateway(client.node, Some(LEFT)).unwrap();
+        assert!(project_echo(&p, client.node, SERVER).unwrap().rtt.is_some());
+    }
+}
