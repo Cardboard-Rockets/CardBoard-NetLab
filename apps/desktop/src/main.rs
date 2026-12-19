@@ -1513,6 +1513,24 @@ mod tests {
         assert!(wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
     }
     #[test]
+    fn independent_projects_do_not_share_ports_or_runtime_queues() {
+        let mut a = Workspace::new();
+        let mut b = Workspace::new();
+        assert!(a.add(Kind::Pc));
+        assert!(b.add(Kind::Pc));
+        assert_eq!(a.selected, b.selected);
+        let port = Endpoint {
+            node: a.selected.unwrap(),
+            port: 0,
+        };
+        a.topology.set_running_port(port, false).unwrap();
+        assert!(a.schedule());
+        assert_eq!(b.topology.enabled(port, false), Some(true));
+        assert_eq!(b.engine.step(), Step::Idle);
+        assert!(matches!(a.engine.step(), Step::Event(_)));
+    }
+
+    #[test]
     fn duplicate_keeps_configuration_but_not_runtime_events() {
         let mut ws = Workspace::new();
         assert!(ws.add(Kind::Pc));

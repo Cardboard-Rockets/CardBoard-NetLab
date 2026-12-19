@@ -191,6 +191,19 @@ pub fn open(path: &Path) -> Result<Opened, Error> {
 
 /// Build and re-open the temporary ZIP before atomically replacing the destination.
 pub fn save(path: &Path, project: &Project) -> Result<(), Error> {
+    save_using(path, project, |temporary, path| {
+        temporary
+            .persist(path)
+            .map_err(|error| error.error)
+            .map(drop)
+    })
+}
+
+fn save_using(
+    path: &Path,
+    project: &Project,
+    replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> std::io::Result<()>,
+) -> Result<(), Error> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -201,7 +214,7 @@ pub fn save(path: &Path, project: &Project) -> Result<(), Error> {
     if read_from(temporary.as_file_mut())?.project != *project {
         return Err(Error::Invalid("round-trip mismatch"));
     }
-    temporary.persist(path).map_err(|e| Error::Io(e.error))?;
+    replace(temporary, path)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
@@ -253,6 +266,22 @@ mod tests {
         save(&file, &Project::default()).unwrap();
         assert_eq!(open(&file).unwrap().project, Project::default());
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_old_archive_and_cleans_temporary_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preserve.cnl");
+        let project = Project::from_topology(fixture());
+        save(&path, &project).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+        let result = save_using(&path, &Project::default(), |_, _| {
+            Err(std::io::Error::other("simulated atomic replace failure"))
+        });
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert_eq!(open(&path).unwrap().project, project);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]
