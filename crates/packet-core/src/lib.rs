@@ -1385,13 +1385,8 @@ fn start_probe_with_gateways<'a>(
         return Err(Error::InvalidBinding);
     }
     let mut lab = empty_lab(project, source, destination, probe)?;
-    let next_hop = if matches!(lab.probe, Probe::Tcp(_)) {
-        // TCP's link-layer reply path is still same-segment only.
-        same_network(eligible.address, destination, eligible.prefix).then_some(destination)
-    } else {
-        lab.lease_gateways = lease_gateways;
-        lab.host_next_hop(eligible, destination)
-    };
+    lab.lease_gateways = lease_gateways;
+    let next_hop = lab.host_next_hop(eligible, destination);
     lab.hosts = ports;
     let max_data = if matches!(lab.probe, Probe::Tcp(_)) {
         wire::MAX_TCP_DATA
@@ -1657,6 +1652,14 @@ impl Lab<'_> {
     }
 
     fn send_tcp(&mut self, from: Endpoint, frame: Frame, attempts: u8) {
+        let Some(host) = self.hosts.get(&from).cloned() else {
+            return;
+        };
+        let Some(next_hop) = self.host_next_hop(&host.host, frame.target) else {
+            self.drop(from, Drop::ReplyOffSubnet);
+            self.complete = true;
+            return;
+        };
         let Probe::Tcp(flow) = &mut self.probe else {
             return;
         };
@@ -1680,7 +1683,11 @@ impl Lab<'_> {
             self.complete = true;
             return;
         }
-        self.emit(from, frame);
+        if next_hop == frame.target {
+            self.emit(from, frame);
+        } else {
+            self.send_via(from, host.host.address, host.mac, next_hop, frame);
+        }
     }
 
     fn retry_tcp(&mut self) {
@@ -2234,13 +2241,7 @@ impl Lab<'_> {
                     self.log(Action::Complete { at, rtt });
                 }
             }
-            Protocol::Tcp(header) => {
-                if same_network(address, frame.source, record.host.prefix) {
-                    self.receive_tcp(at, frame, header);
-                } else {
-                    self.drop(at, Drop::ReplyOffSubnet);
-                }
-            }
+            Protocol::Tcp(header) => self.receive_tcp(at, frame, header),
             Protocol::Udp {
                 source,
                 destination,

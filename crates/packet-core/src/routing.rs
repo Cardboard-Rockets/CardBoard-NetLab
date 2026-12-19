@@ -440,6 +440,50 @@ mod tests {
     }
 
     #[test]
+    fn bounded_tcp_exchange_uses_routed_ethernet_in_both_directions() {
+        let (mut project, [client, r0, transit, _, _, server]) = lab05a();
+        let http = NonZeroU16::new(80).unwrap();
+        let connection = |project: &Project| {
+            tcp::exchange(
+                project,
+                &project_hosts(project),
+                Some(tcp::Listener {
+                    socket: tcp::Socket {
+                        host: server,
+                        port: http,
+                    },
+                    respond: &|bytes| [b"ok:".as_slice(), bytes].concat(),
+                }),
+                tcp::Send {
+                    from: tcp::Socket {
+                        host: client,
+                        port: NonZeroU16::new(5000).unwrap(),
+                    },
+                    destination: SERVER,
+                    port: http,
+                    data: b"hello",
+                },
+            )
+            .unwrap()
+        };
+        let report = connection(&project);
+        assert_eq!(report.outcome, tcp::Outcome::Received(b"ok:hello".to_vec()));
+        assert!(report.trace.iter().any(|e| matches!(e.action,
+            Action::Sent { from, protocol: Protocol::Tcp(header), headers, .. }
+            if from == transit && header.flags == TcpFlags::Syn
+                && headers.macs().0 == Mac::for_node(r0.node).unwrap().0)));
+        assert!(report.trace.iter().any(|e| matches!(e.action,
+            Action::Sent { from, protocol: Protocol::Tcp(header), .. }
+            if from == r0 && header.flags == TcpFlags::SynAck)));
+        project.set_running_host_gateway(server.node, None).unwrap();
+        let no_return = connection(&project);
+        assert_eq!(
+            no_return.outcome,
+            tcp::Outcome::Failed(Drop::ReplyOffSubnet)
+        );
+    }
+
+    #[test]
     fn inspection_permits_only_a_response_to_an_admitted_inside_echo() {
         use netlab_topology::{
             acl::{Address, Config, Direction, Kind, List, Port, Rule, Verdict},

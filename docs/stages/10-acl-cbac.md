@@ -55,3 +55,14 @@ ping succeeds and an outside-initiated echo is denied on the same topology.
 
 macOS gate: 170 workspace tests, strict Clippy, locked offline release build,
 and 202 dependency reviews. Inspection CLI, live status and TCP remain pending.
+
+## Routed TCP prerequisite
+
+The bounded virtual TCP exchange now resolves the selected gateway and
+uses the routed Ethernet path when peers are in different IPv4 subnets.
+Transport correlation uses the original source/destination, TCP header and
+data; last-hop Ethernet addresses are validated by the receiver and are not
+expected to be identical along routed hops. Two-router test verifies a
+successful request/reply/close and failure with no return gateway. This is
+routing, not yet TCP inspection. The complete macOS gate passed with 171
+workspace tests, strict Clippy, locked offline release build and 202 reviews.

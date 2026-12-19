@@ -161,21 +161,12 @@ impl Flow<'_> {
     pub(super) fn expects(&self, frame: &Frame) -> bool {
         self.in_flight.as_ref().is_some_and(|current| {
             let sent = &current.frame;
-            (
-                sent.from,
-                sent.to,
-                sent.source,
-                sent.target,
-                sent.kind,
-                sent.data.len(),
-            ) == (
-                frame.from,
-                frame.to,
-                frame.source,
-                frame.target,
-                frame.kind,
-                frame.data.len(),
-            )
+            // Ethernet addresses describe the last hop; routing intentionally
+            // rewrites them. The correlated virtual transport packet is unchanged.
+            sent.source == frame.source
+                && sent.target == frame.target
+                && sent.kind == frame.kind
+                && sent.data == frame.data
         })
     }
 
