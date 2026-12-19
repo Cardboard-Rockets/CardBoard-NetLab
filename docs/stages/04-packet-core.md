@@ -80,3 +80,16 @@ transfer took 55 virtual ms. No HDLC/PPP or routed serial IPv4 yet; this probe
 models timing/operability, not application traffic. Reference for DCE clock
 behavior: [Cisco IOS interface command reference](https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/interface/command/ir-cr-book/ir-c2.html).
 Full workspace gate: 39 tests, release build, and macOS dev package passed.
+
+Seventh checkpoint: each copper port configures Auto/10/100/1000 Mb/s,
+Auto/Half/Full duplex and MTU 68–1500 bytes. The deterministic model negotiates
+with an Auto peer, reports incompatible forced settings, shares the wire in
+half-duplex, and queues delivery based on frame size and speed (100 µs per
+Ethernet tick). It checks each endpoint's MTU. No physical PHY timing or
+collision emulation is claimed. CNL saves running/startup values separately.
+On Mac, two directly connected PCs with a 10 Mb/s link exchanged a 1472-byte
+echo in 26 ticks, and forcing the other port to 100 Mb/s showed a clear link
+failure. The headless tests additionally checked configured MTU loss and
+duplex mismatch. Full workspace gate: 41 tests; release and dev app built.
+Reference: [Cisco Ethernet speed and duplex overview](https://www.cisco.com/c/en/us/support/docs/lan-switching/ethernet/10561-3.html);
+the simulator's Auto rules and deterministic conflict handling are simpler.

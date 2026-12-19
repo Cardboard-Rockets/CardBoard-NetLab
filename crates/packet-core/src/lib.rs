@@ -59,6 +59,8 @@ pub enum Drop {
     NoEchoReply,
     UnsupportedDevice,
     MtuExceeded,
+    SpeedMismatch,
+    DuplexMismatch,
     InvalidFrame,
 }
 
@@ -173,6 +175,7 @@ struct Lab<'a> {
     engine: Engine,
     devices: BTreeMap<NodeId, DeviceId>,
     neighbors: BTreeMap<Endpoint, Endpoint>,
+    tx_available: BTreeMap<Endpoint, Tick>,
     hosts: BTreeMap<Endpoint, HostState>,
     learned: BTreeMap<(NodeId, Mac), Timed<Endpoint>>,
     arp_cache: BTreeMap<(Endpoint, Ipv4Addr), Timed<Mac>>,
@@ -327,6 +330,7 @@ pub fn run_echo_with_size(
         project,
         devices,
         neighbors,
+        tx_available: BTreeMap::new(),
         hosts: ports,
         learned: BTreeMap::new(),
         arp_cache: BTreeMap::new(),
@@ -499,6 +503,25 @@ impl Lab<'_> {
             self.frame_drop(from, Drop::HopBudget);
             return;
         }
+        let (Some(tx), Some(rx)) = (
+            self.project.copper_settings(from, false),
+            self.project.copper_settings(to, false),
+        ) else {
+            self.frame_drop(from, Drop::UnsupportedDevice);
+            return;
+        };
+        use netlab_topology::{Duplex, LinkState};
+        let (speed, duplex) = match tx.negotiate(rx) {
+            Ok(valid) => valid,
+            Err(LinkState::SpeedMismatch) => {
+                self.frame_drop(from, Drop::SpeedMismatch);
+                return;
+            }
+            Err(_) => {
+                self.frame_drop(from, Drop::DuplexMismatch);
+                return;
+            }
+        };
         let bytes = match wire::encode(&frame) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -506,16 +529,35 @@ impl Lab<'_> {
                 return;
             }
         };
+        let payload = bytes.len() - wire::ETH_HEADER;
+        for (port, settings) in [(from, tx), (to, rx)] {
+            if payload > usize::from(settings.mtu) {
+                self.frame_drop(port, Drop::MtuExceeded);
+                return;
+            }
+        }
+        let now = self.engine.snapshot().now;
+        let mut available = self.tx_available.get(&from).copied().unwrap_or(now);
+        if duplex == Duplex::Half {
+            available = available.max(self.tx_available.get(&to).copied().unwrap_or(now));
+        }
+        // An Ethernet tick is 100 microseconds. Rounded serialization takes at least one tick.
+        let serialization = (bytes.len() as u64 * 8).div_ceil(u64::from(speed) * 100);
+        let occupied_until = Tick(now.0.max(available.0) + serialization);
         let Some(target) = self.devices.get(&to.node).copied() else {
             self.frame_drop(to, Drop::UnsupportedDevice);
             return;
         };
         match self.engine.apply(Command::Schedule {
             target,
-            delay: Tick(1),
+            delay: Tick(occupied_until.0 - now.0),
             tag: DELIVER_FRAME,
         }) {
             Ok(Applied::Timer(id)) => {
+                self.tx_available.insert(from, occupied_until);
+                if duplex == Duplex::Half {
+                    self.tx_available.insert(to, occupied_until);
+                }
                 let counters = self.counters.entry(from).or_default();
                 counters.frames_sent += 1;
                 counters.bytes_sent += bytes.len() as u64;
@@ -705,6 +747,76 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copper_speed_changes_timing_and_both_port_mtus_limit_delivery() {
+        use netlab_topology::{CopperSettings, Duplex};
+        let (mut project, hosts) = training_topology().unwrap();
+        let [a, b] = hosts;
+        let run = |project: &Project| {
+            run_echo_with_size(project, &hosts, a.port, b.address, 1472).unwrap()
+        };
+        assert_eq!(run(&project).rtt, Some(Tick(4)));
+        let slow = CopperSettings {
+            speed_mbps: 10,
+            duplex: Duplex::Half,
+            mtu: 1500,
+        };
+        project.set_running_copper(a.port, slow).unwrap();
+        assert_eq!(run(&project).rtt, Some(Tick(28)));
+        project
+            .set_running_copper(
+                b.port,
+                CopperSettings {
+                    mtu: 576,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let failure = run(&project);
+        assert_eq!(failure.rtt, None);
+        assert!(failure.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason: Drop::MtuExceeded } if at == b.port)));
+        let to_peer = project
+            .links()
+            .find(|(_, link)| link.ends.contains(&a.port))
+            .unwrap()
+            .1
+            .ends;
+        let peer = to_peer.into_iter().find(|&port| port != a.port).unwrap();
+        project
+            .set_running_copper(
+                peer,
+                CopperSettings {
+                    speed_mbps: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(run(&project).trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::SpeedMismatch,
+                ..
+            }
+        )));
+        project
+            .set_running_copper(
+                peer,
+                CopperSettings {
+                    duplex: Duplex::Full,
+                    ..slow
+                },
+            )
+            .unwrap();
+        assert!(run(&project).trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::DuplexMismatch,
+                ..
+            }
+        )));
+    }
 
     #[test]
     fn arp_retries_use_virtual_time_and_stop_after_the_reply_or_budget() {

@@ -4,7 +4,7 @@
 use super::{Frame, Mac, Protocol};
 use std::net::Ipv4Addr;
 
-const ETH_HEADER: usize = 14;
+pub(super) const ETH_HEADER: usize = 14;
 const ETH_MIN_BODY: usize = 46;
 pub(super) const MTU: usize = 1500;
 const IPV4_HEADER: usize = 20;

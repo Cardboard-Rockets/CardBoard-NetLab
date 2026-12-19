@@ -14,6 +14,7 @@ const FORMAT: &str = "CardBoard NetLab";
 const VERSION: u32 = 2;
 const HOST_IPV4: &str = "host-ipv4";
 const SERIAL_CLOCK: &str = "serial-clock";
+const COPPER_PORT: &str = "copper-port";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -75,6 +76,7 @@ fn required_features(project: &Project) -> Vec<String> {
     [
         (project.has_host_ipv4(), HOST_IPV4),
         (project.has_serial_clock(), SERIAL_CLOCK),
+        (project.has_copper_settings(), COPPER_PORT),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -180,7 +182,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         || manifest
             .required_features
             .iter()
-            .any(|feature| !matches!(feature.as_str(), HOST_IPV4 | SERIAL_CLOCK))
+            .any(|feature| !matches!(feature.as_str(), HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT))
     {
         return Err(Error::Unsupported);
     }
@@ -397,6 +399,62 @@ mod tests {
         reopened.restore_startup(a.node).unwrap();
         assert_eq!(reopened.serial_status(b).unwrap().clock_bps, Some(64_000));
         assert_eq!(reopened.link_state(b), Some(LinkState::Up));
+    }
+
+    #[test]
+    fn ethernet_settings_roundtrip_with_separate_saved_state() {
+        use netlab_topology::{CopperSettings, Duplex};
+        let mut project = Project::from_topology(fixture());
+        let host = project
+            .nodes()
+            .find(|(_, node)| node.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        let port = Endpoint {
+            node: host,
+            port: 0,
+        };
+        let settings = CopperSettings {
+            speed_mbps: 10,
+            duplex: Duplex::Half,
+            mtu: 576,
+        };
+        assert!(
+            project
+                .set_running_copper(
+                    port,
+                    CopperSettings {
+                        speed_mbps: 1000,
+                        ..settings
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            project
+                .set_running_copper(
+                    port,
+                    CopperSettings {
+                        mtu: 67,
+                        ..settings
+                    }
+                )
+                .is_err()
+        );
+        project.set_running_copper(port, settings).unwrap();
+        project.copy_running_to_startup(host).unwrap();
+        project
+            .set_running_copper(port, CopperSettings::default())
+            .unwrap();
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert_eq!(
+            reopened.copper_settings(port, false),
+            Some(CopperSettings::default())
+        );
+        reopened.restore_startup(host).unwrap();
+        assert_eq!(reopened.copper_settings(port, false), Some(settings));
     }
 
     #[test]

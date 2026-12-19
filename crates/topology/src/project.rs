@@ -13,6 +13,8 @@ pub enum LinkState {
     AdminDown,
     PeerAdminDown,
     SerialNeedsClock,
+    SpeedMismatch,
+    DuplexMismatch,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +33,69 @@ pub struct SerialStatus {
     pub state: LinkState,
 }
 
+pub const COPPER_SPEEDS: [u16; 4] = [0, 10, 100, 1000];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Duplex {
+    #[default]
+    Auto,
+    Half,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopperSettings {
+    pub speed_mbps: u16,
+    pub duplex: Duplex,
+    pub mtu: u16,
+}
+
+impl Default for CopperSettings {
+    fn default() -> Self {
+        Self {
+            speed_mbps: 0,
+            duplex: Duplex::Auto,
+            mtu: 1500,
+        }
+    }
+}
+
+impl CopperSettings {
+    pub fn valid(self) -> bool {
+        COPPER_SPEEDS.contains(&self.speed_mbps)
+            && (68..=1500).contains(&self.mtu)
+            && (self.speed_mbps != 1000 || self.duplex != Duplex::Half)
+    }
+
+    /// Simplified teaching profiles: Auto follows one configured peer.
+    pub fn negotiate(self, other: Self) -> Result<(u16, Duplex), LinkState> {
+        let half = self.duplex == Duplex::Half || other.duplex == Duplex::Half;
+        let speed = match (self.speed_mbps, other.speed_mbps) {
+            (0, 0) => {
+                if half {
+                    100
+                } else {
+                    1000
+                }
+            }
+            (0, b) => b,
+            (a, 0) => a,
+            (a, b) if a == b => a,
+            _ => return Err(LinkState::SpeedMismatch),
+        };
+        if (half && speed == 1000)
+            || matches!(
+                (self.duplex, other.duplex),
+                (Duplex::Half, Duplex::Full) | (Duplex::Full, Duplex::Half)
+            )
+        {
+            return Err(LinkState::DuplexMismatch);
+        }
+        Ok((speed, if half { Duplex::Half } else { Duplex::Full }))
+    }
+}
+
 /// Persisted configuration only. No socket, timer, or learning-table state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +105,8 @@ pub struct PortConfig {
     host_ipv4: Option<HostIpv4>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     serial_clocks: BTreeMap<u16, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    copper: BTreeMap<u16, CopperSettings>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,13 +249,71 @@ impl Project {
         if !self.enabled(other, false)? {
             return Some(LinkState::PeerAdminDown);
         }
-        Some(
-            if cable.medium == Medium::Serial && self.port_clock(cable.ends[0], false).is_none() {
+        Some(match cable.medium {
+            Medium::Serial if self.port_clock(cable.ends[0], false).is_none() => {
                 LinkState::SerialNeedsClock
-            } else {
-                LinkState::Up
-            },
+            }
+            Medium::Copper => self
+                .copper_settings(endpoint, false)?
+                .negotiate(self.copper_settings(other, false)?)
+                .err()
+                .unwrap_or(LinkState::Up),
+            _ => LinkState::Up,
+        })
+    }
+
+    fn copper_port(&self, endpoint: Endpoint) -> bool {
+        self.node(endpoint.node)
+            .and_then(|node| node.profile.ports().get(usize::from(endpoint.port)))
+            == Some(&Medium::Copper)
+    }
+
+    pub fn copper_settings(&self, endpoint: Endpoint, startup: bool) -> Option<CopperSettings> {
+        if !self.copper_port(endpoint) {
+            return None;
+        }
+        Some(
+            self.configs
+                .get(&endpoint.node)
+                .and_then(|config| {
+                    let config = if startup {
+                        &config.startup
+                    } else {
+                        &config.running
+                    };
+                    config.copper.get(&endpoint.port).copied()
+                })
+                .unwrap_or_default(),
         )
+    }
+
+    pub fn set_running_copper(
+        &mut self,
+        endpoint: Endpoint,
+        config: CopperSettings,
+    ) -> Result<(), Error> {
+        if !self.copper_port(endpoint) || !config.valid() {
+            return Err(Error::InvalidCopperSettings);
+        }
+        let ports = &mut self
+            .configs
+            .entry(endpoint.node)
+            .or_default()
+            .running
+            .copper;
+        if config == CopperSettings::default() {
+            ports.remove(&endpoint.port);
+        } else {
+            ports.insert(endpoint.port, config);
+        }
+        self.prune(endpoint.node);
+        Ok(())
+    }
+
+    pub fn has_copper_settings(&self) -> bool {
+        self.configs
+            .values()
+            .any(|config| !config.running.copper.is_empty() || !config.startup.copper.is_empty())
     }
 
     fn serial_port(&self, endpoint: Endpoint) -> bool {
@@ -385,6 +510,16 @@ impl Project {
                     .any(|(&port, bps)| {
                         !self.serial_port(Endpoint { node, port })
                             || !SERIAL_CLOCK_RATES.contains(bps)
+                    })
+                || config
+                    .running
+                    .copper
+                    .iter()
+                    .chain(&config.startup.copper)
+                    .any(|(&port, settings)| {
+                        !self.copper_port(Endpoint { node, port })
+                            || !settings.valid()
+                            || *settings == CopperSettings::default()
                     })
                 || self.configs.insert(node, config).is_some()
             {

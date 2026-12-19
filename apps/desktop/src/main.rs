@@ -83,6 +83,14 @@ enum Text {
     OperLocalDisabled,
     OperPeerDisabled,
     OperSerialClock,
+    OperSpeedMismatch,
+    OperDuplexMismatch,
+    Ethernet,
+    EthernetAuto,
+    EthernetSpeed,
+    EthernetDuplex,
+    EthernetHalf,
+    EthernetFull,
     SerialDce,
     SerialDte,
     SerialClockOff,
@@ -186,8 +194,8 @@ impl Locale {
                 "Введите целое число от 0 до 65535.",
             ),
             EchoMtu => (
-                "Ethernet MTU exceeded: at most 1472 bytes of ICMP echo data.",
-                "Превышен MTU Ethernet: не более 1472 байт данных ICMP echo.",
+                "Ethernet MTU exceeded on the path.",
+                "Превышен MTU одного из портов на пути.",
             ),
             EchoCounters => (
                 "Port counters for this run",
@@ -246,6 +254,17 @@ impl Locale {
                 "Serial link needs clock",
                 "Для Serial нужна тактовая частота",
             ),
+            OperSpeedMismatch => ("Port speeds do not match", "Скорости портов не совпадают"),
+            OperDuplexMismatch => (
+                "Port duplex settings do not match",
+                "Режимы дуплекса не совпадают",
+            ),
+            Ethernet => ("Ethernet parameters", "Параметры Ethernet"),
+            EthernetAuto => ("Auto", "Авто"),
+            EthernetSpeed => ("Speed", "Скорость"),
+            EthernetDuplex => ("Duplex", "Дуплекс"),
+            EthernetHalf => ("Half", "Полудуплекс"),
+            EthernetFull => ("Full", "Полный дуплекс"),
             SerialDce => ("DCE clock rate", "Частота DCE"),
             SerialDte => ("DTE follows DCE", "DTE получает частоту от DCE"),
             SerialClockOff => ("Clock off", "Частота не задана"),
@@ -1109,6 +1128,27 @@ impl Desktop {
                                 if let Some(state) = self.workspace.topology.link_state(endpoint) {
                                     ui.label(tr(link_state_label(state)));
                                 }
+                                if let Some(settings) =
+                                    self.workspace.topology.copper_settings(endpoint, false)
+                                {
+                                    ui.push_id(("ethernet", id.get(), port), |ui| {
+                                        ui.collapsing(tr(Text::Ethernet), |ui| {
+                                            let updated =
+                                                copper_settings_editor(ui, self.locale, settings);
+                                            if updated != settings {
+                                                let previous = self.workspace.topology.clone();
+                                                if self
+                                                    .workspace
+                                                    .topology
+                                                    .set_running_copper(endpoint, updated)
+                                                    .is_ok()
+                                                {
+                                                    self.workspace.record_if_changed(previous);
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
                                 if let Some(serial) =
                                     self.workspace.topology.serial_status(endpoint)
                                 {
@@ -1695,6 +1735,57 @@ fn save_dialog() -> Option<PathBuf> {
     None
 }
 
+fn copper_settings_editor(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    mut config: netlab_topology::CopperSettings,
+) -> netlab_topology::CopperSettings {
+    use netlab_topology::{COPPER_SPEEDS, Duplex};
+    let label_speed = |speed| {
+        if speed == 0 {
+            locale.get(Text::EthernetAuto).into()
+        } else {
+            format!("{speed} Mbps")
+        }
+    };
+    ui.label(locale.get(Text::EthernetSpeed));
+    egui::ComboBox::from_id_salt("speed")
+        .selected_text(label_speed(config.speed_mbps))
+        .show_ui(ui, |ui| {
+            for speed in COPPER_SPEEDS {
+                if speed != 1000 || config.duplex != Duplex::Half {
+                    ui.selectable_value(&mut config.speed_mbps, speed, label_speed(speed));
+                }
+            }
+        });
+    let label_duplex = |duplex| {
+        locale.get(match duplex {
+            Duplex::Auto => Text::EthernetAuto,
+            Duplex::Half => Text::EthernetHalf,
+            Duplex::Full => Text::EthernetFull,
+        })
+    };
+    ui.label(locale.get(Text::EthernetDuplex));
+    egui::ComboBox::from_id_salt("duplex")
+        .selected_text(label_duplex(config.duplex))
+        .show_ui(ui, |ui| {
+            for duplex in [Duplex::Auto, Duplex::Half, Duplex::Full] {
+                if duplex != Duplex::Half || config.speed_mbps != 1000 {
+                    ui.selectable_value(&mut config.duplex, duplex, label_duplex(duplex));
+                }
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("MTU");
+        ui.add(
+            egui::DragValue::new(&mut config.mtu)
+                .range(68..=1500)
+                .suffix(" B"),
+        );
+    });
+    config
+}
+
 fn link_state_label(state: netlab_topology::LinkState) -> Text {
     use netlab_topology::LinkState;
     match state {
@@ -1703,6 +1794,8 @@ fn link_state_label(state: netlab_topology::LinkState) -> Text {
         LinkState::AdminDown => Text::OperLocalDisabled,
         LinkState::PeerAdminDown => Text::OperPeerDisabled,
         LinkState::SerialNeedsClock => Text::OperSerialClock,
+        LinkState::SpeedMismatch => Text::OperSpeedMismatch,
+        LinkState::DuplexMismatch => Text::OperDuplexMismatch,
     }
 }
 
