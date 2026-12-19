@@ -89,3 +89,14 @@ redistributions of course diagrams. The generator verifies ping and all trace
 hops in both directions. B also validates default versus more-specific
 selection. C tests /26 and /27 LANs with /30 transit and verifies break and
 recovery after toggling an intermediate port.
+
+## Native macOS evidence
+
+Signed, isolated QA .app on MacBruh (Metal): opened generated LAB-05A through
+the standard Open dialog. In PC0's IP settings the gateway 192.168.1.1 was
+visible. In its virtual Command Prompt, `tracert 192.168.2.10` showed
+192.168.1.1, 10.0.0.2 and 192.168.2.10; ping returned in 16 virtual ticks.
+Removing R1's back route through its inspector produced NoEchoReply. Adding
+192.168.1.0/24 via 10.0.0.1 in the inspector restored the 16-tick reply. The
+original fixture was not saved over. B/C have automated evidence only.
+The full local gate passed 135 tests, release build and 202 dependency reviews.
