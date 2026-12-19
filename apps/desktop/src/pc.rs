@@ -458,9 +458,14 @@ impl ComputerDesktop {
                     return one(tr("Invalid IPv4 address.", "Некорректный IPv4-адрес."));
                 };
                 let limit = std::num::NonZeroU16::new(30).unwrap();
-                let result = if let Some((revision, runtime)) = &workspace.dhcp
-                    && *revision == workspace.revision
-                {
+                let dhcp = workspace
+                    .dhcp
+                    .as_ref()
+                    .filter(|(rev, _)| *rev == workspace.revision)
+                    .map(|(_, service)| service);
+                let result = if let Some(rip) = &workspace.rip {
+                    rip.trace_with_dhcp(id, target, limit, dhcp)
+                } else if let Some(runtime) = dhcp {
                     runtime.trace_route(Endpoint { node: id, port: 0 }, target, limit)
                 } else {
                     netlab_packet_core::project_trace_route(project, id, target, limit)
@@ -530,9 +535,14 @@ impl ComputerDesktop {
                         }
                     }
                 };
-                let result = if let Some((revision, runtime)) = &workspace.dhcp
-                    && *revision == workspace.revision
-                {
+                let dhcp = workspace
+                    .dhcp
+                    .as_ref()
+                    .filter(|(rev, _)| *rev == workspace.revision)
+                    .map(|(_, service)| service);
+                let result = if let Some(rip) = &workspace.rip {
+                    rip.echo_with_dhcp(id, ip, dhcp)
+                } else if let Some(runtime) = dhcp {
                     runtime.echo(Endpoint { node: id, port: 0 }, ip)
                 } else {
                     netlab_packet_core::project_echo(project, id, ip)

@@ -1,9 +1,9 @@
 //! One isolated RIPv2 runtime on the ordinary virtual Ethernet event queue.
 use super::{Candidate, Entry, GROUP, Learned, MAX_ENTRIES, Neighbor, PORT, UNREACHABLE};
 use crate::{
-    Action, Applied, Command, EchoReport, Endpoint, Error, EventId, Frame, HostIpv4, Lab, Mac,
-    NodeId, Probe, Project, Protocol, TICKS_PER_SECOND, Tick, empty_lab, finish_probe, host_port,
-    project_hosts, start_probe,
+    Action, Applied, Command, DhcpSession, EchoReport, Endpoint, Error, EventId, Frame, HostIpv4,
+    Lab, Mac, NodeId, Probe, Project, Protocol, TICKS_PER_SECOND, Tick, empty_lab, finish_probe,
+    host_port, project_hosts, start_probe_with_gateways,
 };
 use netlab_simulation_core::Timer;
 use netlab_topology::routing::Network;
@@ -106,6 +106,32 @@ impl Session {
         Ok(())
     }
 
+    /// Reconcile a workspace edit without discarding convergence when only
+    /// administrative port states changed. All other edits need a new session.
+    pub fn sync_port_states(&mut self, project: &Project) -> bool {
+        let mut next = self.0.project.as_ref().clone();
+        for (node, device) in project.nodes() {
+            for port in 0..device.profile.ports().len() as u16 {
+                let endpoint = Endpoint { node, port };
+                let (Some(new), Some(old)) = (
+                    project.enabled(endpoint, false),
+                    next.enabled(endpoint, false),
+                ) else {
+                    continue;
+                };
+                if new != old && next.set_running_port(endpoint, new).is_err() {
+                    return false;
+                }
+            }
+        }
+        if &next != project {
+            return false;
+        }
+        self.0.project = Cow::Owned(next);
+        self.0.refresh_rip();
+        true
+    }
+
     pub fn routes(&self, node: NodeId) -> impl Iterator<Item = (Network, Candidate)> + '_ {
         self.0
             .rip_live
@@ -119,12 +145,23 @@ impl Session {
     }
 
     pub fn echo(&self, source: NodeId, destination: Ipv4Addr) -> Result<EchoReport, Error> {
-        let mut probe = start_probe(
+        self.echo_with_dhcp(source, destination, None)
+    }
+
+    pub fn echo_with_dhcp(
+        &self,
+        source: NodeId,
+        destination: Ipv4Addr,
+        dhcp: Option<&DhcpSession<'_>>,
+    ) -> Result<EchoReport, Error> {
+        let hosts = dhcp.map_or_else(|| project_hosts(&self.0.project), DhcpSession::leased_hosts);
+        let mut probe = start_probe_with_gateways(
             Cow::Borrowed(self.0.project.as_ref()),
-            &project_hosts(&self.0.project),
+            &hosts,
             host_port(source),
             destination,
             Probe::Echo(32),
+            dhcp.map_or_else(BTreeMap::new, DhcpSession::lease_gateways),
         )?;
         probe.rip_forwarding = self.forwarding_snapshot();
         Ok(finish_probe(probe).echo)
@@ -136,13 +173,24 @@ impl Session {
         destination: Ipv4Addr,
         max_hops: std::num::NonZeroU16,
     ) -> Result<Vec<crate::routing::TraceHop>, Error> {
+        self.trace_with_dhcp(source, destination, max_hops, None)
+    }
+
+    pub fn trace_with_dhcp(
+        &self,
+        source: NodeId,
+        destination: Ipv4Addr,
+        max_hops: std::num::NonZeroU16,
+        dhcp: Option<&DhcpSession<'_>>,
+    ) -> Result<Vec<crate::routing::TraceHop>, Error> {
+        let hosts = dhcp.map_or_else(|| project_hosts(&self.0.project), DhcpSession::leased_hosts);
         crate::routing::trace_route(
             self.0.project.as_ref(),
-            &project_hosts(&self.0.project),
+            &hosts,
             host_port(source),
             destination,
             max_hops,
-            &BTreeMap::new(),
+            &dhcp.map_or_else(BTreeMap::new, DhcpSession::lease_gateways),
             &self.forwarding_snapshot(),
         )
     }

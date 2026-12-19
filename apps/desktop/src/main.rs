@@ -1,5 +1,6 @@
 mod pc;
 mod recovery;
+mod rip_ui;
 mod route_ui;
 mod services;
 mod web;
@@ -616,6 +617,7 @@ struct Workspace {
     dirty: bool,
     revision: u64,
     dhcp: Option<(u64, netlab_packet_core::DhcpSession<'static>)>,
+    rip: Option<netlab_packet_core::rip::Session>,
     transaction: u32,
     undo: VecDeque<Project>,
     redo: VecDeque<Project>,
@@ -633,6 +635,7 @@ impl Workspace {
             dirty: false,
             revision: 0,
             dhcp: None,
+            rip: None,
             transaction: 0,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
@@ -707,6 +710,13 @@ impl Workspace {
     }
 
     fn record_history(&mut self, previous: Project) {
+        if self
+            .rip
+            .as_mut()
+            .is_some_and(|session| !session.sync_port_states(&self.topology))
+        {
+            self.rip = None;
+        }
         remember(&mut self.undo, previous);
         self.redo.clear();
         self.dirty = true;
@@ -757,6 +767,13 @@ impl Workspace {
         self.engine = engine;
         self.runtime = runtime;
         self.dhcp = None;
+        if self
+            .rip
+            .as_mut()
+            .is_some_and(|session| !session.sync_port_states(&self.topology))
+        {
+            self.rip = None;
+        }
         self.selected = self
             .selected
             .filter(|&node| self.topology.node(node).is_some());
@@ -1146,8 +1163,8 @@ fn config_diagnostic(error: netlab_device_cli::ConfigError, locale: Locale) -> S
             "Размер конфигурации больше 48 КиБ",
         ),
         ConfigError::TooManyLines => (
-            "Configuration exceeds 384 lines",
-            "В конфигурации больше 384 строк",
+            "Configuration exceeds 768 lines",
+            "В конфигурации больше 768 строк",
         ),
         ConfigError::Empty => ("No configuration commands found", "Нет команд конфигурации"),
         ConfigError::StalePreview => (
@@ -1247,6 +1264,7 @@ struct Desktop {
     serial_result: Option<SerialResult>,
     ipv4_edit: Option<(NodeId, ConfigDraft, ConfigDraft)>,
     route_draft: route_ui::Draft,
+    rip_draft: rip_ui::Draft,
     echo_destination: String,
     echo_invalid_destination: bool,
     echo_size: String,
@@ -1293,6 +1311,7 @@ impl Desktop {
             serial_result: None,
             ipv4_edit: None,
             route_draft: Default::default(),
+            rip_draft: Default::default(),
             echo_destination: String::new(),
             echo_invalid_destination: false,
             echo_size: "32".into(),
@@ -1948,6 +1967,8 @@ impl Desktop {
                         if profile == Profile::Router {
                             self.route_draft
                                 .show(ui, &mut self.workspace, id, self.locale);
+                            self.rip_draft
+                                .show(ui, &mut self.workspace, id, self.locale);
                         }
                         ui.collapsing(tr(Text::Config), |ui| {
                             if matches!(profile, Profile::Router | Profile::Switch) {
@@ -2245,6 +2266,7 @@ impl Desktop {
         }
         self.workspace = ws;
         self.route_draft = Default::default();
+        self.rip_draft = Default::default();
         self.serial_result = None;
         self.ipv4_edit = None;
         self.lab_report = None;

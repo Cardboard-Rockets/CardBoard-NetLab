@@ -499,6 +499,59 @@ mod tests {
     }
 
     #[test]
+    fn rip_probe_combines_dhcp_gateway_and_port_changes_without_resetting_clock() {
+        let (mut project, [pc, r0, transit, r1, _, _]) = lab05a();
+        for router in [r0, r1] {
+            project
+                .set_running_static_routes(router.node, Table::default())
+                .unwrap();
+            project
+                .set_running_rip_config(
+                    router.node,
+                    netlab_topology::rip::Config::new(
+                        vec![Network::new(Ipv4Addr::UNSPECIFIED, 0).unwrap()],
+                        vec![],
+                    ),
+                )
+                .unwrap();
+        }
+        project.set_running_dhcp_client(pc.node, true).unwrap();
+        let pool = dhcp::Pool::new(CLIENT, 24, 1, Some(LEFT), None, &[]).unwrap();
+        let mut dhcp = DhcpSession::new(&project, r0, pool).unwrap();
+        let lease = dhcp.acquire(pc, 7).unwrap().address.unwrap();
+        assert_eq!(lease.router, Some(LEFT));
+        let mut rip = rip::Session::new(&project).unwrap();
+        let t = Tick(TICKS_PER_SECOND);
+        rip.advance(t).unwrap();
+        assert_eq!(rip.echo(pc.node, SERVER), Err(Error::UnknownSource));
+        assert!(
+            rip.echo_with_dhcp(pc.node, SERVER, Some(&dhcp))
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        assert_eq!(
+            rip.trace_with_dhcp(pc.node, SERVER, NonZeroU16::new(4).unwrap(), Some(&dhcp))
+                .unwrap()
+                .len(),
+            3
+        );
+        let mut changed = project.clone();
+        changed.set_running_port(transit, false).unwrap();
+        assert!(rip.sync_port_states(&changed));
+        assert_eq!(rip.time(), t);
+        assert!(
+            rip.echo_with_dhcp(pc.node, SERVER, Some(&dhcp))
+                .unwrap()
+                .rtt
+                .is_none()
+        );
+        changed.set_running_rip_config(r0.node, None).unwrap();
+        assert!(!rip.sync_port_states(&changed));
+        assert_eq!(project.host_gateway(pc.node, false), None);
+    }
+
+    #[test]
     fn trace_requires_icmp_return_path_and_stops_at_the_destination() {
         let (mut p, [pc, r0, _, r1, _, _]) = lab05a();
         let limit = NonZeroU16::new(4).unwrap();

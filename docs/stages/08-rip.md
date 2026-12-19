@@ -25,3 +25,10 @@ The virtual router CLI now accepts `router rip`, `version 2`,
 A bare IPv4 selector is IOS-style classful; explicit canonical CIDR is a
 NetLab extension. Updates always preserve the actual subnet masks. Tested
 configuration export, preflight import, and independent startup state.
+
+Desktop checkpoint: RU/EN router inspector configures RIP networks and
+passive interfaces, advances/reset its independent virtual clock, and
+displays learned candidates and actual UDP/520 frame updates. PC ping and
+traceroute share this runtime (including acknowledged DHCP leases when
+available). Port-only edits preserve the runtime clock; unrelated edits
+invalidate the snapshot. Native interaction and lab sign-off are pending.
