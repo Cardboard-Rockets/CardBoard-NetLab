@@ -362,6 +362,10 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
     output
 }
 
+mod config;
+
+pub use config::{ConfigError, ConfigPlan, export_config, preflight_config};
+
 impl Session {
     pub fn mode(&self) -> Mode {
         self.mode
@@ -377,6 +381,117 @@ impl Session {
             Mode::Interface(_) => "(config-if)#",
         };
         Some(format!("{name}{suffix}"))
+    }
+
+    /// Context-sensitive choices from the same registry used to execute commands.
+    /// No state is changed; placeholders are displayed but never completed.
+    pub fn suggestions(&self, project: &Project, device: NodeId, line: &str) -> Vec<String> {
+        let Some(node) = project.node(device) else {
+            return Vec::new();
+        };
+        if !matches!(node.profile, Profile::Router | Profile::Switch)
+            || project.powered(device) != Some(true)
+        {
+            return Vec::new();
+        }
+        let Ok(mut input) = tokens(line) else {
+            return Vec::new();
+        };
+        let partial = if line
+            .as_bytes()
+            .last()
+            .is_some_and(|b| !b.is_ascii_whitespace())
+        {
+            input.pop().map(|token| token.text)
+        } else {
+            None
+        };
+        let mut specs: Vec<_> = REGISTRY
+            .iter()
+            .filter(|spec| spec.modes & self.mode.flag() != 0)
+            .collect();
+        let depth = input.len();
+        let mut matches = Vec::new();
+        for (index, token) in input.iter().enumerate() {
+            if specs.iter().any(|spec| spec.words.len() == index) {
+                break;
+            }
+            let word = token.text.to_ascii_lowercase();
+            let exact = specs
+                .iter()
+                .any(|spec| spec.words.get(index) == Some(&word.as_str()));
+            specs.retain(|spec| {
+                spec.words.get(index).is_some_and(|candidate| {
+                    if exact {
+                        *candidate == word
+                    } else {
+                        candidate.starts_with(&word)
+                    }
+                })
+            });
+            if !specs.first().is_some_and(|first| {
+                specs
+                    .iter()
+                    .all(|other| other.words[index] == first.words[index])
+            }) {
+                return matches;
+            }
+        }
+        for spec in specs {
+            if let Some(word) = spec.words.get(depth) {
+                matches.push((*word).to_owned());
+            } else {
+                match (spec.op, depth - spec.words.len()) {
+                    (Op::Interface, 0) => {
+                        for (port, _, short, number) in interfaces(node.profile) {
+                            let name = interface_name(node.profile, port).unwrap_or_default();
+                            let alias = format!("{short}0/{number}");
+                            if partial.is_some_and(|p| alias.starts_with(&p.to_ascii_lowercase())) {
+                                matches.push(alias);
+                            } else {
+                                matches.push(name);
+                            }
+                        }
+                    }
+                    (Op::Hostname, 0) if partial.is_none() => matches.push("<hostname>".into()),
+                    (Op::Address, 0) if partial.is_none() => matches.push("<IPv4 address>".into()),
+                    (Op::Address, 1)
+                        if partial.is_none()
+                            && input
+                                .last()
+                                .is_some_and(|arg| arg.text.parse::<Ipv4Addr>().is_ok()) =>
+                    {
+                        matches.push("<subnet mask>".into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(prefix) = partial {
+            let prefix = prefix.to_ascii_lowercase();
+            matches.retain(|word| word.to_ascii_lowercase().starts_with(&prefix));
+        }
+        matches.sort_unstable();
+        matches.dedup();
+        matches
+    }
+
+    pub fn complete(&self, project: &Project, device: NodeId, line: &str) -> Option<String> {
+        let start = line
+            .rfind(|c: char| c.is_ascii_whitespace())
+            .map_or(0, |i| i + 1);
+        let matches = self.suggestions(project, device, line);
+        let choice = matches
+            .iter()
+            .find(|word| word.eq_ignore_ascii_case(&line[start..]))
+            .or_else(|| {
+                if matches.len() == 1 {
+                    matches.first()
+                } else {
+                    None
+                }
+            })?;
+        (!choice.starts_with('<')).then(|| format!("{}{choice} ", &line[..start]))
     }
 
     pub fn execute(
@@ -489,7 +604,7 @@ mod tests {
     use super::*;
     use netlab_topology::{Applied, Command, Position};
 
-    fn add(project: &mut Project, profile: Profile) -> NodeId {
+    pub(crate) fn add(project: &mut Project, profile: Profile) -> NodeId {
         let Applied::NodeAdded(id) = project
             .apply(Command::Add {
                 profile,
@@ -501,6 +616,53 @@ mod tests {
             panic!("expected virtual device")
         };
         id
+    }
+
+    #[test]
+    fn completion_uses_mode_and_registry_without_executing() {
+        let mut project = Project::default();
+        let device = add(&mut project, Profile::Router);
+        let mut session = Session::default();
+        assert_eq!(
+            session.complete(&project, device, "EN").as_deref(),
+            Some("enable ")
+        );
+        assert!(
+            session
+                .suggestions(&project, device, "configure ")
+                .is_empty()
+        );
+        session.execute(&mut project, device, "enable").unwrap();
+        assert!(session.complete(&project, device, "co").is_none());
+        assert_eq!(
+            session.suggestions(&project, device, "sh "),
+            ["interfaces", "running-config", "startup-config"]
+        );
+        session.execute(&mut project, device, "conf t").unwrap();
+        assert_eq!(
+            session.suggestions(&project, device, "int G0/"),
+            ["g0/0", "g0/1"]
+        );
+        assert_eq!(
+            session.complete(&project, device, "int G0/0").as_deref(),
+            Some("int g0/0 ")
+        );
+        assert_eq!(
+            session.suggestions(&project, device, "hostname "),
+            ["<hostname>"]
+        );
+        assert!(session.complete(&project, device, "hostname ").is_none());
+        session.execute(&mut project, device, "int G0/0").unwrap();
+        assert_eq!(
+            session.suggestions(&project, device, "ip add 10.1.1.1 "),
+            ["<subnet mask>"]
+        );
+        assert!(
+            session
+                .suggestions(&project, device, "ip add nope ")
+                .is_empty()
+        );
+        assert_eq!(project.device_hostname(device, false), None);
     }
 
     #[test]

@@ -42,6 +42,24 @@ open 'target/local-ui/CardBoard NetLab.app'
 
 The development app uses Metal and works offline once dependencies are downloaded. Add devices from the catalog, select them to inspect, or double-click to open separate windows. Select a free port in the inspector, then select another device and compatible free port to connect them. Select an occupied port to disconnect it. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from Language / Язык without restarting.
 
+## Offline virtual device CLI
+
+Open a router or switch in the editor. Its terminal supports `?` for help
+and Tab for completion. **Text configuration** copies running/startup settings
+or previews a pasted config before updating the running device. Only the
+supported text fields are replaced; save to startup separately.
+
+To use the same interpreter without the editor, pass commands over stdin:
+
+```sh
+printf '%s\n' enable 'configure terminal' 'hostname Edge-A' end 'show running-config' |
+  cargo run --locked --offline -p netlab -- device-cli router
+```
+
+`netlab config-preview router < config.txt` shows the current and proposed
+settings of an ephemeral virtual router without writing to disk. Both commands
+also accept `switch`. Neither command reaches the Mac terminal or the network.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

@@ -97,6 +97,19 @@ enum Text {
     TerminalOffline,
     TerminalInput,
     TerminalRun,
+    TerminalHints,
+    TerminalNoHints,
+    ConfigTab,
+    ConfigPaste,
+    ConfigPreview,
+    ConfigBefore,
+    ConfigAfter,
+    ConfigCopyRunning,
+    ConfigCopyStartup,
+    ConfigPasteNote,
+    ConfigApplied,
+    ConfigCopied,
+
     DeviceHostname,
     InterfaceAddress,
     ConfigApply,
@@ -297,6 +310,28 @@ impl Locale {
             ),
             TerminalInput => ("Command", "Команда"),
             TerminalRun => ("Run", "Выполнить"),
+            TerminalHints => ("? Help · Tab Complete", "? Подсказка · Tab Дополнить"),
+            TerminalNoHints => ("No matching commands", "Нет подходящих команд"),
+            ConfigTab => ("Text configuration", "Текстовая конфигурация"),
+            ConfigPaste => ("Paste a configuration here", "Вставьте конфигурацию сюда"),
+            ConfigPreview => ("Preview replacement", "Предпросмотр замены"),
+            ConfigBefore => ("Current running configuration", "Текущая конфигурация"),
+            ConfigAfter => (
+                "Proposed running configuration",
+                "Предлагаемая конфигурация",
+            ),
+            ConfigCopyRunning => ("Copy running", "Копировать текущую"),
+            ConfigCopyStartup => ("Copy startup", "Копировать сохранённую"),
+            ConfigPasteNote => (
+                "Replaces hostname, interface IPv4 and enabled states. Saved configuration is untouched.",
+                "Заменяет имя, IPv4 интерфейсов и состояние портов. Сохранённая конфигурация не меняется.",
+            ),
+            ConfigApplied => (
+                "Running configuration applied",
+                "Текущая конфигурация применена",
+            ),
+            ConfigCopied => ("Configuration copied", "Конфигурация скопирована"),
+
             DeviceHostname => ("Device hostname", "Имя устройства в терминале"),
             InterfaceAddress => ("Interface IPv4 / prefix", "IPv4 интерфейса / префикс"),
             ConfigApply => ("Apply", "Применить"),
@@ -826,6 +861,11 @@ struct DeviceTerminal {
     session: netlab_device_cli::Session,
     input: String,
     transcript: VecDeque<String>,
+    config_open: bool,
+    config_text: String,
+    config_plan: Option<netlab_device_cli::ConfigPlan>,
+    config_notice: Option<Text>,
+    config_error: Option<netlab_device_cli::ConfigError>,
 }
 
 impl DeviceTerminal {
@@ -836,6 +876,118 @@ impl DeviceTerminal {
             self.transcript.pop_front();
         }
         self.transcript.push_back(line.chars().take(LINE).collect());
+    }
+
+    fn configuration_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        workspace: &mut Workspace,
+        id: NodeId,
+        locale: Locale,
+    ) {
+        egui::ScrollArea::vertical()
+            .id_salt(("text-config", id.get()))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (startup, label) in [
+                        (false, Text::ConfigCopyRunning),
+                        (true, Text::ConfigCopyStartup),
+                    ] {
+                        if ui.button(locale.get(label)).clicked() {
+                            self.config_notice = None;
+                            self.config_error = None;
+                            match netlab_device_cli::export_config(&workspace.topology, id, startup)
+                            {
+                                Ok(config) => {
+                                    ui.ctx().copy_text(config);
+                                    self.config_notice = Some(Text::ConfigCopied);
+                                }
+                                Err(error) => self.config_error = Some(error),
+                            }
+                        }
+                    }
+                });
+                ui.weak(locale.get(Text::ConfigPasteNote));
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.config_text)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text(locale.get(Text::ConfigPaste))
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(32 * 1024 + 1),
+                    )
+                    .changed()
+                {
+                    self.config_plan = None;
+                    self.config_error = None;
+                    self.config_notice = None;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(locale.get(Text::ConfigPreview)).clicked() {
+                        self.config_plan = None;
+                        self.config_error = None;
+                        self.config_notice = None;
+                        match netlab_device_cli::preflight_config(
+                            &workspace.topology,
+                            id,
+                            &self.config_text,
+                        ) {
+                            Ok(plan) => self.config_plan = Some(plan),
+                            Err(error) => self.config_error = Some(error),
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.config_plan.is_some(),
+                            egui::Button::new(locale.get(Text::ConfigApply)),
+                        )
+                        .clicked()
+                        && let Some(plan) = self.config_plan.take()
+                    {
+                        let before = workspace.topology.clone();
+                        match plan.apply(&mut workspace.topology) {
+                            Ok(()) => {
+                                workspace.record_if_changed(before);
+                                self.config_notice = Some(Text::ConfigApplied);
+                            }
+                            Err(error) => self.config_error = Some(error),
+                        }
+                    }
+                });
+                if let Some(notice) = self.config_notice {
+                    ui.label(locale.get(notice));
+                }
+                if let Some(error) = self.config_error {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        config_diagnostic(error, locale),
+                    );
+                }
+                if let Some(plan) = &self.config_plan {
+                    for (label, text) in [
+                        (Text::ConfigBefore, plan.before()),
+                        (Text::ConfigAfter, plan.after()),
+                    ] {
+                        ui.separator();
+                        ui.label(locale.get(label));
+                        ui.monospace(text);
+                    }
+                }
+            });
+    }
+
+    fn suggest(&mut self, workspace: &Workspace, id: NodeId, locale: Locale) {
+        let choices = self
+            .session
+            .suggestions(&workspace.topology, id, &self.input);
+        if choices.is_empty() {
+            self.append(locale.get(Text::TerminalNoHints).into());
+        } else {
+            for choice in choices {
+                self.append(choice);
+            }
+        }
     }
 
     fn execute(&mut self, workspace: &mut Workspace, id: NodeId, locale: Locale) {
@@ -866,6 +1018,51 @@ impl DeviceTerminal {
             }
         }
     }
+}
+
+fn config_diagnostic(error: netlab_device_cli::ConfigError, locale: Locale) -> String {
+    use netlab_device_cli::ConfigError;
+    let (en, ru) = match error {
+        ConfigError::TooLarge => (
+            "Configuration exceeds 32 KiB",
+            "Размер конфигурации больше 32 КиБ",
+        ),
+        ConfigError::TooManyLines => (
+            "Configuration exceeds 256 lines",
+            "В конфигурации больше 256 строк",
+        ),
+        ConfigError::Empty => ("No configuration commands found", "Нет команд конфигурации"),
+        ConfigError::StalePreview => (
+            "Target changed. Make a new preview.",
+            "Настройки изменились. Обновите предпросмотр.",
+        ),
+        ConfigError::Device(kind) => {
+            return match locale {
+                Locale::Ru => format!("Ошибка устройства: {kind:?}"),
+                _ => format!("Device error: {kind:?}"),
+            };
+        }
+        ConfigError::Line { number, error } => {
+            return match locale {
+                Locale::Ru => format!(
+                    "Строка {number}, столбец {}: {:?}",
+                    error.column, error.kind
+                ),
+                _ => format!("Line {number}, column {}: {:?}", error.column, error.kind),
+            };
+        }
+        ConfigError::NonConfigurationCommand { number, column } => {
+            return match locale {
+                Locale::Ru => format!(
+                    "Строка {number}, столбец {column}: здесь разрешены только команды конфигурации"
+                ),
+                _ => format!(
+                    "Line {number}, column {column}: only configuration commands are allowed here"
+                ),
+            };
+        }
+    };
+    (if matches!(locale, Locale::Ru) { ru } else { en }).into()
 }
 
 #[derive(Default)]
@@ -2799,9 +2996,27 @@ impl eframe::App for Desktop {
                         ui.heading(&name);
                         ui.label(format!("{} #{}", locale.get(Text::Device), id.get()));
                         if supports_cli {
-                            ui.heading(locale.get(Text::DeviceTerminal));
-                            ui.weak(locale.get(Text::TerminalOffline));
                             let terminal = terminals.entry(id).or_default();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(
+                                    &mut terminal.config_open,
+                                    false,
+                                    locale.get(Text::DeviceTerminal),
+                                );
+                                ui.selectable_value(
+                                    &mut terminal.config_open,
+                                    true,
+                                    locale.get(Text::ConfigTab),
+                                );
+                                close |= ui.button(locale.get(Text::Close)).clicked();
+                            });
+                            ui.separator();
+                            if terminal.config_open {
+                                terminal.configuration_ui(ui, workspace, id, locale);
+                                return;
+                            }
+                            ui.weak(locale.get(Text::TerminalOffline));
+                            ui.weak(locale.get(Text::TerminalHints));
                             ui.separator();
                             egui::ScrollArea::vertical()
                                 .id_salt(("terminal-log", id.get()))
@@ -2819,22 +3034,60 @@ impl eframe::App for Desktop {
                                     .prompt(&workspace.topology, id)
                                     .unwrap_or_default();
                                 ui.monospace(prompt);
-                                let field = ui.add(
-                                    egui::TextEdit::singleline(&mut terminal.input)
-                                        .font(egui::TextStyle::Monospace)
-                                        .hint_text(locale.get(Text::TerminalInput))
-                                        .desired_width(220.0)
-                                        .char_limit(512),
-                                );
-                                let enter = field.lost_focus()
+                                let field_id = ui.make_persistent_id(("terminal-input", id.get()));
+                                let mut tab_handled = false;
+                                if ui.memory(|mem| mem.has_focus(field_id))
+                                    && ui.input_mut(|input| {
+                                        input.consume_key(egui::Modifiers::NONE, Key::Tab)
+                                    })
+                                {
+                                    tab_handled = true;
+                                    if let Some(line) = terminal.session.complete(
+                                        &workspace.topology,
+                                        id,
+                                        &terminal.input,
+                                    ) {
+                                        terminal.input = line;
+                                    } else {
+                                        terminal.suggest(workspace, id, locale);
+                                    }
+                                }
+                                let mut field = egui::TextEdit::singleline(&mut terminal.input)
+                                    .id(field_id)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text(locale.get(Text::TerminalInput))
+                                    .desired_width(220.0)
+                                    .char_limit(513)
+                                    .show(ui);
+                                let hint =
+                                    field.response.changed() && terminal.input.ends_with('?');
+                                if hint {
+                                    terminal.input.pop();
+                                    terminal.suggest(workspace, id, locale);
+                                }
+                                if tab_handled || hint {
+                                    field.response.request_focus();
+                                    let end =
+                                        egui::text::CCursor::new(terminal.input.chars().count());
+                                    field
+                                        .state
+                                        .cursor
+                                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                    field.state.store(ui.ctx(), field_id);
+                                }
+                                let enter = field.response.lost_focus()
                                     && ui.input(|input| input.key_pressed(Key::Enter));
-                                if ui.button(locale.get(Text::TerminalRun)).clicked() || enter {
+                                if ui.button(locale.get(Text::TerminalRun)).clicked()
+                                    || (enter && !hint)
+                                {
                                     terminal.execute(workspace, id, locale);
-                                    field.request_focus();
+                                    field.response.request_focus();
                                 }
                             });
                         }
-                        close |= ui.button(locale.get(Text::Close)).clicked();
+                        if !supports_cli {
+                            close |= ui.button(locale.get(Text::Close)).clicked();
+                        }
                     };
                     if class == egui::ViewportClass::Embedded {
                         egui::Window::new(&name).show(dialog, content);

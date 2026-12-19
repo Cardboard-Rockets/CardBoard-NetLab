@@ -70,3 +70,25 @@ verified. G1 is still tracked separately. Nothing is merged or published.
 - Offline workspace gate: 64 tests, Clippy, release build and 202 dependency
   licenses. Still pending: interface changes in the reverse direction, two
   simultaneous device windows, native CNL reload and the remaining CLI/PC tasks.
+
+## Fourth checkpoint — command help and configuration preview
+- The native session and headless tool share the command registry. `?` lists
+  mode-specific choices, `Tab` completes a unique or exact choice in the device
+  terminal; argument placeholders are not inserted as values.
+- The router/switch text tab copies running or startup configuration, validates a
+  pasted input with a line/byte-column error, and shows before/after before a
+  separate Apply. No shell is called. Apply is one undoable change; stale
+  previews are rejected. The supported running fields are replaced; startup,
+  power, media settings, other devices and links are preserved.
+- Headless commands operate on an ephemeral virtual Router or Switch. Input is
+  bounded; success emits command output, and a bad command exits nonzero with
+  a line/column and no partial stdout. Configuration preview never persists.
+- Follow-up native evidence from the third checkpoint: toggling the interface
+  on in the inspector appears in `show interfaces`; `reload` restored the
+  saved disabled state and exited privileged mode.
+- Native macOS QA: Tab expanded `en`; `show ?` listed the available `show`
+  choices. An invalid mask left Apply disabled and pointed to the bad line and
+  byte column. Correcting it showed the old/proposed config; Apply updated
+  hostname/IP/admin state in the inspector but left startup enabled. One Undo
+  reverted all three settings. 69 tests passed; offline Clippy, release build
+  and review of 202 dependency licenses passed.

@@ -1,3 +1,5 @@
+mod device;
+
 use netlab_simulation_core::{Applied, Command, Engine, Limits, RunStop, Tick};
 use std::{
     ffi::OsString,
@@ -6,7 +8,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: netlab demo [seed: u64] | netlab lab-echo [--port-disabled]";
+const USAGE: &str = "Usage: netlab demo [seed: u64] | netlab lab-echo [--port-disabled] | netlab device-cli <router|switch> | netlab config-preview <router|switch>";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -17,6 +19,9 @@ fn main() -> ExitCode {
         };
     }
     match args.as_slice() {
+        [cmd, value] if cmd == "device-cli" || cmd == "config-preview" => {
+            return device::run(value, cmd == "config-preview");
+        }
         [cmd] if cmd == "lab-echo" => return lab_echo(false),
         [cmd, value] if cmd == "lab-echo" && value == "--port-disabled" => return lab_echo(true),
         _ => {}
