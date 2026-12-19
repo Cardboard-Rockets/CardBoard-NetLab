@@ -35,3 +35,16 @@ On macOS, built a new two-PC topology in the app, connected the copper ports,
 set 192.0.2.1/24 and 192.0.2.2/24, and got a 2-tick reply. Disconnecting the cable
 changed the result to No echo reply with a Disconnected trace. Closed the
 disposable project without saving. Full workspace gate: 29 tests passed.
+
+Third checkpoint: virtual copper delivery now carries Ethernet II bytes and
+decodes them at ingress. ARP, unfragmented IPv4 with fixed 20-byte header, and
+ICMP Echo are encoded, validated, and decoded; the model tracks Ethernet
+minimum padding and verifies IPv4/ICMP checksums. The payload is echoed back
+unchanged. The canvas ping lets the user choose its ICMP data length. Runs at
+1472 data bytes passed in the packaged Mac app; 1473 bytes produced an
+explicit MTU diagnostic before queuing any ARP or ICMP. The virtual link uses a
+1500-byte IP MTU. Preamble, frame check sequence, IPv4 options, fragmentation
+and non-Echo ICMP are outside this checkpoint. No host network access was
+added. See [RFC 894](https://www.rfc-editor.org/rfc/rfc894) and
+[RFC 791](https://www.rfc-editor.org/rfc/rfc791).
+Full workspace gate: 33 tests passed; release and dev app built.

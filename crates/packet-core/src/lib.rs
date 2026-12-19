@@ -1,5 +1,7 @@
 //! Typed offline IPv4 echo through simulated copper links and learning switches.
-//! No host I/O. One bounded lab probe per run; deliberately no routing or wire codec.
+//! No host I/O. One bounded lab probe per run; deliberately no routing.
+
+mod wire;
 
 use netlab_simulation_core::{Applied, Command, DeviceId, Engine, EventId, Limits, Step, Tick};
 use netlab_topology::{Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
@@ -49,6 +51,8 @@ pub enum Drop {
     NoArpReply,
     NoEchoReply,
     UnsupportedDevice,
+    MtuExceeded,
+    InvalidFrame,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,7 +104,7 @@ impl Mac {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Frame {
     from: Mac,
     to: Mac,
@@ -108,6 +112,7 @@ struct Frame {
     target: Ipv4Addr,
     kind: Protocol,
     remaining: u8,
+    data: Vec<u8>,
 }
 
 impl Frame {
@@ -119,6 +124,7 @@ impl Frame {
             target,
             kind,
             remaining: FRAME_HOPS,
+            data: Vec::new(),
         }
     }
 }
@@ -136,7 +142,8 @@ struct Lab<'a> {
     neighbors: BTreeMap<Endpoint, Endpoint>,
     hosts: BTreeMap<Endpoint, HostState>,
     learned: BTreeMap<(NodeId, Mac), Endpoint>,
-    pending: BTreeMap<EventId, (Endpoint, Frame)>,
+    pending: BTreeMap<EventId, Delivery>,
+    echo_data_len: usize,
     trace: Vec<Entry>,
     trace_truncated: bool,
     source: Endpoint,
@@ -144,6 +151,12 @@ struct Lab<'a> {
     arp_completed: bool,
     echo_sent_at: Option<Tick>,
     rtt: Option<Tick>,
+}
+
+struct Delivery {
+    at: Endpoint,
+    bytes: Vec<u8>,
+    remaining: u8,
 }
 
 fn same_network(a: Ipv4Addr, b: Ipv4Addr, prefix: u8) -> bool {
@@ -157,6 +170,16 @@ pub fn project_echo(
     source: NodeId,
     destination: Ipv4Addr,
 ) -> Result<EchoReport, Error> {
+    project_echo_with_size(project, source, destination, 32)
+}
+
+/// As above, with an explicit ICMP Echo data length.
+pub fn project_echo_with_size(
+    project: &Project,
+    source: NodeId,
+    destination: Ipv4Addr,
+    echo_data_len: usize,
+) -> Result<EchoReport, Error> {
     let hosts: Vec<_> = project
         .nodes()
         .filter_map(|(node, _)| {
@@ -168,7 +191,7 @@ pub fn project_echo(
             })
         })
         .collect();
-    run_echo(
+    run_echo_with_size(
         project,
         &hosts,
         Endpoint {
@@ -176,6 +199,7 @@ pub fn project_echo(
             port: 0,
         },
         destination,
+        echo_data_len,
     )
 }
 
@@ -186,6 +210,18 @@ pub fn run_echo(
     hosts: &[Host],
     source: Endpoint,
     destination: Ipv4Addr,
+) -> Result<EchoReport, Error> {
+    run_echo_with_size(project, hosts, source, destination, 32)
+}
+
+/// Simulates an echo with the requested payload length. Oversize sends are
+/// reported as MTU drops before the ARP queue is used or payload is allocated.
+pub fn run_echo_with_size(
+    project: &Project,
+    hosts: &[Host],
+    source: Endpoint,
+    destination: Ipv4Addr,
+    echo_data_len: usize,
 ) -> Result<EchoReport, Error> {
     if hosts.len() > netlab_topology::MAX_NODES {
         return Err(Error::InvalidHost);
@@ -257,6 +293,7 @@ pub fn run_echo(
         hosts: ports,
         learned: BTreeMap::new(),
         pending: BTreeMap::new(),
+        echo_data_len,
         trace: Vec::new(),
         trace_truncated: false,
         source,
@@ -265,7 +302,9 @@ pub fn run_echo(
         echo_sent_at: None,
         rtt: None,
     };
-    if same_network(eligible.address, destination, eligible.prefix) {
+    if echo_data_len > wire::MAX_ECHO_DATA {
+        lab.drop(source, Drop::MtuExceeded);
+    } else if same_network(eligible.address, destination, eligible.prefix) {
         let mac = lab.hosts.get(&source).ok_or(Error::UnknownSource)?.mac;
         lab.emit(
             source,
@@ -283,8 +322,11 @@ pub fn run_echo(
                 break;
             };
             budget -= 1;
-            if let Some((at, frame)) = lab.pending.remove(&timer.id) {
-                lab.receive(at, frame);
+            if let Some(delivery) = lab.pending.remove(&timer.id) {
+                match wire::decode(&delivery.bytes, delivery.remaining) {
+                    Ok(frame) => lab.receive(delivery.at, frame),
+                    Err(error) => lab.drop(delivery.at, frame_drop(error)),
+                }
             }
         }
         if lab.rtt.is_none() {
@@ -309,6 +351,14 @@ pub fn run_echo(
     })
 }
 
+fn frame_drop(error: wire::Error) -> Drop {
+    if error == wire::Error::Mtu {
+        Drop::MtuExceeded
+    } else {
+        Drop::InvalidFrame
+    }
+}
+
 impl Lab<'_> {
     fn log(&mut self, action: Action) {
         if self.trace.len() < MAX_TRACE {
@@ -325,7 +375,7 @@ impl Lab<'_> {
         self.log(Action::Dropped { at, reason });
     }
 
-    fn emit(&mut self, from: Endpoint, mut frame: Frame) {
+    fn emit(&mut self, from: Endpoint, frame: Frame) {
         let Some(to) = self.neighbors.get(&from).copied() else {
             self.drop(from, Drop::Disconnected);
             return;
@@ -340,7 +390,13 @@ impl Lab<'_> {
             self.drop(from, Drop::HopBudget);
             return;
         }
-        frame.remaining -= 1;
+        let bytes = match wire::encode(&frame) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.drop(from, frame_drop(error));
+                return;
+            }
+        };
         let Some(target) = self.devices.get(&to.node).copied() else {
             self.drop(to, Drop::UnsupportedDevice);
             return;
@@ -351,7 +407,14 @@ impl Lab<'_> {
             tag: 0,
         }) {
             Ok(Applied::Timer(id)) => {
-                self.pending.insert(id, (to, frame));
+                self.pending.insert(
+                    id,
+                    Delivery {
+                        at: to,
+                        bytes,
+                        remaining: frame.remaining - 1,
+                    },
+                );
                 self.log(Action::Sent {
                     from,
                     to,
@@ -394,7 +457,7 @@ impl Lab<'_> {
                 port: port as u16,
             };
             if port != at && medium == Medium::Copper && self.neighbors.contains_key(&port) {
-                self.emit(port, frame);
+                self.emit(port, frame.clone());
             }
         }
     }
@@ -420,31 +483,31 @@ impl Lab<'_> {
             {
                 self.arp_completed = true;
                 self.echo_sent_at = Some(self.engine.snapshot().now);
-                self.emit(
-                    at,
-                    Frame::new(
-                        record.mac,
-                        frame.from,
-                        address,
-                        frame.source,
-                        Protocol::EchoRequest,
-                    ),
+                let mut echo = Frame::new(
+                    record.mac,
+                    frame.from,
+                    address,
+                    frame.source,
+                    Protocol::EchoRequest,
                 );
+                echo.data = vec![0xa5; self.echo_data_len];
+                self.emit(at, echo);
             }
             Protocol::EchoRequest if same_network(address, frame.source, record.host.prefix) => {
-                self.emit(
-                    at,
-                    Frame::new(
-                        record.mac,
-                        frame.from,
-                        address,
-                        frame.source,
-                        Protocol::EchoReply,
-                    ),
+                let mut reply = Frame::new(
+                    record.mac,
+                    frame.from,
+                    address,
+                    frame.source,
+                    Protocol::EchoReply,
                 );
+                reply.data = frame.data;
+                self.emit(at, reply);
             }
             Protocol::EchoReply if at == self.source && frame.source == self.destination => {
-                if let Some(sent) = self.echo_sent_at {
+                if let Some(sent) = self.echo_sent_at.filter(|_| {
+                    frame.data.len() == self.echo_data_len && frame.data.iter().all(|&b| b == 0xa5)
+                }) {
                     let rtt = Tick(self.engine.snapshot().now.0 - sent.0);
                     self.rtt = Some(rtt);
                     self.log(Action::Complete { at, rtt });
@@ -515,6 +578,28 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_echo_enforces_mtu_before_queuing() {
+        let (project, hosts) = training_topology().unwrap();
+        let run = |size| {
+            run_echo_with_size(&project, &hosts, hosts[0].port, hosts[1].address, size).unwrap()
+        };
+        assert_eq!(run(wire::MAX_ECHO_DATA).rtt, Some(Tick(4)));
+        assert_eq!(run(1).rtt, Some(Tick(4)));
+        let failure = run(usize::MAX);
+        assert_eq!(failure.rtt, None);
+        assert_eq!(
+            failure.trace,
+            [Entry {
+                time: Tick(0),
+                action: Action::Dropped {
+                    at: hosts[0].port,
+                    reason: Drop::MtuExceeded
+                }
+            }]
+        );
+    }
 
     #[test]
     fn project_ping_uses_current_saved_hosts_and_preserves_the_project() {

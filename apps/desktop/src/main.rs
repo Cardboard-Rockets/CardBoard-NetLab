@@ -56,6 +56,9 @@ enum Text {
     EchoSelectSource,
     EchoTarget,
     EchoInvalidTarget,
+    EchoSize,
+    EchoInvalidSize,
+    EchoMtu,
     EchoDuplicate,
     HostAddress,
     HostApply,
@@ -160,6 +163,15 @@ impl Locale {
             EchoSelectSource => (
                 "Select a PC or server with an IPv4 address on the canvas.",
                 "Выберите на схеме ПК или сервер с адресом IPv4.",
+            ),
+            EchoSize => ("ICMP payload size (bytes)", "Данные ICMP (байт)"),
+            EchoInvalidSize => (
+                "Enter a whole number from 0 to 65535.",
+                "Введите целое число от 0 до 65535.",
+            ),
+            EchoMtu => (
+                "Ethernet MTU exceeded: at most 1472 bytes of ICMP echo data.",
+                "Превышен MTU Ethernet: не более 1472 байт данных ICMP echo.",
             ),
             EchoTarget => ("Destination IPv4", "IPv4 назначения"),
             EchoInvalidTarget => (
@@ -613,6 +625,8 @@ struct Desktop {
     ipv4_edit: Option<(NodeId, String, bool)>,
     echo_destination: String,
     echo_invalid_destination: bool,
+    echo_size: String,
+    echo_invalid_size: bool,
     lab_report: Option<Result<netlab_packet_core::EchoReport, netlab_packet_core::Error>>,
     path: Option<PathBuf>,
     migrated_source: Option<PathBuf>,
@@ -642,6 +656,8 @@ impl Desktop {
             ipv4_edit: None,
             echo_destination: String::new(),
             echo_invalid_destination: false,
+            echo_size: "32".into(),
+            echo_invalid_size: false,
             lab_report: None,
             path: None,
             migrated_source: None,
@@ -729,21 +745,32 @@ impl Desktop {
                     {
                         self.echo_invalid_destination = false;
                     }
+                    ui.label(tr(Text::EchoSize));
+                    if ui.text_edit_singleline(&mut self.echo_size).changed() {
+                        self.echo_invalid_size = false;
+                    }
                     if ui.button(tr(Text::EchoProject)).clicked() {
-                        if let Ok(target) = self.echo_destination.trim().parse() {
-                            self.echo_invalid_destination = false;
-                            self.lab_report = Some(netlab_packet_core::project_echo(
-                                &self.workspace.topology,
-                                source,
-                                target,
-                            ));
-                        } else {
-                            self.echo_invalid_destination = true;
-                            self.lab_report = None;
-                        }
+                        let target = self.echo_destination.trim().parse();
+                        let size = self.echo_size.trim().parse::<u16>();
+                        self.echo_invalid_destination = target.is_err();
+                        self.echo_invalid_size = size.is_err();
+                        self.lab_report = match (target, size) {
+                            (Ok(target), Ok(size)) => {
+                                Some(netlab_packet_core::project_echo_with_size(
+                                    &self.workspace.topology,
+                                    source,
+                                    target,
+                                    usize::from(size),
+                                ))
+                            }
+                            _ => None,
+                        };
                     }
                     if self.echo_invalid_destination {
                         ui.colored_label(ui.visuals().error_fg_color, tr(Text::EchoInvalidTarget));
+                    }
+                    if self.echo_invalid_size {
+                        ui.colored_label(ui.visuals().error_fg_color, tr(Text::EchoInvalidSize));
                     }
                 } else {
                     ui.label(tr(Text::EchoSelectSource));
@@ -752,10 +779,12 @@ impl Desktop {
                 ui.label(tr(Text::EchoIntro));
                 if ui.button(tr(Text::EchoReady)).clicked() {
                     self.echo_invalid_destination = false;
+                    self.echo_invalid_size = false;
                     self.lab_report = Some(netlab_packet_core::training_echo(false));
                 }
                 if ui.button(tr(Text::EchoBlocked)).clicked() {
                     self.echo_invalid_destination = false;
+                    self.echo_invalid_size = false;
                     self.lab_report = Some(netlab_packet_core::training_echo(true));
                 }
                 ui.separator();
@@ -777,6 +806,17 @@ impl Desktop {
                             ui.label(format!("{}: {}", tr(Text::EchoSuccess), rtt.0));
                         } else {
                             ui.label(tr(Text::EchoNoReply));
+                        }
+                        if report.trace.iter().any(|entry| {
+                            matches!(
+                                entry.action,
+                                netlab_packet_core::Action::Dropped {
+                                    reason: netlab_packet_core::Drop::MtuExceeded,
+                                    ..
+                                }
+                            )
+                        }) {
+                            ui.colored_label(ui.visuals().error_fg_color, tr(Text::EchoMtu));
                         }
                         if report.trace_truncated {
                             ui.label(tr(Text::TraceTruncated));
@@ -1090,6 +1130,8 @@ impl Desktop {
         self.ipv4_edit = None;
         self.lab_report = None;
         self.echo_destination.clear();
+        self.echo_size = "32".into();
+        self.echo_invalid_size = false;
         self.echo_invalid_destination = false;
         self.drag = None;
         self.zoom = 1.0;
