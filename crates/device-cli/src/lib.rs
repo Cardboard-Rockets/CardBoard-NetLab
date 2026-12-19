@@ -16,6 +16,7 @@ pub enum Mode {
     Dhcp,
     Rip,
     Vlan(VlanId),
+    Acl,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub enum ErrorKind {
     UnexpectedArgument,
     InvalidHostname,
     InvalidVlan,
+    InvalidAcl,
     InvalidIpv4,
     InvalidMask,
     UnsupportedInterface,
@@ -83,6 +85,7 @@ pub struct RipRoute {
 pub struct Session {
     mode: Mode,
     dhcp: Option<dhcp::Draft>,
+    acl: Option<(NodeId, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +130,15 @@ enum Op {
     ShowDhcpPools,
     ShowDhcpBindings,
     DhcpAbort,
+    AclStandard,
+    AclExtended,
+    AclDelete,
+    AclApply,
+    AclUnapply,
+    AclPermit,
+    AclDeny,
+    AclRemoveRule,
+    AclShow,
     RipEnter,
     RipRemove,
     RipVersion,
@@ -162,41 +174,102 @@ impl Spec {
     }
 
     fn max_args(self) -> usize {
-        self.args + usize::from(matches!(self.op, Op::DhcpExclude | Op::DhcpUnexclude))
+        match self.op {
+            Op::AclPermit | Op::AclDeny => 9,
+            Op::AclShow => 1,
+            Op::DhcpExclude | Op::DhcpUnexclude => self.args + 1,
+            _ => self.args,
+        }
     }
 }
 
 impl Op {
     fn router_only(self) -> bool {
-        matches!(
-            self,
-            Self::DhcpExclude
-                | Self::DhcpUnexclude
-                | Self::DhcpEnter
-                | Self::DhcpRemove
-                | Self::DhcpNetwork
-                | Self::DhcpRouter
-                | Self::DhcpDns
-                | Self::ShowDhcpPools
-                | Self::ShowDhcpBindings
-                | Self::DhcpAbort
-                | Self::AddRoute
-                | Self::RemoveRoute
-                | Self::ShowRoutes
-                | Self::RipEnter
-                | Self::RipRemove
-                | Self::RipVersion
-                | Self::RipClassless
-                | Self::RipNetwork
-                | Self::RipUnnetwork
-                | Self::RipPassive
-                | Self::RipUnpassive
-        )
+        self.is_acl()
+            || matches!(
+                self,
+                Self::DhcpExclude
+                    | Self::DhcpUnexclude
+                    | Self::DhcpEnter
+                    | Self::DhcpRemove
+                    | Self::DhcpNetwork
+                    | Self::DhcpRouter
+                    | Self::DhcpDns
+                    | Self::ShowDhcpPools
+                    | Self::ShowDhcpBindings
+                    | Self::DhcpAbort
+                    | Self::AddRoute
+                    | Self::RemoveRoute
+                    | Self::ShowRoutes
+                    | Self::RipEnter
+                    | Self::RipRemove
+                    | Self::RipVersion
+                    | Self::RipClassless
+                    | Self::RipNetwork
+                    | Self::RipUnnetwork
+                    | Self::RipPassive
+                    | Self::RipUnpassive
+            )
     }
 }
 
 const V: u8 = 0b100_0000;
+const A: u8 = 0b1000_0000;
 const REGISTRY: &[Spec] = &[
+    Spec {
+        words: &["ip", "access-list", "standard"],
+        op: Op::AclStandard,
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["ip", "access-list", "extended"],
+        op: Op::AclExtended,
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "ip", "access-list"],
+        op: Op::AclDelete,
+        args: 2,
+        modes: G,
+    },
+    Spec {
+        words: &["ip", "access-group"],
+        op: Op::AclApply,
+        args: 2,
+        modes: I,
+    },
+    Spec {
+        words: &["no", "ip", "access-group"],
+        op: Op::AclUnapply,
+        args: 2,
+        modes: I,
+    },
+    Spec {
+        words: &["permit"],
+        op: Op::AclPermit,
+        args: 1,
+        modes: A,
+    },
+    Spec {
+        words: &["deny"],
+        op: Op::AclDeny,
+        args: 1,
+        modes: A,
+    },
+    Spec {
+        words: &["no"],
+        op: Op::AclRemoveRule,
+        args: 1,
+        modes: A,
+    },
+    Spec {
+        words: &["show", "access-lists"],
+        op: Op::AclShow,
+        args: 0,
+        modes: U | P,
+    },
     Spec {
         words: &["router", "rip"],
         op: Op::RipEnter,
@@ -495,13 +568,13 @@ const REGISTRY: &[Spec] = &[
         words: &["exit"],
         op: Op::Exit,
         args: 0,
-        modes: U | P | G | I | D | R | V,
+        modes: U | P | G | I | D | R | V | A,
     },
     Spec {
         words: &["end"],
         op: Op::End,
         args: 0,
-        modes: G | I | D | R | V,
+        modes: G | I | D | R | V | A,
     },
 ];
 
@@ -515,6 +588,7 @@ impl Mode {
             Self::Dhcp => D,
             Self::Rip => R,
             Self::Vlan(_) => V,
+            Self::Acl => A,
         }
     }
 }
@@ -683,6 +757,10 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
     if let Some(config) = vlan {
         vlan::write_vlans(&mut output, config);
     }
+    let acl = project.acl(device, startup);
+    if let Some(config) = acl {
+        acl::write_lists(&mut output, config);
+    }
     for (port, prefix, _, index) in interfaces(profile) {
         let end = Endpoint { node: device, port };
         let _ = writeln!(output, "interface {prefix}0/{index}");
@@ -696,6 +774,9 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
         }
         if let Some(config) = vlan {
             vlan::write_vlan_port(&mut output, config.port(port));
+        }
+        if let Some(config) = acl {
+            acl::write_bindings(&mut output, config, port);
         }
         let status = if project.enabled(end, startup) == Some(true) {
             "no shutdown"
@@ -724,6 +805,7 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
     output
 }
 
+mod acl;
 mod config;
 mod dhcp;
 mod rip;
@@ -748,6 +830,7 @@ impl Session {
             Mode::Dhcp => "(dhcp-config)#",
             Mode::Rip => "(config-router)#",
             Mode::Vlan(_) => "(config-vlan)#",
+            Mode::Acl => "(config-acl)#",
         };
         Some(format!("{name}{suffix}"))
     }
@@ -817,6 +900,49 @@ impl Session {
                 matches.push((*word).to_owned());
             } else {
                 match (spec.op, depth - spec.words.len()) {
+                    (
+                        Op::AclStandard
+                        | Op::AclExtended
+                        | Op::AclApply
+                        | Op::AclUnapply
+                        | Op::AclShow,
+                        0,
+                    )
+                    | (Op::AclDelete, 1) => {
+                        if let Some(config) = project.acl(device, false) {
+                            matches.extend(config.lists().map(|(name, _)| name.to_owned()));
+                        }
+                        if partial.is_none() && matches!(spec.op, Op::AclStandard | Op::AclExtended)
+                        {
+                            matches.push("<list name>".into());
+                        }
+                    }
+                    (Op::AclDelete, 0) => matches.extend(["standard".into(), "extended".into()]),
+                    (Op::AclApply | Op::AclUnapply, 1) => {
+                        matches.extend(["in".into(), "out".into()])
+                    }
+                    (Op::AclPermit | Op::AclDeny, 0) => {
+                        use netlab_topology::acl::Kind;
+                        let kind = self
+                            .acl
+                            .as_ref()
+                            .filter(|(owner, _)| *owner == device)
+                            .and_then(|(_, name)| project.acl(device, false)?.list(name))
+                            .map(|list| list.kind());
+                        if kind == Some(Kind::Extended) {
+                            matches.extend([
+                                "ip".into(),
+                                "tcp".into(),
+                                "udp".into(),
+                                "icmp".into(),
+                            ]);
+                        } else {
+                            matches.extend(["any".into(), "host".into()]);
+                            if partial.is_none() {
+                                matches.push("<address wildcard>".into());
+                            }
+                        }
+                    }
                     (Op::Interface | Op::RipPassive | Op::RipUnpassive, 0) => {
                         for (port, _, short, number) in interfaces(node.profile) {
                             let name = interface_name(node.profile, port).unwrap_or_default();
@@ -956,6 +1082,12 @@ impl Session {
         if op.is_vlan() {
             return self.execute_vlan(project, device, profile, op, argument, input[0].column);
         }
+        if op.is_acl() {
+            return self.execute_acl(project, device, op, argument, input[0].column);
+        }
+        if self.mode == Mode::Acl && matches!(op, Op::Exit | Op::End) {
+            self.acl = None;
+        }
         if self.mode == Mode::Dhcp && matches!(op, Op::Exit | Op::End) {
             self.commit_dhcp(project, device, input[0].column)?;
         }
@@ -1007,7 +1139,9 @@ impl Session {
                 self.mode = match self.mode {
                     Mode::User | Mode::Privileged => Mode::User,
                     Mode::Global => Mode::Privileged,
-                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip | Mode::Vlan(_) => Mode::Global,
+                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip | Mode::Vlan(_) | Mode::Acl => {
+                        Mode::Global
+                    }
                 }
             }
             Op::Interface => {
@@ -1209,7 +1343,13 @@ mod tests {
         assert!(session.complete(&project, device, "co").is_none());
         assert_eq!(
             session.suggestions(&project, device, "sh "),
-            ["interfaces", "ip", "running-config", "startup-config"]
+            [
+                "access-lists",
+                "interfaces",
+                "ip",
+                "running-config",
+                "startup-config"
+            ]
         );
         session.execute(&mut project, device, "conf t").unwrap();
         assert_eq!(

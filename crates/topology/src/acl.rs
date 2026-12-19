@@ -281,6 +281,10 @@ impl TryFrom<ConfigData> for Config {
 }
 
 impl Config {
+    pub fn list(&self, name: &str) -> Option<&List> {
+        self.lists.get(name)
+    }
+
     pub fn lists(&self) -> impl Iterator<Item = (&str, &List)> {
         self.lists.iter().map(|(name, list)| (name.as_str(), list))
     }

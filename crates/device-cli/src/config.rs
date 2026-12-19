@@ -2,10 +2,11 @@
 use super::{Error, ErrorKind, Mode, Op, Session, config_text, interfaces, parse, tokens};
 use netlab_topology::{Endpoint, NodeId, Profile, Project};
 
-const MAX_CONFIG_BYTES: usize = 48 * 1024;
+const MAX_CONFIG_BYTES: usize = 512 * 1024;
 // Canonical output can include 256 static routes in addition to
-// 256 DHCP exclusions, 16 five-line pools, 64 RIP selectors and interfaces.
-const MAX_CONFIG_LINES: usize = 768;
+// 256 DHCP exclusions, 16 five-line pools, 64 RIP selectors, interfaces,
+// and 32 named lists each containing up to 128 rules.
+const MAX_CONFIG_LINES: usize = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -121,6 +122,8 @@ fn stage(
         }
     }
     if kind == Profile::Router {
+        next.set_running_acl(device, Default::default())
+            .map_err(rejected)?;
         next.set_running_static_routes(device, Default::default())
             .map_err(rejected)?;
         next.set_running_rip_config(device, None)
@@ -150,7 +153,7 @@ fn stage(
             Op::Exit
                 if matches!(
                     session.mode,
-                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip | Mode::Vlan(_)
+                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip | Mode::Vlan(_) | Mode::Acl
                 ) => {}
             Op::DhcpEnter
             | Op::DhcpRemove
@@ -185,7 +188,15 @@ fn stage(
             | Op::SwitchAllowAdd
             | Op::SwitchAllowRemove
             | Op::SwitchAllowAll
-            | Op::SwitchAllowNone => configured = true,
+            | Op::SwitchAllowNone
+            | Op::AclStandard
+            | Op::AclExtended
+            | Op::AclDelete
+            | Op::AclPermit
+            | Op::AclDeny
+            | Op::AclRemoveRule
+            | Op::AclApply
+            | Op::AclUnapply => configured = true,
             _ => {
                 return Err(ConfigError::NonConfigurationCommand {
                     number,

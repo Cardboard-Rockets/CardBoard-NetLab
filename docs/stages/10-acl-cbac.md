@@ -18,3 +18,17 @@
   virtual ICMP through two routers in both ingress and egress scenarios.
 - Remaining: ACL console and GUI management, rule counters, TCP/ICMP
   stateful inspection, LAB-065, native desktop and complete G2 regression.
+
+## Virtual console checkpoint
+
+`ip access-list standard|extended NAME`, `permit` / `deny`,
+`no RULE_NUMBER`, `ip access-group NAME in|out`, and their removal
+commands update the shared running configuration. `show access-lists
+[NAME]` shows ordered rules and implicit deny (not live counters).
+The export declares lists before referencing them on interfaces; preflight
+validates all edits on a detached project and preserves startup on apply.
+The supported input remains bounded, sized for 32 lists of 128 rules.
+
+Mac gate after CLI integration: 165 workspace tests, strict Clippy, locked
+offline release build and 202 dependency reviews. GUI management and
+inspection sessions are still pending.
