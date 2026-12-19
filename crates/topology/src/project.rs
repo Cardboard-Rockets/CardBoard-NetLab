@@ -2,7 +2,7 @@ use crate::{
     Applied, Command, CopperWiring, DhcpPool, DnsConfig, Endpoint, Error, Medium, NodeId, Profile,
     RouterDhcp, Topology,
 };
-use crate::{http, routing};
+use crate::{http, rip, routing};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -131,6 +131,8 @@ pub struct PortConfig {
     interface_ipv4: BTreeMap<u16, HostIpv4>,
     #[serde(default, skip_serializing_if = "routing::Table::is_empty")]
     static_routes: routing::Table,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rip: Option<rip::Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_gateway: Option<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -837,6 +839,44 @@ impl Project {
         Ok(())
     }
 
+    pub fn rip_config(&self, node: NodeId, startup: bool) -> Option<&rip::Config> {
+        self.config_for(node, startup)?.rip.as_ref()
+    }
+
+    fn accepts_rip_config(&self, node: NodeId, config: &rip::Config) -> bool {
+        self.node(node)
+            .is_some_and(|device| device.profile == Profile::Router)
+            && config
+                .passive_ports()
+                .iter()
+                .all(|&port| self.permits_interface_ipv4(Endpoint { node, port }))
+    }
+
+    pub fn set_running_rip_config(
+        &mut self,
+        node: NodeId,
+        config: Option<rip::Config>,
+    ) -> Result<(), Error> {
+        if !self
+            .node(node)
+            .is_some_and(|device| device.profile == Profile::Router)
+            || config
+                .as_ref()
+                .is_some_and(|config| !self.accepts_rip_config(node, config))
+        {
+            return Err(Error::InvalidRoute);
+        }
+        self.configs.entry(node).or_default().running.rip = config;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_rip_settings(&self) -> bool {
+        self.configs
+            .values()
+            .any(|config| config.running.rip.is_some() || config.startup.rip.is_some())
+    }
+
     /// The connected table is derived from the running, operational ports.
     pub fn active_routed_links(&self, node: NodeId) -> Vec<(Endpoint, HostIpv4)> {
         let Some(device) = self
@@ -998,6 +1038,10 @@ impl Project {
                         && !self
                             .node(node)
                             .is_some_and(|device| device.profile == Profile::Router))
+                        || ports
+                            .rip
+                            .as_ref()
+                            .is_some_and(|config| !self.accepts_rip_config(node, config))
                         || ports.host_gateway.is_some_and(|gateway| {
                             !self.accepts_host_ipv4(node)
                                 || !ports.host_ipv4.is_some_and(|interface| {

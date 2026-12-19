@@ -4,6 +4,7 @@ mod dhcp_router;
 mod dns;
 pub mod http;
 mod project;
+pub mod rip;
 pub mod routing;
 pub use dhcp::{Pool as DhcpPool, PoolError as DhcpPoolError};
 pub use dhcp_router::{RouterDhcp, RouterDhcpError, RouterSubnet};

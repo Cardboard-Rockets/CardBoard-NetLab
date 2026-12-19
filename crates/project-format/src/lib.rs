@@ -22,6 +22,7 @@ const DHCP_SETTINGS: &str = "dhcp-settings";
 const DNS_SETTINGS: &str = "dns-settings";
 const HTTP_SETTINGS: &str = "http-settings";
 const IPV4_ROUTING: &str = "ipv4-routing";
+const RIPV2_CONFIG: &str = "ripv2-config";
 const ROUTER_DHCP: &str = "router-dhcp";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
@@ -93,6 +94,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_router_dhcp_settings(), ROUTER_DHCP),
         (project.has_http_settings(), HTTP_SETTINGS),
         (project.has_routing_settings(), IPV4_ROUTING),
+        (project.has_rip_settings(), RIPV2_CONFIG),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -209,6 +211,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | ROUTER_DHCP
                     | HTTP_SETTINGS
                     | IPV4_ROUTING
+                    | RIPV2_CONFIG
             )
         })
     {
@@ -711,6 +714,62 @@ mod tests {
         assert!(serde_json::from_str::<Table>(malformed).is_err());
         let duplicates = r#"[{"destination":{"address":"0.0.0.0","prefix":0},"next_hop":"10.0.0.1"},{"destination":{"address":"0.0.0.0","prefix":0},"next_hop":"10.0.0.3"}]"#;
         assert!(serde_json::from_str::<Table>(duplicates).is_err());
+    }
+
+    #[test]
+    fn rip_configuration_is_bounded_and_round_trips_independently_of_running_state() {
+        use netlab_topology::{rip::Config, routing::Network};
+        let mut project = Project::from_topology(fixture());
+        let pc = project
+            .nodes()
+            .find(|(_, n)| n.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        let Applied::NodeAdded(router) = project
+            .apply(Command::Add {
+                profile: Profile::Router,
+                name: "RIP Router".into(),
+                position: Position { x: 0, y: 0 },
+            })
+            .unwrap()
+        else {
+            panic!("missing RIP router");
+        };
+        let network = Network::new("10.0.0.0".parse().unwrap(), 8).unwrap();
+        let config = Config::new(vec![network], vec![]).unwrap();
+        assert!(config.matches("10.32.0.1".parse().unwrap()));
+        assert!(!config.matches("192.0.2.1".parse().unwrap()));
+        assert!(Config::new(vec![network, network], vec![]).is_none());
+        assert!(Config::new(vec![], vec![0; 65]).is_none());
+        assert!(
+            project
+                .set_running_rip_config(pc, Some(config.clone()))
+                .is_err()
+        );
+        assert!(
+            project
+                .set_running_rip_config(router, Config::new(vec![], vec![u16::MAX]))
+                .is_err()
+        );
+        project
+            .set_running_rip_config(router, Some(config.clone()))
+            .unwrap();
+        project.copy_running_to_startup(router).unwrap();
+        project.set_running_rip_config(router, None).unwrap();
+        assert!(
+            required_features(&project)
+                .iter()
+                .any(|feature| feature == RIPV2_CONFIG)
+        );
+        let encoded = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut restored = read_from(encoded).unwrap().project;
+        assert_eq!(restored, project);
+        assert!(restored.rip_config(router, false).is_none());
+        restored.restore_startup(router).unwrap();
+        assert_eq!(restored.rip_config(router, false), Some(&config));
+        assert!(
+            serde_json::from_str::<Config>(r#"{"networks":[],"passive_ports":[1,1]}"#).is_err()
+        );
     }
 
     #[test]
