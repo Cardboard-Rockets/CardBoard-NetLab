@@ -3,11 +3,14 @@ mod recovery;
 use std::{
     collections::{BTreeMap, VecDeque},
     num::NonZeroUsize,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Stroke, Vec2};
 use netlab_project_format::Project;
-use netlab_simulation_core::{Applied, Command, DeviceId, Engine, Limits, Snapshot, Step, Tick};
+use netlab_simulation_core::{
+    Applied, Command, DeviceId, Engine, Limits, MICROS_PER_TICK, Snapshot, Step, Tick,
+};
 use netlab_topology::{
     Applied as Edit, Command as Change, Endpoint, LinkId, Medium, NodeId, Position, Profile,
 };
@@ -65,6 +68,13 @@ enum Text {
     PduNext,
     PduAll,
     PduSnapshot,
+    PduStartPaused,
+    PduLiveStep,
+    PduPlay,
+    PduPause,
+    PduLiveTime,
+    PduActive,
+    PduLiveSnapshot,
     EchoProject,
     EchoSelectSource,
     EchoTarget,
@@ -211,6 +221,16 @@ impl Locale {
             PduPrevious => ("Previous event", "Предыдущее событие"),
             PduNext => ("Next event", "Следующее событие"),
             PduAll => ("Show all events", "Показать все события"),
+            PduStartPaused => ("Start paused", "Подготовить без запуска"),
+            PduLiveStep => ("Step simulation", "Шаг симуляции"),
+            PduPlay => ("Play", "Воспроизвести"),
+            PduPause => ("Pause", "Пауза"),
+            PduLiveTime => ("Virtual tick", "Виртуальный такт"),
+            PduActive => ("Probe in progress", "Пакет в пути"),
+            PduLiveSnapshot => (
+                "Runs on a copy of the topology · 1 tick = 100 µs",
+                "Запуск на снимке топологии · 1 такт = 100 мкс",
+            ),
             PduSnapshot => (
                 "Recorded run · 1 tick = 100 µs",
                 "Запись запуска · 1 такт = 100 мкс",
@@ -728,6 +748,8 @@ struct Desktop {
     pdu_source: Option<NodeId>,
     pdu_target: Option<NodeId>,
     pdu_event: Option<usize>,
+    pdu_session: Option<netlab_packet_core::EchoSession>,
+    pdu_playback: Option<(Instant, Tick)>,
     serial_result: Option<SerialResult>,
     ipv4_edit: Option<(NodeId, String, bool)>,
     echo_destination: String,
@@ -764,6 +786,8 @@ impl Desktop {
             pdu_source: None,
             pdu_target: None,
             pdu_event: None,
+            pdu_session: None,
+            pdu_playback: None,
             serial_result: None,
             ipv4_edit: None,
             echo_destination: String::new(),
@@ -833,6 +857,7 @@ impl Desktop {
 
     fn ping_lab(&mut self, ctx: &Context) {
         if !self.lab_open {
+            self.pdu_playback = None;
             return;
         }
         let tr = |key| self.locale.get(key);
@@ -855,6 +880,8 @@ impl Desktop {
                 if previous_mode != self.ping_mode {
                     self.lab_report = None;
                     self.pdu_event = None;
+                    self.pdu_session = None;
+                    self.pdu_playback = None;
                 }
                 ui.separator();
                 match self.ping_mode {
@@ -901,6 +928,8 @@ impl Desktop {
                         if previous_pair != (self.pdu_source, self.pdu_target) {
                             self.lab_report = None;
                             self.pdu_event = None;
+                            self.pdu_session = None;
+                            self.pdu_playback = None;
                         }
                         let pair =
                             self.pdu_source
@@ -908,12 +937,83 @@ impl Desktop {
                                 .and_then(|(source, target)| {
                                     Some((source, topology.host_ipv4(target, false)?.address()))
                                 });
-                        let send =
-                            ui.add_enabled(pair.is_some(), egui::Button::new(tr(Text::PduSend)));
-                        if let Some((source, ip)) = pair.filter(|_| send.clicked()) {
-                            self.pdu_event = None;
-                            self.lab_report =
-                                Some(netlab_packet_core::project_echo(topology, source, ip));
+                        ui.horizontal_wrapped(|ui| {
+                            let send = ui
+                                .add_enabled(pair.is_some(), egui::Button::new(tr(Text::PduSend)));
+                            let paused = ui.add_enabled(
+                                pair.is_some(),
+                                egui::Button::new(tr(Text::PduStartPaused)),
+                            );
+                            if let Some((source, ip)) = pair {
+                                if send.clicked() {
+                                    self.pdu_event = None;
+                                    self.pdu_session = None;
+                                    self.pdu_playback = None;
+                                    self.lab_report = Some(netlab_packet_core::project_echo(
+                                        topology, source, ip,
+                                    ));
+                                } else if paused.clicked() {
+                                    self.pdu_event = None;
+                                    self.pdu_playback = None;
+                                    match netlab_packet_core::start_project_echo(
+                                        topology, source, ip,
+                                    ) {
+                                        Ok(session) => {
+                                            self.lab_report = None;
+                                            self.pdu_session = Some(session);
+                                        }
+                                        Err(error) => {
+                                            self.pdu_session = None;
+                                            self.lab_report = Some(Err(error));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(session) = self.pdu_session.as_mut() {
+                            ui.horizontal_wrapped(|ui| {
+                                let playing = self.pdu_playback.is_some();
+                                if ui
+                                    .add_enabled(
+                                        !session.is_complete() && !playing,
+                                        egui::Button::new(tr(Text::PduLiveStep)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.pdu_event = None;
+                                    session.step();
+                                }
+                                let play_pause = if playing {
+                                    Text::PduPause
+                                } else {
+                                    Text::PduPlay
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !session.is_complete(),
+                                        egui::Button::new(tr(play_pause)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.pdu_event = None;
+                                    self.pdu_playback =
+                                        (!playing).then(|| (Instant::now(), session.now()));
+                                }
+                                if let Some((start, base)) = self.pdu_playback {
+                                    let elapsed = u64::try_from(start.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX);
+                                    session.advance_until(
+                                        Tick(base.0.saturating_add(elapsed / MICROS_PER_TICK)),
+                                        64,
+                                    );
+                                    if session.is_complete() {
+                                        self.pdu_playback = None;
+                                    } else {
+                                        ctx.request_repaint_after(Duration::from_millis(16));
+                                    }
+                                }
+                                ui.label(format!("{}: {}", tr(Text::PduLiveTime), session.now().0));
+                            });
                         }
                     }
                     PingMode::Address => {
@@ -988,7 +1088,20 @@ impl Desktop {
                     }
                 }
                 ui.separator();
-                match &self.lab_report {
+                let live_complete = self
+                    .pdu_session
+                    .as_ref()
+                    .is_none_or(|session| session.is_complete());
+                let report = self
+                    .pdu_session
+                    .as_ref()
+                    .map(|session| Ok(session.view()))
+                    .or_else(|| {
+                        self.lab_report
+                            .as_ref()
+                            .map(|r| r.as_ref().map(|r| r.view()).map_err(|error| *error))
+                    });
+                match report {
                     None => {
                         ui.label(tr(Text::EchoUnrun));
                     }
@@ -1004,6 +1117,8 @@ impl Desktop {
                     Some(Ok(report)) => {
                         if let Some(rtt) = report.rtt {
                             ui.label(format!("{}: {}", tr(Text::EchoSuccess), rtt.0));
+                        } else if !live_complete {
+                            ui.label(tr(Text::PduActive));
                         } else {
                             ui.label(tr(Text::EchoNoReply));
                         }
@@ -1027,7 +1142,7 @@ impl Desktop {
                                     .id_salt("ping-ports")
                                     .max_height(145.0)
                                     .show(ui, |ui| {
-                                        for (port, c) in &report.ports {
+                                        for (port, c) in report.ports {
                                             ui.monospace(format!(
                                                 "{}:{}  {} {} / {} B  {} {} / {} B  {} {}",
                                                 port.node.get(),
@@ -1046,7 +1161,11 @@ impl Desktop {
                             });
                         }
                         ui.heading(tr(Text::PduEventList));
-                        ui.small(tr(Text::PduSnapshot));
+                        ui.small(tr(if self.pdu_session.is_some() {
+                            Text::PduLiveSnapshot
+                        } else {
+                            Text::PduSnapshot
+                        }));
                         let total = report.trace.len();
                         ui.horizontal_wrapped(|ui| {
                             let prev = self.pdu_event.and_then(|index| index.checked_sub(1));
@@ -1403,10 +1522,10 @@ impl Desktop {
                                     {
                                         let summary = match result {
                                             Ok(receipt) => format!(
-                                                "{} · {} B · {} ms → {}:{}",
+                                                "{} · {} B · {} µs → {}:{}",
                                                 tr(Text::SerialLast),
                                                 receipt.bytes,
-                                                receipt.delivered_at.0,
+                                                receipt.delivered_at.0 * MICROS_PER_TICK,
                                                 receipt.peer.node.get(),
                                                 receipt.peer.port + 1
                                             ),
@@ -1516,6 +1635,8 @@ impl Desktop {
         self.serial_result = None;
         self.ipv4_edit = None;
         self.lab_report = None;
+        self.pdu_session = None;
+        self.pdu_playback = None;
         self.pdu_source = None;
         self.pdu_target = None;
         self.pdu_event = None;

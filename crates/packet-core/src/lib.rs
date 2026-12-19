@@ -4,9 +4,12 @@
 pub mod serial;
 mod wire;
 
-use netlab_simulation_core::{Applied, Command, DeviceId, Engine, EventId, Limits, Step, Tick};
+use netlab_simulation_core::{
+    Applied, Command, DeviceId, Engine, EventId, Limits, MICROS_PER_TICK, Step, Tick,
+};
 use netlab_topology::{Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
     num::{NonZeroU16, NonZeroUsize},
@@ -182,6 +185,64 @@ struct RunReport {
     datagram: Option<Datagram>,
 }
 
+/// A read-only view of trace and counters; observing it never advances time.
+pub struct EchoView<'a> {
+    pub ports: &'a BTreeMap<Endpoint, PortCounters>,
+    pub rtt: Option<Tick>,
+    pub trace: &'a [Entry],
+    pub trace_truncated: bool,
+}
+
+impl EchoReport {
+    pub fn view(&self) -> EchoView<'_> {
+        EchoView {
+            ports: &self.ports,
+            rtt: self.rtt,
+            trace: &self.trace,
+            trace_truncated: self.trace_truncated,
+        }
+    }
+}
+
+/// One paused-by-default ICMP probe on an immutable topology snapshot.
+pub struct EchoSession(Lab<'static>);
+
+impl EchoSession {
+    pub fn step(&mut self) -> bool {
+        self.0.step()
+    }
+
+    /// Process at most the specified number of scheduled events due by limit.
+    /// This does not move time beyond the last event actually dispatched.
+    pub fn advance_until(&mut self, limit: Tick, max_events: usize) -> usize {
+        let mut count = 0;
+        while count < max_events
+            && self.0.engine.next_due().is_some_and(|due| due <= limit)
+            && self.step()
+        {
+            count += 1;
+        }
+        count
+    }
+
+    pub fn now(&self) -> Tick {
+        self.0.engine.snapshot().now
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.0.complete
+    }
+
+    pub fn view(&self) -> EchoView<'_> {
+        EchoView {
+            ports: &self.0.counters,
+            rtt: self.0.rtt,
+            trace: &self.0.trace,
+            trace_truncated: self.0.trace_truncated,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct Mac([u8; 6]);
 
@@ -238,7 +299,7 @@ impl<T: Copy> Timed<T> {
 }
 
 struct Lab<'a> {
-    project: &'a Project,
+    project: Cow<'a, Project>,
     engine: Engine,
     devices: BTreeMap<NodeId, DeviceId>,
     neighbors: BTreeMap<Endpoint, Endpoint>,
@@ -252,6 +313,8 @@ struct Lab<'a> {
     probe: Probe<'a>,
     datagram: Option<Datagram>,
     udp_rejected: bool,
+    budget: usize,
+    complete: bool,
     trace: Vec<Entry>,
     counters: BTreeMap<Endpoint, PortCounters>,
     trace_truncated: bool,
@@ -289,27 +352,48 @@ pub fn project_echo_with_size(
     destination: Ipv4Addr,
     echo_data_len: usize,
 ) -> Result<EchoReport, Error> {
-    let hosts: Vec<_> = project
+    run_echo_with_size(
+        project,
+        &project_hosts(project),
+        host_port(source),
+        destination,
+        echo_data_len,
+    )
+}
+
+/// Creates a probe without processing a scheduled event. The initial send or
+/// validation failure occurs at tick zero; each step delivers at most one timer.
+pub fn start_project_echo(
+    project: &Project,
+    source: NodeId,
+    destination: Ipv4Addr,
+) -> Result<EchoSession, Error> {
+    start_probe(
+        Cow::Owned(project.clone()),
+        &project_hosts(project),
+        host_port(source),
+        destination,
+        Probe::Echo(32),
+    )
+    .map(EchoSession)
+}
+
+fn host_port(node: NodeId) -> Endpoint {
+    Endpoint { node, port: 0 }
+}
+
+fn project_hosts(project: &Project) -> Vec<Host> {
+    project
         .nodes()
         .filter_map(|(node, _)| {
             let ip = project.host_ipv4(node, false)?;
             Some(Host {
-                port: Endpoint { node, port: 0 },
+                port: host_port(node),
                 address: ip.address(),
                 prefix: ip.prefix(),
             })
         })
-        .collect();
-    run_echo_with_size(
-        project,
-        &hosts,
-        Endpoint {
-            node: source,
-            port: 0,
-        },
-        destination,
-        echo_data_len,
-    )
+        .collect()
 }
 
 /// Runs a single local-subnet echo on a project snapshot. Only PC/server Copper
@@ -385,6 +469,26 @@ fn run_probe(
     destination: Ipv4Addr,
     probe: Probe<'_>,
 ) -> Result<RunReport, Error> {
+    let mut lab = start_probe(Cow::Borrowed(project), hosts, source, destination, probe)?;
+    while lab.step() {}
+    Ok(RunReport {
+        echo: EchoReport {
+            ports: lab.counters,
+            rtt: lab.rtt,
+            trace: lab.trace,
+            trace_truncated: lab.trace_truncated,
+        },
+        datagram: lab.datagram,
+    })
+}
+
+fn start_probe<'a>(
+    project: Cow<'a, Project>,
+    hosts: &[Host],
+    source: Endpoint,
+    destination: Ipv4Addr,
+    probe: Probe<'a>,
+) -> Result<Lab<'a>, Error> {
     if hosts.len() > netlab_topology::MAX_NODES {
         return Err(Error::InvalidHost);
     }
@@ -469,6 +573,8 @@ fn run_probe(
         probe,
         datagram: None,
         udp_rejected: false,
+        budget: MAX_STEPS,
+        complete: false,
         trace: Vec::new(),
         counters: BTreeMap::new(),
         trace_truncated: false,
@@ -480,60 +586,15 @@ fn run_probe(
     };
     if lab.probe.data_len() > wire::MAX_TRANSPORT_DATA {
         lab.frame_drop(source, Drop::MtuExceeded);
+        lab.complete = true;
     } else if same_network(eligible.address, destination, eligible.prefix) {
         lab.resolve_neighbor();
-        let mut budget = MAX_STEPS;
-        while budget > 0 && !lab.finished() {
-            let Step::Event(timer) = lab.engine.step() else {
-                break;
-            };
-            budget -= 1;
-            if timer.tag == RESOLVE_NEIGHBOR && lab.arp_timer == Some(timer.id) {
-                lab.arp_timer = None;
-                if lab.arp_attempts < ARP_ATTEMPTS {
-                    lab.resolve_neighbor();
-                }
-                continue;
-            }
-            if let Some(delivery) = lab.pending.remove(&timer.id) {
-                match wire::decode(&delivery.bytes, delivery.remaining) {
-                    Ok(frame) => {
-                        let counters = lab.counters.entry(delivery.at).or_default();
-                        counters.frames_received += 1;
-                        counters.bytes_received += delivery.bytes.len() as u64;
-                        lab.receive(delivery.at, frame);
-                    }
-                    Err(error) => lab.frame_drop(delivery.at, frame_drop_reason(error)),
-                }
-            }
-        }
-        if !lab.finished() {
-            lab.drop(
-                source,
-                if budget == 0 {
-                    Drop::QueueBudget
-                } else if lab.arp_completed {
-                    match lab.probe {
-                        Probe::Echo(_) => Drop::NoEchoReply,
-                        Probe::Udp { .. } => Drop::NoUdpDelivery,
-                    }
-                } else {
-                    Drop::NoArpReply
-                },
-            );
-        }
+        lab.settle(false);
     } else {
         lab.drop(source, Drop::OffSubnet);
+        lab.complete = true;
     }
-    Ok(RunReport {
-        echo: EchoReport {
-            ports: lab.counters,
-            rtt: lab.rtt,
-            trace: lab.trace,
-            trace_truncated: lab.trace_truncated,
-        },
-        datagram: lab.datagram,
-    })
+    Ok(lab)
 }
 
 fn frame_drop_reason(error: wire::Error) -> Drop {
@@ -545,6 +606,61 @@ fn frame_drop_reason(error: wire::Error) -> Drop {
 }
 
 impl Lab<'_> {
+    fn step(&mut self) -> bool {
+        if self.complete {
+            return false;
+        }
+        let Step::Event(timer) = self.engine.step() else {
+            // A nonempty engine can refuse dispatch at its per-tick bound.
+            self.settle(self.engine.snapshot().pending != 0);
+            return false;
+        };
+        self.budget -= 1;
+        if timer.tag == RESOLVE_NEIGHBOR && self.arp_timer == Some(timer.id) {
+            self.arp_timer = None;
+            if self.arp_attempts < ARP_ATTEMPTS {
+                self.resolve_neighbor();
+            }
+        } else if let Some(delivery) = self.pending.remove(&timer.id) {
+            match wire::decode(&delivery.bytes, delivery.remaining) {
+                Ok(frame) => {
+                    let counters = self.counters.entry(delivery.at).or_default();
+                    counters.frames_received += 1;
+                    counters.bytes_received += delivery.bytes.len() as u64;
+                    self.receive(delivery.at, frame);
+                }
+                Err(error) => self.frame_drop(delivery.at, frame_drop_reason(error)),
+            }
+        }
+        self.settle(false);
+        true
+    }
+
+    fn settle(&mut self, forced_exhaustion: bool) {
+        if self.finished() {
+            self.complete = true;
+            return;
+        }
+        let exhausted = forced_exhaustion || self.budget == 0;
+        if !exhausted && self.engine.snapshot().pending != 0 {
+            return;
+        }
+        self.complete = true;
+        self.drop(
+            self.source,
+            if exhausted {
+                Drop::QueueBudget
+            } else if !self.arp_completed {
+                Drop::NoArpReply
+            } else {
+                match self.probe {
+                    Probe::Echo(_) => Drop::NoEchoReply,
+                    Probe::Udp { .. } => Drop::NoUdpDelivery,
+                }
+            },
+        );
+    }
+
     fn finished(&self) -> bool {
         self.rtt.is_some() || self.datagram.is_some() || self.udp_rejected
     }
@@ -695,7 +811,7 @@ impl Lab<'_> {
             available = available.max(self.tx_available.get(&to).copied().unwrap_or(now));
         }
         // An Ethernet tick is 100 microseconds. Rounded serialization takes at least one tick.
-        let serialization = (bytes.len() as u64 * 8).div_ceil(u64::from(speed) * 100);
+        let serialization = (bytes.len() as u64 * 8).div_ceil(u64::from(speed) * MICROS_PER_TICK);
         let occupied_until = Tick(now.0.max(available.0) + serialization);
         let Some(target) = self.devices.get(&to.node).copied() else {
             self.frame_drop(to, Drop::UnsupportedDevice);
@@ -1080,6 +1196,42 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn paused_probe_steps_one_timer_at_a_time_and_matches_a_continuous_run() {
+        let (mut project, hosts) = training_topology().unwrap();
+        for host in hosts {
+            project
+                .set_running_host_ipv4(
+                    host.port.node,
+                    Some(HostIpv4::new(host.address, host.prefix).unwrap()),
+                )
+                .unwrap();
+        }
+        let expected = project_echo(&project, hosts[0].port.node, hosts[1].address).unwrap();
+        let mut paused =
+            start_project_echo(&project, hosts[0].port.node, hosts[1].address).unwrap();
+        assert_eq!(paused.now(), Tick(0));
+        assert_eq!(paused.view().trace.len(), 1);
+        assert!(paused.view().rtt.is_none());
+        assert_eq!(paused.now(), Tick(0));
+        assert_eq!(paused.0.engine.snapshot().delivered, 0);
+        assert_eq!(paused.advance_until(Tick(0), 16), 0);
+        assert_eq!(paused.advance_until(Tick(10), 0), 0);
+        // An edit to the current workspace cannot modify an in-flight snapshot.
+        project.set_running_port(hosts[1].port, false).unwrap();
+        let mut dispatched = 0;
+        while paused.step() {
+            dispatched += 1;
+            assert_eq!(paused.0.engine.snapshot().delivered, dispatched);
+        }
+        assert_eq!(dispatched, 8);
+        assert!(paused.is_complete());
+        assert_eq!(paused.view().rtt, expected.rtt);
+        assert_eq!(paused.view().trace, expected.trace);
+        assert_eq!(paused.view().ports, &expected.ports);
+        assert!(!paused.step());
     }
 
     #[test]

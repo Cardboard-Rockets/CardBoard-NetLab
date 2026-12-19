@@ -1,5 +1,5 @@
 //! One-hop virtual serial transfer diagnostic. No physical or host device access.
-use netlab_simulation_core::{Applied, Command, Engine, Limits, Step, Tick};
+use netlab_simulation_core::{Applied, Command, Engine, Limits, MICROS_PER_TICK, Step, Tick};
 use netlab_topology::{Endpoint, LinkState, Project};
 use std::num::NonZeroUsize;
 
@@ -18,8 +18,8 @@ pub struct Transfer {
     pub delivered_at: Tick,
 }
 
-/// In the serial model one tick is one millisecond. One tick of propagation
-/// is added after serializing the requested opaque payload at the DCE rate.
+/// Uses the common virtual clock unit. The diagnostic adds a fixed 1 ms model
+/// propagation delay after serializing the opaque payload at the DCE rate.
 pub fn transfer(project: &Project, from: Endpoint, bytes: usize) -> Result<Transfer, Error> {
     if !(1..=1500).contains(&bytes) {
         return Err(Error::InvalidLength);
@@ -31,7 +31,8 @@ pub fn transfer(project: &Project, from: Endpoint, bytes: usize) -> Result<Trans
     let clock = status
         .clock_bps
         .ok_or(Error::LinkDown(LinkState::SerialNeedsClock))?;
-    let delay = Tick((bytes as u64 * 8 * 1_000).div_ceil(u64::from(clock)) + 1);
+    let transmission = (bytes as u64 * 8 * 1_000_000).div_ceil(u64::from(clock) * MICROS_PER_TICK);
+    let delay = Tick(transmission + 1_000 / MICROS_PER_TICK);
     let mut engine = Engine::new(Limits {
         queue: NonZeroUsize::MIN,
         per_tick: NonZeroUsize::MIN,
@@ -88,11 +89,11 @@ mod tests {
             Err(Error::LinkDown(LinkState::SerialNeedsClock))
         );
         project.set_running_clock(a, Some(64_000)).unwrap();
-        assert_eq!(transfer(&project, a, 64).unwrap().delivered_at, Tick(9));
-        assert_eq!(transfer(&project, b, 64).unwrap().delivered_at, Tick(9));
+        assert_eq!(transfer(&project, a, 64).unwrap().delivered_at, Tick(90));
+        assert_eq!(transfer(&project, b, 64).unwrap().delivered_at, Tick(90));
         assert_eq!(transfer(&project, a, 1501), Err(Error::InvalidLength));
         project.set_running_clock(a, Some(9_600)).unwrap();
-        assert_eq!(transfer(&project, b, 64).unwrap().delivered_at, Tick(55));
+        assert_eq!(transfer(&project, b, 64).unwrap().delivered_at, Tick(544));
         project.set_running_port(a, false).unwrap();
         assert_eq!(
             transfer(&project, b, 64),

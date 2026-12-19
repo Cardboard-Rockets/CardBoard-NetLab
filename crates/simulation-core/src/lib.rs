@@ -17,6 +17,9 @@ impl DeviceId {
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Tick(pub u64);
 
+/// Duration of one logical tick for simulated link and protocol times.
+pub const MICROS_PER_TICK: u64 = 100;
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EventId {
     at: Tick,
@@ -109,6 +112,11 @@ impl Engine {
             devices: BTreeSet::new(),
             queue: BTreeMap::new(),
         }
+    }
+
+    /// The timestamp of the next timer without dispatching or changing state.
+    pub fn next_due(&self) -> Option<Tick> {
+        self.queue.first_key_value().map(|(id, _)| id.at)
     }
 
     pub fn snapshot(&self) -> Snapshot {

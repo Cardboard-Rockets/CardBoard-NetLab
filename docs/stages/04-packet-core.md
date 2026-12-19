@@ -119,3 +119,19 @@ chosen in the menu, 2-tick Echo RTT, nine events from ARP through ICMP completio
 forward/back and restored full list. With the link disconnected, the new run
 reported Disconnected and NoArpReply; the disposable project was discarded.
 Full workspace gate: 45 tests; release and dev app built.
+
+Tenth checkpoint (REQ-31 / partial TEST-SIM-01): Simple PDU can start
+paused on an immutable topology snapshot, step exactly one scheduled event,
+or continue using elapsed wall time and at most 64 dispatches per UI frame.
+Playback of old trace entries does not run the scheduler. Paused and
+uninterrupted traces and counters match in the engine regression even if the
+live workspace is separately edited. Ethernet and the isolated Serial
+diagnostic now use the same 100 µs tick duration; the Serial diagnostic
+retains a fixed 1 ms model propagation delay (64 B at 64k/9.6k bps: 90/544
+ticks, checked headlessly). They still do not share an in-flight packet queue.
+Mac native: PC → Switch → PC started at tick 0, one step reached ARP ingress
+on the switch at tick 1, play completed at tick 8 with Echo RTT 4. With the
+source port shut down, a manual step reached tick 80 and held there, then
+play reached tick 240 and reported DisabledPort/NoArpReply. Disposable
+topology closed. Full workspace gate: 46 tests; release and dev app built.
+Filtering, header inspection and the full stage acceptance matrix remain open.
