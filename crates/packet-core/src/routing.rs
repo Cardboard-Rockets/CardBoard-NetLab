@@ -464,6 +464,35 @@ mod tests {
     }
 
     #[test]
+    fn routes_echo_and_trace_with_gateway_from_a_real_dhcp_ack() {
+        let (mut p, [pc, r0, _, _, _, server]) = lab05a();
+        p.set_running_dhcp_client(pc.node, true).unwrap();
+        assert_eq!(p.host_ipv4(pc.node, false), None);
+        assert_eq!(p.host_gateway(pc.node, false), None);
+        let pool = dhcp::Pool::new(CLIENT, 24, 1, Some(LEFT), None, &[]).unwrap();
+        let mut dhcp = DhcpSession::new(&p, r0, pool).unwrap();
+        assert_eq!(dhcp.echo(pc, SERVER), Err(Error::UnknownSource));
+        let lease = dhcp.acquire(pc, 7).unwrap().address.unwrap();
+        assert_eq!(lease.lease.address, CLIENT);
+        assert_eq!(lease.router, Some(LEFT));
+        assert!(dhcp.echo(pc, SERVER).unwrap().rtt.is_some());
+        assert!(dhcp.echo(server, CLIENT).unwrap().rtt.is_some());
+        let hops = dhcp
+            .trace_route(pc, SERVER, NonZeroU16::new(4).unwrap())
+            .unwrap();
+        assert_eq!(hops.len(), 3);
+        assert!(matches!(
+            hops[2].outcome,
+            TraceOutcome::Reached {
+                address: SERVER,
+                ..
+            }
+        ));
+        assert_eq!(p.host_ipv4(pc.node, false), None);
+        assert_eq!(p.host_gateway(pc.node, false), None);
+    }
+
+    #[test]
     fn missing_return_route_or_host_gateway_does_not_fake_success() {
         let (mut p, [client, _, _, _, r1_lan, server]) = lab05a();
         let routes = p.static_routes(r1_lan.node, false).unwrap().clone();

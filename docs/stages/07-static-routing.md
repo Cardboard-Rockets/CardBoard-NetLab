@@ -100,3 +100,8 @@ Removing R1's back route through its inspector produced NoEchoReply. Adding
 192.168.1.0/24 via 10.0.0.1 in the inspector restored the 16-tick reply. The
 original fixture was not saved over. B/C have automated evidence only.
 The full local gate passed 135 tests, release build and 202 dependency reviews.
+
+Automated DHCP variant of LAB-05A: PC0 starts with neither a saved IP nor a
+static gateway, acquires its address and gateway from R0's actual virtual DHCP
+ACK, then routes ping both ways and produces the same three-hop trace. Lease
+acquisition and forwarding leave the saved PC configuration unchanged.
