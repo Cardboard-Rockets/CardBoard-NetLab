@@ -297,3 +297,12 @@ distinguishes NXDOMAIN, DNS timeout, unreachable IPv4, TCP refusal and HTTP
 navigation from page content, scripts or host networking are enabled.
 The wire subset uses origin-form and fixed-length bodies
 ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html)).
+
+Native macOS QA (signed isolated build, 19 Dec): opened a synthetic server–PC
+project, enabled HTTP and saved an HTML page on the server. After DHCP, the
+PC browser loaded lab.example with 200 and rendered a heading and paragraph.
+After editing the server page, Reload replaced the displayed content without
+renewing DHCP. Enter opened the missing-file URL and displayed HTTP 404;
+an unregistered name displayed NXDOMAIN separately. The source fixture on
+disk and Cisco were left untouched. Full local gate: 123 tests and 202
+dependency license entries. Native packet detail/persistence follow-up pending.
