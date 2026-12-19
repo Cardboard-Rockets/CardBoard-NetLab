@@ -79,3 +79,13 @@ without an operational next hop remain visible with an unresolved marker.
 The computer's Command Prompt supports `tracert <IPv4>` (not a system
 command). The trace uses this workspace's configured addresses or active DHCP
 leases and prints a star for a hop without a reply.
+
+## Reproducible test projects
+
+`cargo run --offline --locked -p netlab-desktop --example stage07_fixtures -- <new-directory>`
+emits LAB-05A, LAB-05B and LAB-05C as three separate CNL projects without
+overwriting existing files. All are original synthetic Copper variants, not
+redistributions of course diagrams. The generator verifies ping and all trace
+hops in both directions. B also validates default versus more-specific
+selection. C tests /26 and /27 LANs with /30 transit and verifies break and
+recovery after toggling an intermediate port.
