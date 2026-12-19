@@ -25,3 +25,14 @@ addresses do not extend it. Reject overflow, subnet edges, invalid prefixes,
 and invalid exclusion ranges or options. This is policy only: no packets,
 leases, GUI or CNL config yet. Four pool tests and the full local gate passed
 (75 tests, Clippy, release build and 202 dependency licenses).
+
+## Checkpoint: virtual lease state
+
+Each service instance owns its pool and keeps offers distinct from active
+leases. DISCOVER reservations expire on virtual time, only a matching
+client/transaction/address can accept, retransmission does not extend an
+active lease, and renew/release require the owning client and address.
+A separate book may use the same subnet. Static occupied addresses supplied
+by the simulation are not offered or committed. This is not yet a packet
+exchange or an active address-conflict probe. Full local gate: 78 tests,
+Clippy, release build and 202 dependency licenses.
