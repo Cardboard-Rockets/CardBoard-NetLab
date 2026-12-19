@@ -56,3 +56,24 @@ uses the same project config and list grammar as the virtual CLI, honours
 virtual device power, records undo/redo and does not change startup.
 The workspace-level test exercises the GUI draft, CLI view and undo/redo.
 Human interaction in the native window and LAB-08 A/B remain to verify.
+
+## Reproducible laboratory exercises
+
+`cargo test --locked --offline -p netlab-desktop --example stage09_fixtures`
+checks two synthetic exercises, both before and after reopening a CNL archive.
+Generate disposable copies for native QA with
+`cargo run --locked --offline -p netlab-desktop --example stage09_fixtures -- <new-directory>`.
+
+- LAB-08A follows the report's stated two-switch/four-PCs-per-switch layout
+  and VLAN 2/3 assignment. The built-in terminal configures the switches;
+  NetLab numbers its virtual ports from zero (trunk Fa0/0, access Fa0/1–4).
+- LAB-08B is representative, not a reconstruction of report figures 6–10.
+  It builds VLAN 10/20 through the typed configuration used by the desktop
+  VLAN tab, with native VLAN 10 and allowed IDs 1–1005.
+- All hosts in each exercise are in one documentation IPv4 subnet. Tests
+  check all directional pairs, actual tag presence versus native untagged
+  frames, pruning one lane without breaking the other, and restoring startup.
+- macOS verification: 82 workspace tests and one explicit round-trip example
+  covering both exercises; Clippy, offline release build and 202 dependency
+  license checks passed. This does not substitute for clicking through the
+  actual macOS UI or verifying the original report figures.
