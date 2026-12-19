@@ -3,6 +3,7 @@
 
 pub mod dhcp;
 pub mod dns;
+pub mod http;
 pub mod serial;
 pub mod tcp;
 mod wire;
@@ -2419,6 +2420,98 @@ mod tests {
             session.resolve(client, &name, 1),
             Err(dns::Error::NoDnsOption)
         );
+    }
+
+    #[test]
+    fn virtual_browser_uses_dhcp_dns_and_tcp_and_reloads_project_pages() {
+        use netlab_topology::http::{Config, Path};
+        let (mut project, client, server) = discovery_fixture(Profile::Server);
+        configure_dhcp_server(&mut project, server, Profile::Server);
+        let ip = Ipv4Addr::new(192, 168, 10, 2);
+        let mut zone = dns::Zone::default();
+        for (domain, address) in [
+            ("lab.test", ip),
+            ("empty.test", Ipv4Addr::new(192, 168, 10, 222)),
+        ] {
+            assert!(zone.put(
+                dns::Name::parse(domain).unwrap(),
+                dns::Record { address, ttl: 30 }
+            ));
+        }
+        let dns_config = netlab_topology::DnsConfig {
+            enabled: true,
+            zone,
+        };
+        project
+            .set_running_dns_config(server.node, Some(dns_config.clone()))
+            .unwrap();
+        let mut config = Config {
+            enabled: true,
+            ..Config::default()
+        };
+        let page = Path::parse("/index.html").unwrap();
+        config
+            .files
+            .put(page.clone(), "<h1>First</h1>".into())
+            .unwrap();
+        project
+            .set_running_http_config(server.node, Some(config.clone()))
+            .unwrap();
+        let pool =
+            dhcp::Pool::new(Ipv4Addr::new(192, 168, 10, 10), 24, 2, None, Some(ip), &[]).unwrap();
+        let mut session = DhcpSession::new(&project, server, pool.clone()).unwrap();
+        let url = http::Url::parse("lab.test").unwrap();
+        assert_eq!(
+            session.browse(client, &url).result,
+            Err(http::Failure::Dns(dns::Error::NoLease))
+        );
+        let lease = session.acquire(client, 1).unwrap().address.unwrap();
+        let first = session.browse(client, &url);
+        assert!(first.dns.unwrap().query.received.is_some());
+        assert!(first.tcp.is_some());
+        assert_eq!(first.result.unwrap().body, "<h1>First</h1>");
+        config.files.put(page, "<h1>Edited</h1>".into()).unwrap();
+        session
+            .refresh_http_config(server.node, Some(config))
+            .unwrap();
+        assert_eq!(session.address(client), Some(lease));
+        assert_eq!(
+            session.browse(client, &url).result.unwrap().body,
+            "<h1>Edited</h1>"
+        );
+        let missing = session.browse(client, &http::Url::parse("lab.test/missing.txt").unwrap());
+        assert_eq!(missing.result.unwrap().status, 404);
+        let unknown = session.browse(client, &http::Url::parse("unknown.test").unwrap());
+        assert_eq!(unknown.result, Err(http::Failure::NxDomain));
+        assert!(unknown.tcp.is_none());
+        let no_route = session.browse(client, &http::Url::parse("empty.test").unwrap());
+        assert_eq!(
+            no_route.result,
+            Err(http::Failure::Dropped(Drop::NoArpReply))
+        );
+        assert!(no_route.tcp.is_some());
+        session.refresh_http_config(server.node, None).unwrap();
+        assert_eq!(
+            session.browse(client, &url).result,
+            Err(http::Failure::Refused)
+        );
+        project
+            .set_running_dns_config(
+                server.node,
+                Some(netlab_topology::DnsConfig {
+                    enabled: false,
+                    ..dns_config
+                }),
+            )
+            .unwrap();
+        let mut session = DhcpSession::new(&project, server, pool).unwrap();
+        session.acquire(client, 2).unwrap().address.unwrap();
+        let no_dns = session.browse(client, &url);
+        assert_eq!(no_dns.result, Err(http::Failure::DnsTimeout));
+        assert!(no_dns.tcp.is_none());
+        let direct = session.browse(client, &http::Url::parse(&ip.to_string()).unwrap());
+        assert!(direct.dns.is_none());
+        assert_eq!(direct.result.unwrap().status, 200);
     }
 
     #[test]
