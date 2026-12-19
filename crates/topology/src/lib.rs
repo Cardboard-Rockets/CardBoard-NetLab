@@ -1,5 +1,6 @@
 //! Offline topology commands. IDs are stable and independent from display names.
 mod project;
+pub mod vlan;
 pub use project::{
     COPPER_SPEEDS, ConfigurationSnapshot, CopperSettings, Duplex, HostIpv4, LinkState, Project,
     SERIAL_CLOCK_RATES, SerialRole, SerialStatus,
