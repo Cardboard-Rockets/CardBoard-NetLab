@@ -34,3 +34,27 @@ fn bad_cli_requests_do_not_run_the_demo() {
         assert!(result.stderr.starts_with(b"Usage:"));
     }
 }
+
+#[test]
+fn echo_reports_success_and_disabled_port_as_distinct_exit_codes() {
+    fn run(args: &[&str]) -> (Option<i32>, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_netlab"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.stderr.is_empty());
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    }
+    let (status, trace) = run(&["lab-echo"]);
+    assert_eq!(status, Some(0));
+    assert!(trace.contains("ArpRequest"));
+    assert!(trace.contains("EchoReply"));
+    assert!(trace.contains("rtt=4 virtual ticks"));
+    let (status, trace) = run(&["lab-echo", "--port-disabled"]);
+    assert_eq!(status, Some(1));
+    assert!(trace.contains("DisabledPort"));
+    assert!(!trace.contains("EchoReply"));
+}

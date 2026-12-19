@@ -1627,6 +1627,7 @@ dependencies = [
 name = "netlab"
 version = "0.1.0"
 dependencies = [
+ "netlab-packet-core",
  "netlab-simulation-core",
 ]
 
@@ -1640,6 +1641,14 @@ dependencies = [
  "netlab-topology",
  "rfd",
  "wgpu",
+]
+
+[[package]]
+name = "netlab-packet-core"
+version = "0.1.0"
+dependencies = [
+ "netlab-simulation-core",
+ "netlab-topology",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 # CardBoard NetLab
 
-An offline network simulator in development by CardBoard Rockets. The current prototype includes a deterministic timer engine and a native topology editor. Packet protocols are not implemented yet.
+An offline network simulator in development by CardBoard Rockets. The current prototype includes a deterministic timer engine and a native topology editor. An offline packet-engine prototype runs an IPv4 echo lab through a simulated switch.
 
 ```sh
 cargo run --locked --offline -p netlab -- demo 42
@@ -8,6 +8,15 @@ sh scripts/verify-foundation.sh
 ```
 
 The demo prints its event trace and final counters. Repeating the same seed produces the same output. It does not open network sockets or change host networking. The current fixture uses the seed to offset virtual time; no packet protocols are implemented yet.
+
+The synthetic packet lab is standalone and does not change the open project:
+
+```sh
+cargo run --locked --offline -p netlab -- lab-echo
+cargo run --locked --offline -p netlab -- lab-echo --port-disabled
+```
+
+The first command traces ARP and ICMP. The second reports a disabled virtual port and exits unsuccessfully. Routing and general packet import are not included.
 
 Packet Tracer 8.2.2 integration remains experimental. A disposable topology created through Cisco's documented scripting interface saved and reopened natively. That is not standalone .pkt import/export support.
 

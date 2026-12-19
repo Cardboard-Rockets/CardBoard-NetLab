@@ -1,0 +1,615 @@
+//! Typed offline IPv4 echo through simulated copper links and learning switches.
+//! No host I/O. One bounded lab probe per run; deliberately no routing or wire codec.
+
+use netlab_simulation_core::{Applied, Command, DeviceId, Engine, EventId, Limits, Step, Tick};
+use netlab_topology::{Endpoint, Medium, NodeId, Profile, Project};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+    num::NonZeroUsize,
+};
+
+const FRAME_HOPS: u8 = 32;
+const MAX_PENDING: NonZeroUsize = NonZeroUsize::new(2048).unwrap();
+const MAX_STEPS: usize = 4096;
+const MAX_TRACE: usize = 8192;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Host {
+    pub port: Endpoint,
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    SyntheticTopology,
+    InvalidHost,
+    DuplicateHost,
+    UnknownSource,
+    InvalidDestination,
+    Scheduler,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Protocol {
+    ArpRequest,
+    ArpReply,
+    EchoRequest,
+    EchoReply,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Drop {
+    Disconnected,
+    DisabledPort,
+    OffSubnet,
+    HopBudget,
+    QueueBudget,
+    NoArpReply,
+    NoEchoReply,
+    UnsupportedDevice,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Sent {
+        from: Endpoint,
+        to: Endpoint,
+        protocol: Protocol,
+    },
+    Received {
+        at: Endpoint,
+        protocol: Protocol,
+    },
+    Learned {
+        at: Endpoint,
+    },
+    Dropped {
+        at: Endpoint,
+        reason: Drop,
+    },
+    Complete {
+        at: Endpoint,
+        rtt: Tick,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub time: Tick,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EchoReport {
+    pub rtt: Option<Tick>,
+    pub trace: Vec<Entry>,
+    pub trace_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Mac([u8; 6]);
+
+impl Mac {
+    const BROADCAST: Self = Self([255; 6]);
+
+    fn for_host(index: usize) -> Self {
+        let bytes = (index as u32).to_be_bytes();
+        Self([2, 0, bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    from: Mac,
+    to: Mac,
+    source: Ipv4Addr,
+    target: Ipv4Addr,
+    kind: Protocol,
+    remaining: u8,
+}
+
+impl Frame {
+    fn new(from: Mac, to: Mac, source: Ipv4Addr, target: Ipv4Addr, kind: Protocol) -> Self {
+        Self {
+            from,
+            to,
+            source,
+            target,
+            kind,
+            remaining: FRAME_HOPS,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HostState {
+    host: Host,
+    mac: Mac,
+}
+
+struct Lab<'a> {
+    project: &'a Project,
+    engine: Engine,
+    devices: BTreeMap<NodeId, DeviceId>,
+    neighbors: BTreeMap<Endpoint, Endpoint>,
+    hosts: BTreeMap<Endpoint, HostState>,
+    learned: BTreeMap<(NodeId, Mac), Endpoint>,
+    pending: BTreeMap<EventId, (Endpoint, Frame)>,
+    trace: Vec<Entry>,
+    trace_truncated: bool,
+    source: Endpoint,
+    destination: Ipv4Addr,
+    arp_completed: bool,
+    echo_sent_at: Option<Tick>,
+    rtt: Option<Tick>,
+}
+
+fn valid_address(address: Ipv4Addr) -> bool {
+    !address.is_unspecified()
+        && !address.is_broadcast()
+        && !address.is_multicast()
+        && !address.is_loopback()
+}
+
+fn same_network(a: Ipv4Addr, b: Ipv4Addr, prefix: u8) -> bool {
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    u32::from(a) & mask == u32::from(b) & mask
+}
+
+/// Runs a single local-subnet echo on a project snapshot. Only PC/server Copper
+/// ports and L2 switches participate. A failure is an observable trace result.
+pub fn run_echo(
+    project: &Project,
+    hosts: &[Host],
+    source: Endpoint,
+    destination: Ipv4Addr,
+) -> Result<EchoReport, Error> {
+    if hosts.len() > netlab_topology::MAX_NODES {
+        return Err(Error::InvalidHost);
+    }
+    let eligible = hosts
+        .iter()
+        .find(|host| host.port == source)
+        .ok_or(Error::UnknownSource)?;
+    if !valid_address(destination) || destination == eligible.address {
+        return Err(Error::InvalidDestination);
+    }
+    let mut engine = Engine::new(Limits {
+        queue: MAX_PENDING,
+        per_tick: MAX_PENDING,
+    });
+    let mut devices = BTreeMap::new();
+    for (node, _) in project.nodes() {
+        let Applied::Device(id) = engine
+            .apply(Command::AddDevice)
+            .map_err(|_| Error::Scheduler)?
+        else {
+            return Err(Error::Scheduler);
+        };
+        devices.insert(node, id);
+    }
+    let mut ports = BTreeMap::new();
+    let mut addresses = BTreeSet::new();
+    let mut ordered = hosts.to_vec();
+    ordered.sort_by_key(|host| host.port);
+    for (index, host) in ordered.into_iter().enumerate() {
+        let Some(node) = project.node(host.port.node) else {
+            return Err(Error::InvalidHost);
+        };
+        if !matches!(node.profile, Profile::Computer | Profile::Server)
+            || host.port.port != 0
+            || host.prefix > 32
+            || !valid_address(host.address)
+        {
+            return Err(Error::InvalidHost);
+        }
+        if !addresses.insert(host.address)
+            || ports
+                .insert(
+                    host.port,
+                    HostState {
+                        host,
+                        mac: Mac::for_host(index + 1),
+                    },
+                )
+                .is_some()
+        {
+            return Err(Error::DuplicateHost);
+        }
+    }
+    let mut neighbors = BTreeMap::new();
+    for (_, link) in project
+        .links()
+        .filter(|(_, link)| link.medium == Medium::Copper)
+    {
+        let [a, b] = link.ends;
+        neighbors.insert(a, b);
+        neighbors.insert(b, a);
+    }
+    let mut lab = Lab {
+        engine,
+        project,
+        devices,
+        neighbors,
+        hosts: ports,
+        learned: BTreeMap::new(),
+        pending: BTreeMap::new(),
+        trace: Vec::new(),
+        trace_truncated: false,
+        source,
+        destination,
+        arp_completed: false,
+        echo_sent_at: None,
+        rtt: None,
+    };
+    if same_network(eligible.address, destination, eligible.prefix) {
+        let mac = lab.hosts.get(&source).ok_or(Error::UnknownSource)?.mac;
+        lab.emit(
+            source,
+            Frame::new(
+                mac,
+                Mac::BROADCAST,
+                eligible.address,
+                destination,
+                Protocol::ArpRequest,
+            ),
+        );
+        let mut budget = MAX_STEPS;
+        while budget > 0 && lab.rtt.is_none() {
+            let Step::Event(timer) = lab.engine.step() else {
+                break;
+            };
+            budget -= 1;
+            if let Some((at, frame)) = lab.pending.remove(&timer.id) {
+                lab.receive(at, frame);
+            }
+        }
+        if lab.rtt.is_none() {
+            lab.drop(
+                source,
+                if budget == 0 {
+                    Drop::QueueBudget
+                } else if lab.arp_completed {
+                    Drop::NoEchoReply
+                } else {
+                    Drop::NoArpReply
+                },
+            );
+        }
+    } else {
+        lab.drop(source, Drop::OffSubnet);
+    }
+    Ok(EchoReport {
+        rtt: lab.rtt,
+        trace: lab.trace,
+        trace_truncated: lab.trace_truncated,
+    })
+}
+
+impl Lab<'_> {
+    fn log(&mut self, action: Action) {
+        if self.trace.len() < MAX_TRACE {
+            self.trace.push(Entry {
+                time: self.engine.snapshot().now,
+                action,
+            });
+        } else {
+            self.trace_truncated = true;
+        }
+    }
+
+    fn drop(&mut self, at: Endpoint, reason: Drop) {
+        self.log(Action::Dropped { at, reason });
+    }
+
+    fn emit(&mut self, from: Endpoint, mut frame: Frame) {
+        let Some(to) = self.neighbors.get(&from).copied() else {
+            self.drop(from, Drop::Disconnected);
+            return;
+        };
+        for end in [from, to] {
+            if self.project.enabled(end, false) != Some(true) {
+                self.drop(end, Drop::DisabledPort);
+                return;
+            }
+        }
+        if frame.remaining == 0 {
+            self.drop(from, Drop::HopBudget);
+            return;
+        }
+        frame.remaining -= 1;
+        let Some(target) = self.devices.get(&to.node).copied() else {
+            self.drop(to, Drop::UnsupportedDevice);
+            return;
+        };
+        match self.engine.apply(Command::Schedule {
+            target,
+            delay: Tick(1),
+            tag: 0,
+        }) {
+            Ok(Applied::Timer(id)) => {
+                self.pending.insert(id, (to, frame));
+                self.log(Action::Sent {
+                    from,
+                    to,
+                    protocol: frame.kind,
+                });
+            }
+            _ => self.drop(from, Drop::QueueBudget),
+        }
+    }
+
+    fn receive(&mut self, at: Endpoint, frame: Frame) {
+        self.log(Action::Received {
+            at,
+            protocol: frame.kind,
+        });
+        match self.project.node(at.node).map(|node| node.profile) {
+            Some(Profile::Switch) => self.switch(at, frame),
+            Some(Profile::Computer | Profile::Server) => {
+                if let Some(host) = self.hosts.get(&at).cloned() {
+                    self.host(at, host, frame);
+                }
+            }
+            _ => self.drop(at, Drop::UnsupportedDevice),
+        }
+    }
+
+    fn switch(&mut self, at: Endpoint, frame: Frame) {
+        if self.learned.insert((at.node, frame.from), at) != Some(at) {
+            self.log(Action::Learned { at });
+        }
+        if let Some(port) = self.learned.get(&(at.node, frame.to)).copied() {
+            if port != at {
+                self.emit(port, frame);
+            }
+            return;
+        }
+        for (port, &medium) in Profile::Switch.ports().iter().enumerate() {
+            let port = Endpoint {
+                node: at.node,
+                port: port as u16,
+            };
+            if port != at && medium == Medium::Copper && self.neighbors.contains_key(&port) {
+                self.emit(port, frame);
+            }
+        }
+    }
+
+    fn host(&mut self, at: Endpoint, record: HostState, frame: Frame) {
+        let address = record.host.address;
+        if frame.target != address || (frame.to != record.mac && frame.to != Mac::BROADCAST) {
+            return;
+        }
+        match frame.kind {
+            Protocol::ArpRequest => self.emit(
+                at,
+                Frame::new(
+                    record.mac,
+                    frame.from,
+                    address,
+                    frame.source,
+                    Protocol::ArpReply,
+                ),
+            ),
+            Protocol::ArpReply
+                if at == self.source && frame.source == self.destination && !self.arp_completed =>
+            {
+                self.arp_completed = true;
+                self.echo_sent_at = Some(self.engine.snapshot().now);
+                self.emit(
+                    at,
+                    Frame::new(
+                        record.mac,
+                        frame.from,
+                        address,
+                        frame.source,
+                        Protocol::EchoRequest,
+                    ),
+                );
+            }
+            Protocol::EchoRequest if same_network(address, frame.source, record.host.prefix) => {
+                self.emit(
+                    at,
+                    Frame::new(
+                        record.mac,
+                        frame.from,
+                        address,
+                        frame.source,
+                        Protocol::EchoReply,
+                    ),
+                );
+            }
+            Protocol::EchoReply if at == self.source && frame.source == self.destination => {
+                if let Some(sent) = self.echo_sent_at {
+                    let rtt = Tick(self.engine.snapshot().now.0 - sent.0);
+                    self.rtt = Some(rtt);
+                    self.log(Action::Complete { at, rtt });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Lab fixture for exercising the real pipeline, not the user's saved project.
+pub fn training_echo(disable_destination: bool) -> Result<EchoReport, Error> {
+    let (mut project, hosts) = training_topology()?;
+    if disable_destination {
+        project
+            .set_running_port(hosts[1].port, false)
+            .map_err(|_| Error::SyntheticTopology)?;
+    }
+    run_echo(&project, &hosts, hosts[0].port, hosts[1].address)
+}
+
+fn training_topology() -> Result<(Project, [Host; 2]), Error> {
+    use netlab_topology::{Applied as Edit, Command as Change, Position};
+    let mut project = Project::default();
+    let mut node = |profile, name: &str, x| {
+        let Edit::NodeAdded(id) = project
+            .apply(Change::Add {
+                profile,
+                name: name.into(),
+                position: Position { x, y: 0 },
+            })
+            .map_err(|_| Error::SyntheticTopology)?
+        else {
+            return Err(Error::SyntheticTopology);
+        };
+        Ok(id)
+    };
+    let a = node(Profile::Computer, "PC A", 0)?;
+    let switch = node(Profile::Switch, "Switch", 160)?;
+    let b = node(Profile::Computer, "PC B", 320)?;
+    let (a, b) = (Endpoint { node: a, port: 0 }, Endpoint { node: b, port: 0 });
+    for (a, port) in [(a, 0), (b, 1)] {
+        project
+            .apply(Change::Connect {
+                a,
+                b: Endpoint { node: switch, port },
+                cable: None,
+            })
+            .map_err(|_| Error::SyntheticTopology)?;
+    }
+    Ok((
+        project,
+        [
+            Host {
+                port: a,
+                address: Ipv4Addr::new(192, 0, 2, 10),
+                prefix: 24,
+            },
+            Host {
+                port: b,
+                address: Ipv4Addr::new(192, 0, 2, 20),
+                prefix: 24,
+            },
+        ],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_passes_through_all_four_protocols_and_learns_switch_ports() {
+        let report = training_echo(false).unwrap();
+        assert_eq!(report, training_echo(false).unwrap());
+        assert_eq!(report.rtt, Some(Tick(4)));
+        assert!(!report.trace_truncated);
+        let sent: Vec<_> = report
+            .trace
+            .iter()
+            .filter_map(|entry| match entry.action {
+                Action::Sent { protocol, .. } => Some(protocol),
+                _ => None,
+            })
+            .collect();
+        use Protocol::*;
+        assert_eq!(
+            sent,
+            [
+                ArpRequest,
+                ArpRequest,
+                ArpReply,
+                ArpReply,
+                EchoRequest,
+                EchoRequest,
+                EchoReply,
+                EchoReply
+            ]
+        );
+        assert_eq!(
+            report
+                .trace
+                .iter()
+                .filter(|entry| matches!(entry.action, Action::Learned { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn disabled_and_disconnected_links_do_not_yield_echo_reply() {
+        let blocked = training_echo(true).unwrap();
+        assert_eq!(blocked.rtt, None);
+        assert!(blocked.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::DisabledPort,
+                ..
+            }
+        )));
+        let (mut project, hosts) = training_topology().unwrap();
+        let link = project
+            .links()
+            .find(|(_, cable)| cable.ends.contains(&hosts[0].port))
+            .unwrap()
+            .0;
+        project
+            .apply(netlab_topology::Command::Disconnect(link))
+            .unwrap();
+        let report = run_echo(&project, &hosts, hosts[0].port, hosts[1].address).unwrap();
+        assert_eq!(report.rtt, None);
+        assert!(report.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::Disconnected,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn wrong_subnet_and_missing_arp_are_distinct() {
+        let (project, hosts) = training_topology().unwrap();
+        let source = hosts[0].port;
+        let off = run_echo(&project, &hosts, source, Ipv4Addr::new(198, 51, 100, 4)).unwrap();
+        assert_eq!(
+            off.trace,
+            [Entry {
+                time: Tick(0),
+                action: Action::Dropped {
+                    at: source,
+                    reason: Drop::OffSubnet
+                }
+            }]
+        );
+        let unresolved = run_echo(&project, &hosts, source, Ipv4Addr::new(192, 0, 2, 99)).unwrap();
+        assert_eq!(unresolved.rtt, None);
+        assert!(unresolved.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::NoArpReply,
+                ..
+            }
+        )));
+        assert!(!unresolved.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Sent {
+                protocol: Protocol::EchoRequest,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn duplicate_or_invalid_host_config_is_rejected_before_delivery() {
+        let (project, mut hosts) = training_topology().unwrap();
+        let destination = hosts[1].address;
+        hosts[1].address = hosts[0].address;
+        assert_eq!(
+            run_echo(&project, &hosts, hosts[0].port, destination),
+            Err(Error::DuplicateHost)
+        );
+        hosts[1].prefix = 33;
+        assert_eq!(
+            run_echo(&project, &hosts, hosts[0].port, destination),
+            Err(Error::InvalidHost)
+        );
+    }
+}
