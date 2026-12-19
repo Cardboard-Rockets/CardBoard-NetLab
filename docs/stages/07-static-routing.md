@@ -70,3 +70,12 @@ matches the exact next hop; a mistyped hop does not remove another route.
 `show ip route` displays connected operational networks and marks unresolved
 static entries with `S!`. These settings participate in running/startup copy,
 reload and transactional device configuration previews.
+
+## Desktop controls checkpoint
+
+The computer/server IPv4 form exposes the optional static gateway, and the router
+inspector has a scrollable IPv4 route editor. CIDR must be canonical, and entries
+without an operational next hop remain visible with an unresolved marker.
+The computer's Command Prompt supports `tracert <IPv4>` (not a system
+command). The trace uses this workspace's configured addresses or active DHCP
+leases and prints a star for a hop without a reply.

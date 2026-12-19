@@ -1,5 +1,6 @@
 mod pc;
 mod recovery;
+mod route_ui;
 mod services;
 mod web;
 
@@ -96,6 +97,7 @@ enum Text {
     EchoDrops,
     EchoDuplicate,
     HostAddress,
+    HostGateway,
     DeviceTerminal,
     TerminalOffline,
     TerminalInput,
@@ -343,6 +345,10 @@ impl Locale {
             ConfigInvalid => (
                 "Enter a valid value or leave it empty to clear.",
                 "Введите допустимое значение или очистите поле.",
+            ),
+            HostGateway => (
+                "Default gateway (optional)",
+                "Основной шлюз (необязательно)",
             ),
             HostAddress => (
                 "IPv4 / prefix (empty to clear)",
@@ -1239,7 +1245,8 @@ struct Desktop {
     pdu_session: Option<netlab_packet_core::EchoSession>,
     pdu_playback: Option<(Instant, Tick)>,
     serial_result: Option<SerialResult>,
-    ipv4_edit: Option<(NodeId, ConfigDraft)>,
+    ipv4_edit: Option<(NodeId, ConfigDraft, ConfigDraft)>,
+    route_draft: route_ui::Draft,
     echo_destination: String,
     echo_invalid_destination: bool,
     echo_size: String,
@@ -1285,6 +1292,7 @@ impl Desktop {
             pdu_playback: None,
             serial_result: None,
             ipv4_edit: None,
+            route_draft: Default::default(),
             echo_destination: String::new(),
             echo_invalid_destination: false,
             echo_size: "32".into(),
@@ -1917,13 +1925,29 @@ impl Desktop {
                             }
                         }
                         if matches!(profile, Profile::Computer | Profile::Server) {
-                            if !self.ipv4_edit.as_ref().is_some_and(|(node, _)| *node == id) {
-                                self.ipv4_edit = Some((id, ConfigDraft::default()));
+                            if !self
+                                .ipv4_edit
+                                .as_ref()
+                                .is_some_and(|(node, ..)| *node == id)
+                            {
+                                self.ipv4_edit =
+                                    Some((id, ConfigDraft::default(), ConfigDraft::default()));
                             }
-                            if let Some((_, draft)) = &mut self.ipv4_edit {
+                            if let Some((_, draft, gateway)) = &mut self.ipv4_edit {
                                 ui.separator();
-                                pc::show_ip_config(ui, &mut self.workspace, id, draft, self.locale);
+                                pc::show_ip_config(
+                                    ui,
+                                    &mut self.workspace,
+                                    id,
+                                    draft,
+                                    gateway,
+                                    self.locale,
+                                );
                             }
+                        }
+                        if profile == Profile::Router {
+                            self.route_draft
+                                .show(ui, &mut self.workspace, id, self.locale);
                         }
                         ui.collapsing(tr(Text::Config), |ui| {
                             if matches!(profile, Profile::Router | Profile::Switch) {
@@ -2220,6 +2244,7 @@ impl Desktop {
             self.recovery.adopt(&ws.topology);
         }
         self.workspace = ws;
+        self.route_draft = Default::default();
         self.serial_result = None;
         self.ipv4_edit = None;
         self.lab_report = None;

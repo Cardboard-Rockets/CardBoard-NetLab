@@ -267,15 +267,33 @@ pub fn project_trace_route(
     destination: Ipv4Addr,
     max_hops: NonZeroU16,
 ) -> Result<Vec<TraceHop>, Error> {
-    let hosts = project_hosts(project);
+    trace_route(
+        project,
+        &project_hosts(project),
+        host_port(source),
+        destination,
+        max_hops,
+        &BTreeMap::new(),
+    )
+}
+
+pub(super) fn trace_route(
+    project: &Project,
+    hosts: &[Host],
+    source: Endpoint,
+    destination: Ipv4Addr,
+    max_hops: NonZeroU16,
+    gateways: &BTreeMap<Endpoint, Ipv4Addr>,
+) -> Result<Vec<TraceHop>, Error> {
     let mut result = Vec::new();
     for ttl in 1..=max_hops.get().min(30) as u8 {
-        let mut lab = start_probe(
+        let mut lab = start_probe_with_gateways(
             Cow::Borrowed(project),
-            &hosts,
-            host_port(source),
+            hosts,
+            source,
             destination,
             Probe::Echo(32),
+            gateways.clone(),
         )?;
         lab.echo_ttl = ttl; // No Echo is sent before initial ARP resolution.
         while lab.step() {}

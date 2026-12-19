@@ -191,6 +191,7 @@ enum ServerTab {
 #[derive(Default)]
 pub(crate) struct ServerDesktop {
     ipv4: ConfigDraft,
+    gateway: ConfigDraft,
     source: Option<DhcpPool>,
     start: String,
     prefix: String,
@@ -226,7 +227,7 @@ impl ServerDesktop {
         ui.horizontal(|ui| {
             ui.label(tr("Server IPv4", "IPv4 сервера"));
         });
-        crate::pc::show_ip_config(ui, workspace, id, &mut self.ipv4, locale);
+        crate::pc::show_ip_config(ui, workspace, id, &mut self.ipv4, &mut self.gateway, locale);
         ui.separator();
         let mut close = false;
         ui.horizontal_wrapped(|ui| {

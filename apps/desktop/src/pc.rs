@@ -15,6 +15,7 @@ pub(crate) struct ComputerDesktop {
     console: Option<ConsoleSession>,
     console_revision: u64,
     ipv4: ConfigDraft,
+    gateway: ConfigDraft,
     input: String,
     history: VecDeque<String>,
     last_probe: Option<ProbeSnapshot>,
@@ -96,6 +97,7 @@ pub(crate) fn show_ip_config(
     workspace: &mut Workspace,
     id: NodeId,
     draft: &mut ConfigDraft,
+    gateway: &mut ConfigDraft,
     locale: Locale,
 ) {
     draft.update(format_ipv4(workspace.topology.host_ipv4(id, false)));
@@ -125,6 +127,34 @@ pub(crate) fn show_ip_config(
     }
     if draft.invalid {
         ui.colored_label(ui.visuals().error_fg_color, locale.get(Text::HostInvalid));
+    }
+    let topology = &workspace.topology;
+    gateway.update(
+        topology
+            .host_gateway(id, false)
+            .map(|ip| ip.to_string())
+            .unwrap_or_default(),
+    );
+    if !topology.dhcp_client(id, false) && gateway.show(ui, locale, Text::HostGateway, 15) {
+        let input = gateway.input.trim();
+        let value = if input.is_empty() {
+            Ok(None)
+        } else {
+            input.parse::<Ipv4Addr>().map(Some)
+        };
+        let previous = workspace.topology.clone();
+        gateway.invalid = value
+            .map_err(|_| ())
+            .and_then(|value| {
+                workspace
+                    .topology
+                    .set_running_host_gateway(id, value)
+                    .map_err(|_| ())
+            })
+            .is_err();
+        if !gateway.invalid {
+            workspace.record_if_changed(previous);
+        }
     }
 }
 
@@ -275,7 +305,7 @@ impl ComputerDesktop {
                     "Сначала настройте все ПК. Изменения проекта сбрасывают активные аренды.",
                 ));
             } else {
-                show_ip_config(ui, workspace, id, &mut self.ipv4, locale);
+                show_ip_config(ui, workspace, id, &mut self.ipv4, &mut self.gateway, locale);
             }
             if let Some(state) = workspace
                 .topology
@@ -369,7 +399,7 @@ impl ComputerDesktop {
         let args: Vec<_> = lower.split_ascii_whitespace().collect();
         match args.as_slice() {
             ["help"] => one(
-                "ipconfig · ipconfig /all · ipconfig /renew · ipconfig /release · ping <IPv4|hostname> · arp -a · nslookup <hostname>",
+                "ipconfig · ipconfig /all · ipconfig /renew · ipconfig /release · ping <IPv4|hostname> · tracert <IPv4> · arp -a · nslookup <hostname>",
             ),
             ["ipconfig", mode @ ("/renew" | "/release")] => {
                 if !project.dhcp_client(id, false) {
@@ -422,6 +452,45 @@ impl ComputerDesktop {
                     }
                 }
                 lines
+            }
+            ["tracert", target] => {
+                let Ok(target) = target.parse::<Ipv4Addr>() else {
+                    return one(tr("Invalid IPv4 address.", "Некорректный IPv4-адрес."));
+                };
+                let limit = std::num::NonZeroU16::new(30).unwrap();
+                let result = if let Some((revision, runtime)) = &workspace.dhcp
+                    && *revision == workspace.revision
+                {
+                    runtime.trace_route(Endpoint { node: id, port: 0 }, target, limit)
+                } else {
+                    netlab_packet_core::project_trace_route(project, id, target, limit)
+                };
+                match result {
+                    Ok(hops) => {
+                        use netlab_packet_core::TraceOutcome;
+                        hops.into_iter()
+                            .map(|hop| {
+                                let ttl = hop.ttl;
+                                match hop.outcome {
+                                    TraceOutcome::ExpiredAt(ip) => format!("{ttl:>2}  {ip}"),
+                                    TraceOutcome::Reached { address, rtt } => format!(
+                                        "{ttl:>2}  {address}  {}: {} t",
+                                        tr("destination", "назначение"),
+                                        rtt.0
+                                    ),
+                                    TraceOutcome::NoResponse => format!("{ttl:>2}  *"),
+                                }
+                            })
+                            .collect()
+                    }
+                    Err(error) => vec![format!(
+                        "{}: {error:?}",
+                        tr(
+                            "Virtual trace unavailable",
+                            "Виртуальная трассировка недоступна"
+                        )
+                    )],
+                }
             }
             ["ping", target] => {
                 use netlab_packet_core::dns::{Error, Name, Outcome};

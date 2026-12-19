@@ -920,11 +920,7 @@ impl<'a> DhcpSession<'a> {
     /// Ping with virtual leases from this runtime and the snapshot's ordinary
     /// configured host addresses. Does not read the host routing table.
     pub fn echo(&self, client: Endpoint, destination: Ipv4Addr) -> Result<EchoReport, Error> {
-        let gateways = self
-            .acknowledged
-            .iter()
-            .filter_map(|(&port, lease)| Some((port, lease.address.router?)))
-            .collect();
+        let gateways = self.lease_gateways();
         start_probe_with_gateways(
             Cow::Borrowed(self.project.as_ref()),
             &self.leased_hosts(),
@@ -934,6 +930,30 @@ impl<'a> DhcpSession<'a> {
             gateways,
         )
         .map(|lab| finish_probe(lab).echo)
+    }
+
+    fn lease_gateways(&self) -> BTreeMap<Endpoint, Ipv4Addr> {
+        self.acknowledged
+            .iter()
+            .filter_map(|(&port, lease)| Some((port, lease.address.router?)))
+            .collect()
+    }
+
+    /// Virtual ICMP trace using this session's active client addresses/gateways.
+    pub fn trace_route(
+        &self,
+        client: Endpoint,
+        target: Ipv4Addr,
+        max_hops: NonZeroU16,
+    ) -> Result<Vec<TraceHop>, Error> {
+        routing::trace_route(
+            self.project.as_ref(),
+            &self.leased_hosts(),
+            client,
+            target,
+            max_hops,
+            &self.lease_gateways(),
+        )
     }
 
     /// Use the DNS server actually delivered to this client in its ACK.
