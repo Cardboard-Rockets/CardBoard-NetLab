@@ -107,3 +107,15 @@ host network access. [RFC 768](https://www.rfc-editor.org/rfc/rfc768).
 Full workspace gate: 45 tests, release build and 201 dependency licenses
 reviewed. UDP has no desktop controls yet; its native UI check is not applicable
 to this backend increment. The full TEST-TCP-01 and Stage 04 remain open.
+
+Ninth checkpoint (REQ-32 / partial TEST-SIM-01): Ping Lab opens on Simple PDU
+with named device/IPv4 pickers. Manual address and isolated training examples
+remain available in their own tabs. The Event List shows the captured time,
+protocol, direction, port IDs and reason; Next/Previous walk the captured
+events and Show All restores the list. This is inspection of a completed
+probe, not live stepping of a persistent packet engine or a full header viewer.
+Mac native: two disposable PCs configured/wired in the app, source/destination
+chosen in the menu, 2-tick Echo RTT, nine events from ARP through ICMP completion,
+forward/back and restored full list. With the link disconnected, the new run
+reported Disconnected and NoArpReply; the disposable project was discarded.
+Full workspace gate: 45 tests; release and dev app built.

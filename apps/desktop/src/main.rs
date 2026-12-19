@@ -52,6 +52,19 @@ enum Locale {
 #[derive(Clone, Copy)]
 enum Text {
     EchoLab,
+    SimplePdu,
+    PduManual,
+    PduExamples,
+    PduSource,
+    PduDestination,
+    PduSelect,
+    PduNeedHosts,
+    PduSend,
+    PduEventList,
+    PduPrevious,
+    PduNext,
+    PduAll,
+    PduSnapshot,
     EchoProject,
     EchoSelectSource,
     EchoTarget,
@@ -183,6 +196,25 @@ impl Locale {
         use Text::*;
         let (en, ru) = match key {
             EchoLab => ("Ping lab", "Лаборатория ping"),
+            SimplePdu => ("Simple PDU", "Простой PDU"),
+            PduManual => ("By address", "По IP-адресу"),
+            PduExamples => ("Examples", "Примеры"),
+            PduSource => ("Source device", "Устройство-отправитель"),
+            PduDestination => ("Destination device", "Устройство-получатель"),
+            PduSelect => ("Choose a device", "Выберите устройство"),
+            PduNeedHosts => (
+                "Add IPv4 addresses to at least two PCs or servers.",
+                "Настройте IPv4 хотя бы на двух ПК или серверах.",
+            ),
+            PduSend => ("Send ICMP Echo", "Отправить ICMP Echo"),
+            PduEventList => ("Event list", "Список событий"),
+            PduPrevious => ("Previous event", "Предыдущее событие"),
+            PduNext => ("Next event", "Следующее событие"),
+            PduAll => ("Show all events", "Показать все события"),
+            PduSnapshot => (
+                "Recorded run · 1 tick = 100 µs",
+                "Запись запуска · 1 такт = 100 мкс",
+            ),
             EchoProject => ("Ping from selected device", "Ping с выбранного устройства"),
             EchoSelectSource => (
                 "Select a PC or server with an IPv4 address on the canvas.",
@@ -672,6 +704,14 @@ type SerialResult = (
     Result<netlab_packet_core::serial::Transfer, netlab_packet_core::serial::Error>,
 );
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PingMode {
+    #[default]
+    Simple,
+    Address,
+    Example,
+}
+
 struct Desktop {
     workspace: Workspace,
     locale: Locale,
@@ -684,6 +724,10 @@ struct Desktop {
     selected_cable: Option<LinkId>,
     rename: Option<(NodeId, String)>,
     lab_open: bool,
+    ping_mode: PingMode,
+    pdu_source: Option<NodeId>,
+    pdu_target: Option<NodeId>,
+    pdu_event: Option<usize>,
     serial_result: Option<SerialResult>,
     ipv4_edit: Option<(NodeId, String, bool)>,
     echo_destination: String,
@@ -716,6 +760,10 @@ impl Desktop {
             selected_cable: None,
             rename: None,
             lab_open: false,
+            ping_mode: PingMode::default(),
+            pdu_source: None,
+            pdu_target: None,
+            pdu_event: None,
             serial_result: None,
             ipv4_edit: None,
             echo_destination: String::new(),
@@ -794,63 +842,150 @@ impl Desktop {
             .collapsible(false)
             .default_width(510.0)
             .show(ctx, |ui| {
-                if let Some((source, ip)) = self.workspace.selected.and_then(|id| {
-                    self.workspace
-                        .topology
-                        .host_ipv4(id, false)
-                        .map(|ip| (id, ip))
-                }) {
-                    if let Some(node) = self.workspace.topology.node(source) {
-                        ui.label(format!("{} · {}", node.name, ip.address()));
+                let previous_mode = self.ping_mode;
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, key) in [
+                        (PingMode::Simple, Text::SimplePdu),
+                        (PingMode::Address, Text::PduManual),
+                        (PingMode::Example, Text::PduExamples),
+                    ] {
+                        ui.selectable_value(&mut self.ping_mode, mode, tr(key));
                     }
-                    ui.label(tr(Text::EchoTarget));
-                    if ui
-                        .text_edit_singleline(&mut self.echo_destination)
-                        .changed()
-                    {
-                        self.echo_invalid_destination = false;
-                    }
-                    ui.label(tr(Text::EchoSize));
-                    if ui.text_edit_singleline(&mut self.echo_size).changed() {
-                        self.echo_invalid_size = false;
-                    }
-                    if ui.button(tr(Text::EchoProject)).clicked() {
-                        let target = self.echo_destination.trim().parse();
-                        let size = self.echo_size.trim().parse::<u16>();
-                        self.echo_invalid_destination = target.is_err();
-                        self.echo_invalid_size = size.is_err();
-                        self.lab_report = match (target, size) {
-                            (Ok(target), Ok(size)) => {
-                                Some(netlab_packet_core::project_echo_with_size(
-                                    &self.workspace.topology,
-                                    source,
-                                    target,
-                                    usize::from(size),
-                                ))
-                            }
-                            _ => None,
-                        };
-                    }
-                    if self.echo_invalid_destination {
-                        ui.colored_label(ui.visuals().error_fg_color, tr(Text::EchoInvalidTarget));
-                    }
-                    if self.echo_invalid_size {
-                        ui.colored_label(ui.visuals().error_fg_color, tr(Text::EchoInvalidSize));
-                    }
-                } else {
-                    ui.label(tr(Text::EchoSelectSource));
+                });
+                if previous_mode != self.ping_mode {
+                    self.lab_report = None;
+                    self.pdu_event = None;
                 }
                 ui.separator();
-                ui.label(tr(Text::EchoIntro));
-                if ui.button(tr(Text::EchoReady)).clicked() {
-                    self.echo_invalid_destination = false;
-                    self.echo_invalid_size = false;
-                    self.lab_report = Some(netlab_packet_core::training_echo(false));
-                }
-                if ui.button(tr(Text::EchoBlocked)).clicked() {
-                    self.echo_invalid_destination = false;
-                    self.echo_invalid_size = false;
-                    self.lab_report = Some(netlab_packet_core::training_echo(true));
+                match self.ping_mode {
+                    PingMode::Simple => {
+                        let topology = &self.workspace.topology;
+                        let devices: Vec<_> = topology
+                            .nodes()
+                            .filter_map(|(id, node)| {
+                                let ip = topology.host_ipv4(id, false)?.address();
+                                Some((id, node.name.as_str(), ip))
+                            })
+                            .collect();
+                        if devices.len() < 2 {
+                            ui.label(tr(Text::PduNeedHosts));
+                        }
+                        let previous_pair = (self.pdu_source, self.pdu_target);
+                        if !devices.iter().any(|&(id, ..)| Some(id) == self.pdu_source) {
+                            self.pdu_source = self
+                                .workspace
+                                .selected
+                                .filter(|selected| devices.iter().any(|&(id, ..)| id == *selected));
+                        }
+                        pick_pdu_device(
+                            ui,
+                            tr(Text::PduSource),
+                            tr(Text::PduSelect),
+                            &devices,
+                            &mut self.pdu_source,
+                            None,
+                        );
+                        if self.pdu_target == self.pdu_source
+                            || !devices.iter().any(|&(id, ..)| Some(id) == self.pdu_target)
+                        {
+                            self.pdu_target = None;
+                        }
+                        pick_pdu_device(
+                            ui,
+                            tr(Text::PduDestination),
+                            tr(Text::PduSelect),
+                            &devices,
+                            &mut self.pdu_target,
+                            self.pdu_source,
+                        );
+                        if previous_pair != (self.pdu_source, self.pdu_target) {
+                            self.lab_report = None;
+                            self.pdu_event = None;
+                        }
+                        let pair =
+                            self.pdu_source
+                                .zip(self.pdu_target)
+                                .and_then(|(source, target)| {
+                                    Some((source, topology.host_ipv4(target, false)?.address()))
+                                });
+                        let send =
+                            ui.add_enabled(pair.is_some(), egui::Button::new(tr(Text::PduSend)));
+                        if let Some((source, ip)) = pair.filter(|_| send.clicked()) {
+                            self.pdu_event = None;
+                            self.lab_report =
+                                Some(netlab_packet_core::project_echo(topology, source, ip));
+                        }
+                    }
+                    PingMode::Address => {
+                        if let Some((source, ip)) = self.workspace.selected.and_then(|id| {
+                            self.workspace
+                                .topology
+                                .host_ipv4(id, false)
+                                .map(|ip| (id, ip))
+                        }) {
+                            if let Some(node) = self.workspace.topology.node(source) {
+                                ui.label(format!("{} · {}", node.name, ip.address()));
+                            }
+                            ui.label(tr(Text::EchoTarget));
+                            if ui
+                                .text_edit_singleline(&mut self.echo_destination)
+                                .changed()
+                            {
+                                self.echo_invalid_destination = false;
+                            }
+                            ui.label(tr(Text::EchoSize));
+                            if ui.text_edit_singleline(&mut self.echo_size).changed() {
+                                self.echo_invalid_size = false;
+                            }
+                            if ui.button(tr(Text::EchoProject)).clicked() {
+                                let target = self.echo_destination.trim().parse();
+                                let size = self.echo_size.trim().parse::<u16>();
+                                self.echo_invalid_destination = target.is_err();
+                                self.echo_invalid_size = size.is_err();
+                                self.pdu_event = None;
+                                self.lab_report = match (target, size) {
+                                    (Ok(target), Ok(size)) => {
+                                        Some(netlab_packet_core::project_echo_with_size(
+                                            &self.workspace.topology,
+                                            source,
+                                            target,
+                                            usize::from(size),
+                                        ))
+                                    }
+                                    _ => None,
+                                };
+                            }
+                            if self.echo_invalid_destination {
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    tr(Text::EchoInvalidTarget),
+                                );
+                            }
+                            if self.echo_invalid_size {
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    tr(Text::EchoInvalidSize),
+                                );
+                            }
+                        } else {
+                            ui.label(tr(Text::EchoSelectSource));
+                        }
+                    }
+                    PingMode::Example => {
+                        ui.label(tr(Text::EchoIntro));
+                        if ui.button(tr(Text::EchoReady)).clicked() {
+                            self.echo_invalid_destination = false;
+                            self.echo_invalid_size = false;
+                            self.pdu_event = None;
+                            self.lab_report = Some(netlab_packet_core::training_echo(false));
+                        }
+                        if ui.button(tr(Text::EchoBlocked)).clicked() {
+                            self.echo_invalid_destination = false;
+                            self.echo_invalid_size = false;
+                            self.pdu_event = None;
+                            self.lab_report = Some(netlab_packet_core::training_echo(true));
+                        }
+                    }
                 }
                 ui.separator();
                 match &self.lab_report {
@@ -910,13 +1045,62 @@ impl Desktop {
                                     });
                             });
                         }
-                        egui::ScrollArea::vertical()
-                            .max_height(280.0)
-                            .show(ui, |ui| {
-                                for entry in &report.trace {
-                                    ui.monospace(lab_trace(self.locale, entry));
-                                }
-                            });
+                        ui.heading(tr(Text::PduEventList));
+                        ui.small(tr(Text::PduSnapshot));
+                        let total = report.trace.len();
+                        ui.horizontal_wrapped(|ui| {
+                            let prev = self.pdu_event.and_then(|index| index.checked_sub(1));
+                            let next = match self.pdu_event {
+                                None => (total > 0).then_some(0),
+                                Some(index) => (index + 1 < total).then_some(index + 1),
+                            };
+                            if ui
+                                .add_enabled(
+                                    prev.is_some(),
+                                    egui::Button::new(tr(Text::PduPrevious)),
+                                )
+                                .clicked()
+                            {
+                                self.pdu_event = prev;
+                            }
+                            if ui
+                                .add_enabled(next.is_some(), egui::Button::new(tr(Text::PduNext)))
+                                .clicked()
+                            {
+                                self.pdu_event = next;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.pdu_event.is_some(),
+                                    egui::Button::new(tr(Text::PduAll)),
+                                )
+                                .clicked()
+                            {
+                                self.pdu_event = None;
+                            }
+                            if let Some(index) = self.pdu_event {
+                                ui.monospace(format!("{}/{}", index + 1, total));
+                            }
+                        });
+                        if let Some(entry) =
+                            self.pdu_event.and_then(|index| report.trace.get(index))
+                        {
+                            ui.monospace(lab_trace(self.locale, entry));
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("pdu-events")
+                                .max_height(280.0)
+                                .show_rows(
+                                    ui,
+                                    ui.text_style_height(&egui::TextStyle::Monospace),
+                                    total,
+                                    |ui, rows| {
+                                        for entry in &report.trace[rows] {
+                                            ui.monospace(lab_trace(self.locale, entry));
+                                        }
+                                    },
+                                );
+                        }
                     }
                 }
             });
@@ -1332,6 +1516,9 @@ impl Desktop {
         self.serial_result = None;
         self.ipv4_edit = None;
         self.lab_report = None;
+        self.pdu_source = None;
+        self.pdu_target = None;
+        self.pdu_event = None;
         self.echo_destination.clear();
         self.echo_size = "32".into();
         self.echo_invalid_size = false;
@@ -1817,6 +2004,34 @@ fn parse_ipv4(input: &str) -> Result<Option<netlab_topology::HostIpv4>, ()> {
     )
     .map(Some)
     .map_err(|_| ())
+}
+
+fn pick_pdu_device(
+    ui: &mut egui::Ui,
+    label: &str,
+    placeholder: &str,
+    devices: &[(NodeId, &str, std::net::Ipv4Addr)],
+    selected: &mut Option<NodeId>,
+    exclude: Option<NodeId>,
+) {
+    let choice = devices
+        .iter()
+        .find(|&&(id, ..)| Some(id) == *selected)
+        .map_or_else(
+            || placeholder.to_owned(),
+            |&(_, name, ip)| format!("{name} · {ip}"),
+        );
+    ui.label(label);
+    egui::ComboBox::from_id_salt(("pdu-device", exclude.is_some(), label))
+        .selected_text(choice)
+        .width(230.0)
+        .show_ui(ui, |ui| {
+            for &(id, name, ip) in devices {
+                if Some(id) != exclude {
+                    ui.selectable_value(selected, Some(id), format!("{name} · {ip}"));
+                }
+            }
+        });
 }
 
 fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
