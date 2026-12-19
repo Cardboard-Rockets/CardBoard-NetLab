@@ -4,6 +4,7 @@
 pub mod dhcp;
 pub mod dns;
 pub mod serial;
+pub mod tcp;
 mod wire;
 
 use netlab_simulation_core::{
@@ -29,6 +30,9 @@ const MAC_LIFETIME: Tick = Tick(300);
 const ARP_LIFETIME: Tick = Tick(600);
 const DELIVER_FRAME: u32 = 0;
 const RESOLVE_NEIGHBOR: u32 = 1;
+const TCP_TIMER: u32 = 2;
+const TCP_RETRY: Tick = Tick(2_000);
+const TCP_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Host {
@@ -131,6 +135,9 @@ pub enum Drop {
     NoUdpDelivery,
     NoDhcpDelivery,
     DhcpExhausted,
+    TcpRefused,
+    TcpTimeout,
+    UnexpectedTcp,
 }
 
 /// The exact Ethernet, ARP or fixed IPv4+transport headers from one observed
@@ -209,6 +216,15 @@ pub enum Action {
         at: Endpoint,
         attempt: u8,
     },
+    TcpRetry {
+        at: Endpoint,
+        attempt: u8,
+    },
+    TcpAccepted {
+        at: Endpoint,
+        header: TcpHeader,
+        bytes: usize,
+    },
     Complete {
         at: Endpoint,
         rtt: Tick,
@@ -286,6 +302,7 @@ enum Probe<'a> {
         transaction: u32,
     },
     DhcpExchange,
+    Tcp(tcp::Flow<'a>),
     Udp {
         send: UdpSend<'a>,
         bindings: BTreeSet<UdpBinding>,
@@ -298,6 +315,7 @@ impl Probe<'_> {
             Self::Echo(n) => *n,
             Self::DhcpDiscover { .. } | Self::DhcpExchange => dhcp::DISCOVER_LEN,
             Self::Udp { send, .. } => send.data.len(),
+            Self::Tcp(flow) => flow.send.data.len(),
         }
     }
 }
@@ -441,6 +459,7 @@ struct Lab<'a> {
     learned: BTreeMap<(NodeId, Mac), Timed<Endpoint>>,
     arp_cache: BTreeMap<(Endpoint, Ipv4Addr), Timed<Mac>>,
     arp_timer: Option<EventId>,
+    tcp_timer: Option<EventId>,
     arp_attempts: u8,
     pending: BTreeMap<EventId, Delivery>,
     probe: Probe<'a>,
@@ -1168,6 +1187,22 @@ fn run_probe(
     })
 }
 
+fn lab_start_tcp<'a>(
+    project: &'a Project,
+    hosts: &[Host],
+    flow: tcp::Flow<'a>,
+) -> Result<Lab<'a>, Error> {
+    let source = flow.send.from.host;
+    let destination = flow.send.destination;
+    start_probe(
+        Cow::Borrowed(project),
+        hosts,
+        source,
+        destination,
+        Probe::Tcp(flow),
+    )
+}
+
 fn start_probe<'a>(
     project: Cow<'a, Project>,
     hosts: &[Host],
@@ -1225,7 +1260,12 @@ fn start_probe<'a>(
     let prefix = eligible.prefix;
     let mut lab = empty_lab(project, source, destination, probe)?;
     lab.hosts = ports;
-    if lab.probe.data_len() > wire::MAX_TRANSPORT_DATA {
+    let max_data = if matches!(lab.probe, Probe::Tcp(_)) {
+        wire::MAX_TCP_DATA
+    } else {
+        wire::MAX_TRANSPORT_DATA
+    };
+    if lab.probe.data_len() > max_data {
         lab.frame_drop(source, Drop::MtuExceeded);
         lab.complete = true;
     } else if same_network(source_ip, destination, prefix) {
@@ -1279,6 +1319,7 @@ fn empty_lab<'a>(
         learned: BTreeMap::new(),
         arp_cache: BTreeMap::new(),
         arp_timer: None,
+        tcp_timer: None,
         arp_attempts: 0,
         pending: BTreeMap::new(),
         probe,
@@ -1322,6 +1363,8 @@ impl Lab<'_> {
             if self.arp_attempts < ARP_ATTEMPTS {
                 self.resolve_neighbor();
             }
+        } else if timer.tag == TCP_TIMER && self.tcp_timer == Some(timer.id) {
+            self.retry_tcp();
         } else if let Some(delivery) = self.pending.remove(&timer.id) {
             Self::release_slot(&mut self.tx_pending, delivery.from);
             Self::release_slot(&mut self.rx_pending, delivery.at);
@@ -1366,6 +1409,7 @@ impl Lab<'_> {
                 match self.probe {
                     Probe::Echo(_) => Drop::NoEchoReply,
                     Probe::Udp { .. } => Drop::NoUdpDelivery,
+                    Probe::Tcp(_) => Drop::TcpTimeout,
                     Probe::DhcpDiscover { .. } | Probe::DhcpExchange => Drop::NoDhcpDelivery,
                 }
             },
@@ -1426,6 +1470,11 @@ impl Lab<'_> {
         self.arp_completed = true;
         let (kind, data) = match &self.probe {
             Probe::DhcpDiscover { .. } | Probe::DhcpExchange => return,
+            Probe::Tcp(flow) => {
+                let frame = flow.initial(host, target_mac);
+                self.send_tcp(self.source, frame, 1);
+                return;
+            }
             Probe::Echo(size) => {
                 self.echo_sent_at = Some(self.engine.snapshot().now);
                 (Protocol::EchoRequest, vec![0xa5; *size])
@@ -1447,6 +1496,88 @@ impl Lab<'_> {
         );
         frame.data = data;
         self.emit(self.source, frame);
+    }
+
+    fn send_tcp(&mut self, from: Endpoint, frame: Frame, attempts: u8) {
+        let Probe::Tcp(flow) = &mut self.probe else {
+            return;
+        };
+        flow.in_flight = Some(tcp::Flight {
+            from,
+            frame: frame.clone(),
+            attempts,
+        });
+        self.tcp_timer = self.devices.get(&from.node).and_then(|&target| {
+            match self.engine.apply(Command::Schedule {
+                target,
+                delay: TCP_RETRY,
+                tag: TCP_TIMER,
+            }) {
+                Ok(Applied::Timer(timer)) => Some(timer),
+                _ => None,
+            }
+        });
+        if self.tcp_timer.is_none() {
+            self.drop(from, Drop::QueueBudget);
+            self.complete = true;
+            return;
+        }
+        self.emit(from, frame);
+    }
+
+    fn retry_tcp(&mut self) {
+        self.tcp_timer = None;
+        let Probe::Tcp(flow) = &mut self.probe else {
+            return;
+        };
+        let Some(flight) = flow.in_flight.take() else {
+            return;
+        };
+        if flight.attempts >= TCP_ATTEMPTS {
+            self.drop(flight.from, Drop::TcpTimeout);
+            self.complete = true;
+            return;
+        }
+        let attempt = flight.attempts + 1;
+        self.log(Action::TcpRetry {
+            at: flight.from,
+            attempt,
+        });
+        self.send_tcp(flight.from, flight.frame, attempt);
+    }
+
+    fn receive_tcp(&mut self, at: Endpoint, frame: Frame, header: TcpHeader) {
+        let Probe::Tcp(flow) = &mut self.probe else {
+            return;
+        };
+        if !flow.expects(&frame) {
+            self.drop(at, Drop::UnexpectedTcp);
+            return;
+        }
+        if let Some(timer) = self.tcp_timer.take() {
+            let _ = self.engine.apply(Command::Cancel(timer));
+        }
+        let length = frame.data.len();
+        let reply = flow.receive(at, frame);
+        flow.in_flight = None;
+        let terminal = flow.outcome.as_ref().map(|outcome| match outcome {
+            tcp::Outcome::Received(_) => None,
+            tcp::Outcome::Refused => Some(Drop::TcpRefused),
+            tcp::Outcome::Failed(reason) => Some(*reason),
+        });
+        self.log(Action::TcpAccepted {
+            at,
+            header,
+            bytes: length,
+        });
+        if let Some(reason) = terminal {
+            if let Some(reason) = reason {
+                self.drop(at, reason);
+            }
+            self.complete = true;
+        } else if let Some(reply) = reply {
+            self.send_tcp(at, reply, 1);
+        }
     }
 
     fn log(&mut self, action: Action) {
@@ -1865,6 +1996,13 @@ impl Lab<'_> {
                     let rtt = Tick(self.engine.snapshot().now.0 - sent.0);
                     self.rtt = Some(rtt);
                     self.log(Action::Complete { at, rtt });
+                }
+            }
+            Protocol::Tcp(header) => {
+                if same_network(address, frame.source, record.host.prefix) {
+                    self.receive_tcp(at, frame, header);
+                } else {
+                    self.drop(at, Drop::ReplyOffSubnet);
                 }
             }
             Protocol::Udp {

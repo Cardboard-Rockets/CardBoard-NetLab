@@ -263,3 +263,18 @@ host sockets. TCP preserves odd-sized payload and excludes Ethernet
 padding; the packet trace retains the full fixed protocol header.
 This change alone is not a TCP connection or TEST-TCP-01 acceptance.
 See [RFC 9293 §3.1](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.1).
+
+## TCP: one bounded virtual connection
+
+A typed, single request/reply connection uses the existing ARP, switch
+and scheduled Ethernet/IPv4 path. SYN, SYN/ACK and ACK with request
+data precede listener delivery; sequence/acknowledgment numbers count
+bytes and wrap; a two-sided FIN/ACK exchange closes the transaction.
+Reachable hosts return RST/ACK when the selected virtual listener is
+off or mismatched. Unreachable hosts cannot answer. Each in-flight
+segment has at most two retries on the same virtual clock. An unrelated
+ACK is ignored; the local loss fixture verifies recovery, timeout and
+no duplicate listener callback. One request and one response are each
+bounded by one segment (1460 bytes before interface-specific MTU checks).
+No OS networking, simultaneous streams, TCP options, reassembly,
+window scaling, congestion control or HTTP UI in this checkpoint.
