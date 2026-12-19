@@ -136,11 +136,13 @@ pub enum Tag {
 
 impl Default for Port {
     fn default() -> Self {
-        Self::Access { id: Id::DEFAULT }
+        Self::DEFAULT
     }
 }
 
 impl Port {
+    const DEFAULT: Self = Self::Access { id: Id::DEFAULT };
+
     pub fn ingress(&self, tag: Tag, registry: &Registry) -> Option<Id> {
         let id = match (self, tag) {
             (Self::Access { .. }, Tag::Dot1q(_)) => return None,
@@ -192,6 +194,20 @@ impl SwitchConfig {
 
     pub fn port(&self, port: u16) -> Port {
         self.ports.get(&port).cloned().unwrap_or_default()
+    }
+
+    pub fn ingress(&self, port: u16, tag: Tag) -> Option<Id> {
+        self.ports
+            .get(&port)
+            .unwrap_or(&Port::DEFAULT)
+            .ingress(tag, &self.registry)
+    }
+
+    pub fn egress(&self, port: u16, id: Id) -> Option<Tag> {
+        self.ports
+            .get(&port)
+            .unwrap_or(&Port::DEFAULT)
+            .egress(id, &self.registry)
     }
 
     pub fn set_port(&mut self, port: u16, setting: Port) {

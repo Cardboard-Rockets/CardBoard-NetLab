@@ -1,11 +1,13 @@
 //! Ethernet II with ARP and fixed-header IPv4/ICMP echo and UDP, on virtual links only.
 //! Frames include padding and IEEE FCS, but not the PHY preamble or interframe gap.
 
-use super::{Frame, FrameHeaders, Mac, Protocol};
+use super::{Frame, FrameHeaders, Mac, Protocol, VlanId};
 use std::{net::Ipv4Addr, num::NonZeroU16};
 
 pub(super) const ETH_HEADER: usize = 14;
 pub(super) const FCS_LEN: usize = 4;
+pub(super) const DOT1Q_LEN: usize = 4;
+const ETH_DOT1Q: u16 = 0x8100;
 const CRC32: [u32; 256] = crc_table();
 const REFLECTED_IEEE_POLYNOMIAL: u32 = 0xedb8_8320;
 const ETH_MIN_BODY: usize = 46;
@@ -87,6 +89,20 @@ fn udp_checksum(ip: &[u8], data: &[u8]) -> u16 {
     internet_checksum(&[pseudo.as_slice(), data].concat())
 }
 
+pub(super) fn ethernet_header_len(vlan: Option<VlanId>) -> usize {
+    ETH_HEADER + if vlan.is_some() { DOT1Q_LEN } else { 0 }
+}
+
+fn vlan_id(bytes: &[u8]) -> Result<Option<VlanId>, Error> {
+    let outer = bytes.get(12..14).ok_or(Error::FrameLength)?;
+    if outer != ETH_DOT1Q.to_be_bytes() {
+        return Ok(None);
+    }
+    let control = bytes.get(14..16).ok_or(Error::FrameLength)?;
+    let id = u16::from_be_bytes([control[0], control[1]]) & 0x0fff;
+    VlanId::new(id).map(Some).ok_or(Error::Header)
+}
+
 pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
     let arp = matches!(frame.kind, Protocol::ArpRequest | Protocol::ArpReply);
     if !arp && frame.data.len() > MAX_TRANSPORT_DATA {
@@ -97,11 +113,17 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
     } else {
         IPV4_HEADER + TRANSPORT_HEADER + frame.data.len()
     };
-    let mut bytes = vec![0; ETH_HEADER + body_len.max(ETH_MIN_BODY)];
+    let header_len = ethernet_header_len(frame.vlan);
+    let mut bytes = vec![0; header_len + body_len.max(ETH_MIN_BODY)];
     bytes[..6].copy_from_slice(&frame.to.0);
     bytes[6..12].copy_from_slice(&frame.from.0);
-    bytes[12..14].copy_from_slice(&(if arp { ETH_ARP } else { ETH_IPV4 }).to_be_bytes());
-    let body = &mut bytes[ETH_HEADER..][..body_len];
+    if let Some(vlan) = frame.vlan {
+        bytes[12..14].copy_from_slice(&ETH_DOT1Q.to_be_bytes());
+        bytes[14..16].copy_from_slice(&u16::from(vlan).to_be_bytes());
+    }
+    bytes[header_len - 2..header_len]
+        .copy_from_slice(&(if arp { ETH_ARP } else { ETH_IPV4 }).to_be_bytes());
+    let body = &mut bytes[header_len..][..body_len];
     if arp {
         body[..6].copy_from_slice(&ARP_HEADER);
         body[7] = if frame.kind == Protocol::ArpRequest {
@@ -162,15 +184,20 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
 
 // Only called with successfully encoded or decoded bytes.
 pub(super) fn headers(bytes: &[u8]) -> Option<FrameHeaders> {
-    let header = bytes.get(..OBSERVED_HEADER_LEN)?.try_into().ok()?;
-    Some(FrameHeaders(header))
+    let tag = vlan_id(bytes).ok()?;
+    let count = ethernet_header_len(tag) + ARP_SIZE;
+    let mut header = [0; OBSERVED_HEADER_LEN + DOT1Q_LEN];
+    header[..count].copy_from_slice(bytes.get(..count)?);
+    Some(FrameHeaders(header, tag))
 }
 
 pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
     let without_fcs = bytes.len().checked_sub(FCS_LEN).ok_or(Error::FrameLength)?;
     let (frame, fcs) = bytes.split_at(without_fcs);
     let bytes = frame;
-    let body = bytes.get(ETH_HEADER..).ok_or(Error::FrameLength)?;
+    let vlan = vlan_id(bytes)?;
+    let header_len = ethernet_header_len(vlan);
+    let body = bytes.get(header_len..).ok_or(Error::FrameLength)?;
     if body.len() < ETH_MIN_BODY {
         return Err(Error::FrameLength);
     }
@@ -187,65 +214,71 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
             .map(Ipv4Addr::from)
             .map_err(|_| Error::Header)
     };
-    let (source, target, kind, data) = match u16::from_be_bytes([bytes[12], bytes[13]]) {
-        ETH_ARP => {
-            if body[..6] != ARP_HEADER || body[8..14] != from.0 || body.len() != ETH_MIN_BODY {
-                return Err(Error::Header);
-            }
-            let kind = match [body[6], body[7]] {
-                [0, 1] if to == Mac::BROADCAST && body[18..24] == [0; 6] => Protocol::ArpRequest,
-                [0, 2] if body[18..24] == to.0 => Protocol::ArpReply,
-                _ => return Err(Error::Unsupported),
-            };
-            (ip(&body[14..18])?, ip(&body[24..28])?, kind, Vec::new())
-        }
-        ETH_IPV4 => {
-            if body[0] != 0x45 || !matches!(body[9], ICMP | UDP) {
-                return Err(Error::Unsupported);
-            }
-            let fragment = u16::from_be_bytes([body[6], body[7]]);
-            let length = usize::from(u16::from_be_bytes([body[2], body[3]]));
-            if fragment & !0x4000 != 0 || body[8] == 0 || length < IPV4_HEADER + TRANSPORT_HEADER {
-                return Err(Error::Header);
-            }
-            if body.len() != length.max(ETH_MIN_BODY) {
-                return Err(Error::FrameLength);
-            }
-            let transport = &body[IPV4_HEADER..length];
-            if internet_checksum(&body[..IPV4_HEADER]) != 0 {
-                return Err(Error::Checksum);
-            }
-            let kind = if body[9] == UDP {
-                let word = |i| u16::from_be_bytes([transport[i], transport[i + 1]]);
-                if usize::from(word(4)) != transport.len() {
+    let (source, target, kind, data) =
+        match u16::from_be_bytes([bytes[header_len - 2], bytes[header_len - 1]]) {
+            ETH_ARP => {
+                if body[..6] != ARP_HEADER || body[8..14] != from.0 || body.len() != ETH_MIN_BODY {
                     return Err(Error::Header);
                 }
-                if word(6) != 0 && udp_checksum(body, transport) != 0 {
-                    return Err(Error::Checksum);
-                }
-                Protocol::Udp {
-                    source: NonZeroU16::new(word(0)).ok_or(Error::Unsupported)?,
-                    destination: NonZeroU16::new(word(2)).ok_or(Error::Unsupported)?,
-                }
-            } else {
-                if internet_checksum(transport) != 0 {
-                    return Err(Error::Checksum);
-                }
-                match [transport[0], transport[1]] {
-                    [8, 0] => Protocol::EchoRequest,
-                    [0, 0] => Protocol::EchoReply,
+                let kind = match [body[6], body[7]] {
+                    [0, 1] if to == Mac::BROADCAST && body[18..24] == [0; 6] => {
+                        Protocol::ArpRequest
+                    }
+                    [0, 2] if body[18..24] == to.0 => Protocol::ArpReply,
                     _ => return Err(Error::Unsupported),
+                };
+                (ip(&body[14..18])?, ip(&body[24..28])?, kind, Vec::new())
+            }
+            ETH_IPV4 => {
+                if body[0] != 0x45 || !matches!(body[9], ICMP | UDP) {
+                    return Err(Error::Unsupported);
                 }
-            };
-            (
-                ip(&body[12..16])?,
-                ip(&body[16..20])?,
-                kind,
-                transport[TRANSPORT_HEADER..].to_vec(),
-            )
-        }
-        _ => return Err(Error::Unsupported),
-    };
+                let fragment = u16::from_be_bytes([body[6], body[7]]);
+                let length = usize::from(u16::from_be_bytes([body[2], body[3]]));
+                if fragment & !0x4000 != 0
+                    || body[8] == 0
+                    || length < IPV4_HEADER + TRANSPORT_HEADER
+                {
+                    return Err(Error::Header);
+                }
+                if body.len() != length.max(ETH_MIN_BODY) {
+                    return Err(Error::FrameLength);
+                }
+                let transport = &body[IPV4_HEADER..length];
+                if internet_checksum(&body[..IPV4_HEADER]) != 0 {
+                    return Err(Error::Checksum);
+                }
+                let kind = if body[9] == UDP {
+                    let word = |i| u16::from_be_bytes([transport[i], transport[i + 1]]);
+                    if usize::from(word(4)) != transport.len() {
+                        return Err(Error::Header);
+                    }
+                    if word(6) != 0 && udp_checksum(body, transport) != 0 {
+                        return Err(Error::Checksum);
+                    }
+                    Protocol::Udp {
+                        source: NonZeroU16::new(word(0)).ok_or(Error::Unsupported)?,
+                        destination: NonZeroU16::new(word(2)).ok_or(Error::Unsupported)?,
+                    }
+                } else {
+                    if internet_checksum(transport) != 0 {
+                        return Err(Error::Checksum);
+                    }
+                    match [transport[0], transport[1]] {
+                        [8, 0] => Protocol::EchoRequest,
+                        [0, 0] => Protocol::EchoReply,
+                        _ => return Err(Error::Unsupported),
+                    }
+                };
+                (
+                    ip(&body[12..16])?,
+                    ip(&body[16..20])?,
+                    kind,
+                    transport[TRANSPORT_HEADER..].to_vec(),
+                )
+            }
+            _ => return Err(Error::Unsupported),
+        };
     Ok(Frame {
         from,
         to,
@@ -253,6 +286,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
         target,
         kind,
         remaining,
+        vlan,
         data,
     })
 }
@@ -339,6 +373,45 @@ mod tests {
         bytes[start + 6..start + 8].fill(0);
         reseal_frame(&mut bytes);
         assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+    }
+
+    #[test]
+    fn single_dot1q_tag_round_trips_without_reducing_payload_mtu() {
+        for kind in [Protocol::ArpRequest, Protocol::EchoReply] {
+            let mut frame = fixture(kind);
+            frame.vlan = VlanId::new(27);
+            if kind == Protocol::EchoReply {
+                frame.data = vec![0xa5; MAX_TRANSPORT_DATA];
+            }
+            let mut bytes = encode(&frame).unwrap();
+            assert_eq!(
+                bytes.len(),
+                if kind == Protocol::EchoReply {
+                    1522
+                } else {
+                    68
+                }
+            );
+            assert_eq!(&bytes[12..16], &[0x81, 0x00, 0x00, 27]);
+            let header = headers(&bytes).unwrap();
+            assert_eq!(header.bytes(), &bytes[..46]);
+            assert_eq!(header.vlan(), frame.vlan);
+            assert_eq!(header.addresses(), (frame.source, frame.target));
+            assert_eq!(
+                header.ipv4(),
+                (kind == Protocol::EchoReply).then_some((64, 1500))
+            );
+            assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+            bytes[15] = 28;
+            assert_eq!(decode(&bytes, 2), Err(Error::FrameCheckSequence));
+            reseal_frame(&mut bytes);
+            bytes[14..16].copy_from_slice(&[0x0f, 0xff]);
+            reseal_frame(&mut bytes);
+            assert_eq!(decode(&bytes, 2), Err(Error::Header));
+            bytes[14..18].copy_from_slice(&[0, 27, 0x81, 0x00]);
+            reseal_frame(&mut bytes);
+            assert_eq!(decode(&bytes, 2), Err(Error::Unsupported));
+        }
     }
 
     #[test]

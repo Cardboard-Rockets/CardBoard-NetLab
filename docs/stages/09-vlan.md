@@ -20,3 +20,20 @@ independent. Legacy projects retain implicit VLAN 1. Snapshot restoration
 rejects policy on non-switches, overrides on console/non-Copper ports and
 invalid names. Deleting a VLAN preserves dormant port assignments without
 recategorizing them.
+
+Packet checkpoint: virtual Ethernet carries one 802.1Q tag, checks FCS over
+the tagged frame, and keeps tag overhead out of the IP MTU. The PDU
+inspector displays the VID and exact prefix bytes. The switch classifies
+ingress before learning and learns MACs within each VLAN. Unknown
+destinations, including broadcasts, flood eligible ports only; trunk
+pruning and access membership apply in both directions. Untagged traffic
+on a trunk belongs to the configured native VID on each peer. Matching
+native VLANs were tested; mismatch diagnostics, QoS priority semantics,
+inter-VLAN routing, and UI/CLI configuration are not covered by this
+checkpoint. Tagged traffic is not delivered to legacy host profiles.
+
+Synthetic tests use two switches and two VLANs on the same IPv4 subnet:
+same-VLAN data succeeds, cross-VLAN ARP never reaches the other host,
+pruning VLAN 3 leaves VLAN 2 operational, and restored membership works.
+Identical virtual source MACs are independently learned per VLAN. These
+are packet-level tests, not the original full LAB-08A/B walkthroughs.

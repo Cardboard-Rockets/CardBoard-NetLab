@@ -2738,6 +2738,9 @@ fn packet_headers(ui: &mut egui::Ui, locale: Locale, action: netlab_packet_core:
         mac(source_mac),
         mac(target_mac),
     ));
+    if let Some(id) = headers.vlan() {
+        ui.monospace(format!("802.1Q · VLAN {}", u16::from(id)));
+    }
     if let Some((ttl, length)) = headers.ipv4() {
         ui.monospace(format!(
             "IPv4 {source_ip} → {target_ip} · TTL {ttl} · {length} B"
