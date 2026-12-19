@@ -548,6 +548,98 @@ mod tests {
     }
 
     #[test]
+    fn inspection_tracks_a_routed_virtual_tcp_exchange_and_closes() {
+        use netlab_topology::{
+            acl::{Address, Config, Direction, Kind, List, Port, Rule, Verdict},
+            inspect::{Config as Inspection, Protocols},
+        };
+        let (mut project, [client, r0, transit, _, _, server]) = lab05a();
+        let mut acl = Config::default();
+        let mut inbound = List::new(Kind::Extended);
+        inbound
+            .append(Rule {
+                verdict: Verdict::Deny,
+                source: Address::ANY,
+                destination: Address::host(CLIENT),
+                protocol: netlab_topology::acl::Protocol::Tcp,
+                source_port: Port::Any,
+                destination_port: Port::Any,
+            })
+            .unwrap();
+        acl.set_list("OUTSIDE_IN".into(), inbound).unwrap();
+        acl.assign(transit.port, Direction::In, Some("OUTSIDE_IN"))
+            .unwrap();
+        project.set_running_acl(r0.node, acl).unwrap();
+        let http = NonZeroU16::new(80).unwrap();
+        let exchange = |p: &Project, from, to, destination, listener: bool| {
+            tcp::exchange(
+                p,
+                &project_hosts(p),
+                listener.then_some(tcp::Listener {
+                    socket: tcp::Socket {
+                        host: to,
+                        port: http,
+                    },
+                    respond: &|body| [b"ok:".as_slice(), body].concat(),
+                }),
+                tcp::Send {
+                    from: tcp::Socket {
+                        host: from,
+                        port: NonZeroU16::new(5000).unwrap(),
+                    },
+                    destination,
+                    port: http,
+                    data: b"network lab",
+                },
+            )
+            .unwrap()
+        };
+        let denied = |report: &tcp::Report| {
+            assert!(matches!(report.outcome, tcp::Outcome::Failed(_)));
+            assert!(report.trace.iter().any(|e| matches!(e.action,
+                Action::Dropped { at, reason: Drop::AclDenied { direction: Direction::In, rule: Some(1) } } if at == transit)));
+        };
+        denied(&exchange(&project, client, server, SERVER, true));
+        let mut inspection = Inspection::default();
+        inspection
+            .set_policy(
+                "traffic".into(),
+                Protocols {
+                    icmp: false,
+                    tcp: true,
+                },
+            )
+            .unwrap();
+        inspection
+            .bind(transit.port, Direction::Out, Some("traffic"))
+            .unwrap();
+        project.set_running_inspection(r0.node, inspection).unwrap();
+        let report = exchange(&project, client, server, SERVER, true);
+        assert_eq!(
+            report.outcome,
+            tcp::Outcome::Received(b"ok:network lab".to_vec())
+        );
+        assert_eq!(
+            report
+                .trace
+                .iter()
+                .filter(|e| matches!(e.action,
+            Action::TcpAccepted { header, .. } if header.flags == TcpFlags::FinAck))
+                .count(),
+            2
+        );
+        assert_eq!(
+            exchange(&project, client, server, SERVER, false).outcome,
+            tcp::Outcome::Refused
+        );
+        denied(&exchange(&project, server, client, CLIENT, true));
+        project
+            .set_running_inspection(r0.node, Inspection::default())
+            .unwrap();
+        denied(&exchange(&project, client, server, SERVER, true));
+    }
+
+    #[test]
     fn router_enforces_ingress_and_egress_acl_on_live_virtual_frames() {
         use netlab_topology::acl::{Address, Config, Direction, Kind, List, Port, Rule, Verdict};
         let (mut project, [client, r0, transit, _, _, _]) = lab05a();

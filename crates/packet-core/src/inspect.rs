@@ -1,4 +1,5 @@
-//! Bounded return-path state for ordinary ICMP flows in the offline simulator.
+//! Bounded return-path state for the offline simulator.
+mod tcp;
 use super::{BTreeMap, Endpoint, Frame, Lab, Protocol, TICKS_PER_SECOND, Tick};
 use netlab_topology::acl::Direction;
 use std::net::Ipv4Addr;
@@ -39,6 +40,7 @@ impl EchoPath {
 #[derive(Default)]
 pub(super) struct Runtime {
     pending: BTreeMap<EchoPath, Tick>,
+    tcp: tcp::Table,
 }
 
 impl Runtime {
@@ -68,7 +70,12 @@ impl Runtime {
 }
 
 impl Lab<'_> {
-    fn inspects_echo(&self, from: Endpoint, to: Endpoint) -> bool {
+    fn inspects(
+        &self,
+        from: Endpoint,
+        to: Endpoint,
+        enabled: fn(netlab_topology::inspect::Protocols) -> bool,
+    ) -> bool {
         from.node == to.node
             && from != to
             && self.project.enabled(from, false) == Some(true)
@@ -79,10 +86,10 @@ impl Lab<'_> {
                 .is_some_and(|config| {
                     config
                         .binding(from.port, Direction::In)
-                        .is_some_and(|(_, p)| p.icmp)
+                        .is_some_and(|(_, p)| enabled(p))
                         || config
                             .binding(to.port, Direction::Out)
-                            .is_some_and(|(_, p)| p.icmp)
+                            .is_some_and(|(_, p)| enabled(p))
                 })
     }
 
@@ -92,8 +99,7 @@ impl Lab<'_> {
         direction: Direction,
         frame: &Frame,
     ) -> bool {
-        // Locally generated ICMP errors and requests never use an opening.
-        if frame.kind != Protocol::EchoReply {
+        if !matches!(frame.kind, Protocol::EchoReply | Protocol::Tcp(_)) {
             return false;
         }
         let (from, to) = match direction {
@@ -119,10 +125,18 @@ impl Lab<'_> {
                 )
             }
         };
-        self.inspects_echo(to, from)
+        let now = self.engine.snapshot().now;
+        if let Some((path, header)) = tcp::Path::with_header(from, to, frame) {
+            return self.inspects(to, from, |p| p.tcp)
+                && self
+                    .inspection
+                    .tcp
+                    .permits_return(path, header, frame.data.len(), now);
+        }
+        self.inspects(to, from, |p| p.icmp)
             && self
                 .inspection
-                .permits(EchoPath::reply(from, to, frame), self.engine.snapshot().now)
+                .permits(EchoPath::reply(from, to, frame), now)
     }
 
     // Only a successfully queued forwarding event can open or consume state.
@@ -134,12 +148,22 @@ impl Lab<'_> {
             node: out.node,
             port,
         };
+        if let Some((path, header)) = tcp::Path::with_header(ingress, out, frame) {
+            let enabled = [
+                self.inspects(ingress, out, |p| p.tcp),
+                self.inspects(out, ingress, |p| p.tcp),
+            ];
+            self.inspection
+                .tcp
+                .forwarded(path, header, frame.data.len(), now, enabled);
+            return;
+        }
         match frame.kind {
-            Protocol::EchoRequest if self.inspects_echo(ingress, out) => {
+            Protocol::EchoRequest if self.inspects(ingress, out, |p| p.icmp) => {
                 self.inspection
                     .open(EchoPath::request(ingress, out, frame), now);
             }
-            Protocol::EchoReply if self.inspects_echo(out, ingress) => {
+            Protocol::EchoReply if self.inspects(out, ingress, |p| p.icmp) => {
                 self.inspection
                     .finish(EchoPath::reply(ingress, out, frame), now);
             }

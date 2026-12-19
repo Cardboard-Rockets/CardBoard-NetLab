@@ -66,3 +66,20 @@ expected to be identical along routed hops. Two-router test verifies a
 successful request/reply/close and failure with no return gateway. This is
 routing, not yet TCP inspection. The complete macOS gate passed with 171
 workspace tests, strict Clippy, locked offline release build and 202 reviews.
+
+## TCP inspection checkpoint
+
+The same router can now inspect ordinary forwarded TCP in the simulator's
+bounded stop-and-wait profile. It keys the session to both interfaces and
+both IP/port pairs. A queued SYN opens the state, the corresponding return
+SYN-ACK and forward ACK establish it, and virtual data advances the expected
+sequence positions in both directions. Close, refused connections, and idle
+expiration retire state. The simulator retains at most 256 TCP sessions per
+run. This model does not implement a general TCP window, out-of-order
+reassembly, or an arbitrary connection tracker.
+
+On a two-router topology, the inbound ACL denies unsolicited connections;
+an inside-initiated exchange can receive its reply and close when TCP
+inspection is enabled, and fails again when inspection is removed. The
+packet tests also check virtual expiry and capacity. CLI management,
+runtime diagnostics, LAB-065 and native desktop acceptance are pending.
