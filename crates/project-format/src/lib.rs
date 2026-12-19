@@ -13,6 +13,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 const FORMAT: &str = "CardBoard NetLab";
 const VERSION: u32 = 2;
 const HOST_IPV4: &str = "host-ipv4";
+const SERIAL_CLOCK: &str = "serial-clock";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -70,16 +71,23 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn required_features(project: &Project) -> Vec<String> {
+    [
+        (project.has_host_ipv4(), HOST_IPV4),
+        (project.has_serial_clock(), SERIAL_CLOCK),
+    ]
+    .into_iter()
+    .filter(|(present, _)| *present)
+    .map(|(_, feature)| feature.into())
+    .collect()
+}
+
 pub fn write_to<W: Write + Seek>(writer: W, project: &Project) -> Result<W, Error> {
     let manifest = serde_json::to_vec(&Manifest {
         format: FORMAT.into(),
         schema_version: VERSION,
         minimum_reader_version: VERSION,
-        required_features: if project.has_host_ipv4() {
-            vec![HOST_IPV4.into()]
-        } else {
-            vec![]
-        },
+        required_features: required_features(project),
     })?;
     let topology = serde_json::to_vec(&project.snapshot())?;
     let configs = serde_json::to_vec(&project.configuration_snapshot())?;
@@ -168,8 +176,11 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         || manifest.minimum_reader_version == 0
         || manifest.minimum_reader_version > manifest.schema_version
         || manifest.minimum_reader_version > VERSION
-        || !(manifest.required_features.is_empty()
-            || (manifest.schema_version == VERSION && manifest.required_features == [HOST_IPV4]))
+        || (manifest.schema_version == 1 && !manifest.required_features.is_empty())
+        || manifest
+            .required_features
+            .iter()
+            .any(|feature| !matches!(feature.as_str(), HOST_IPV4 | SERIAL_CLOCK))
     {
         return Err(Error::Unsupported);
     }
@@ -185,8 +196,8 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         }
         _ => return Err(Error::Invalid("configuration member or checksum mismatch")),
     }
-    if project.has_host_ipv4() == manifest.required_features.is_empty() {
-        return Err(Error::Invalid("host IPv4 feature mismatch"));
+    if required_features(&project) != manifest.required_features {
+        return Err(Error::Invalid("configuration feature mismatch"));
     }
     Ok(Opened { project, migrated })
 }
@@ -334,6 +345,58 @@ mod tests {
         assert_eq!(restored.host_ipv4(host, false), Some(first));
         assert!(HostIpv4::new("127.0.0.1".parse().unwrap(), 24).is_err());
         assert!(HostIpv4::new("192.0.2.1".parse().unwrap(), 33).is_err());
+    }
+
+    #[test]
+    fn serial_clock_roundtrips_with_ipv4_and_rejects_dte_settings() {
+        use netlab_topology::{HostIpv4, LinkState, SerialRole};
+        let mut project = Project::from_topology(fixture());
+        let host = project
+            .nodes()
+            .find(|(_, node)| node.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        project
+            .set_running_host_ipv4(
+                host,
+                Some(HostIpv4::new("192.0.2.1".parse().unwrap(), 24).unwrap()),
+            )
+            .unwrap();
+        let mut add = |name: &str| {
+            let Applied::NodeAdded(node) = project
+                .apply(Command::Add {
+                    profile: Profile::Router,
+                    name: name.into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!("expected router")
+            };
+            Endpoint { node, port: 2 }
+        };
+        let a = add("R1");
+        let b = add("R2");
+        project
+            .apply(Command::Connect {
+                a: b,
+                b: a,
+                cable: None,
+            })
+            .unwrap();
+        assert_eq!(project.serial_status(a).unwrap().role, SerialRole::Dce);
+        assert!(project.set_running_clock(b, Some(64_000)).is_err());
+        assert!(project.set_running_clock(a, Some(1)).is_err());
+        project.set_running_clock(a, Some(64_000)).unwrap();
+        project.copy_running_to_startup(a.node).unwrap();
+        project.set_running_clock(a, Some(9_600)).unwrap();
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert_eq!(reopened.serial_status(b).unwrap().clock_bps, Some(9_600));
+        reopened.restore_startup(a.node).unwrap();
+        assert_eq!(reopened.serial_status(b).unwrap().clock_bps, Some(64_000));
+        assert_eq!(reopened.link_state(b), Some(LinkState::Up));
     }
 
     #[test]

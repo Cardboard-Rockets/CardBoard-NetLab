@@ -1,6 +1,9 @@
 //! Offline topology commands. IDs are stable and independent from display names.
 mod project;
-pub use project::{ConfigurationSnapshot, HostIpv4, LinkState, Project};
+pub use project::{
+    ConfigurationSnapshot, HostIpv4, LinkState, Project, SERIAL_CLOCK_RATES, SerialRole,
+    SerialStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -98,6 +101,7 @@ pub struct Link {
 pub enum Error {
     IdExhausted,
     InvalidIpv4,
+    InvalidSerialClock,
     InvalidName,
     UnknownNode,
     UnknownPort,

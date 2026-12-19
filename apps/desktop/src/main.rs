@@ -83,6 +83,12 @@ enum Text {
     OperLocalDisabled,
     OperPeerDisabled,
     OperSerialClock,
+    SerialDce,
+    SerialDte,
+    SerialClockOff,
+    SerialTry,
+    SerialLast,
+    SerialTransferError,
     TraceDropped,
     TraceDone,
     TraceTruncated,
@@ -240,6 +246,12 @@ impl Locale {
                 "Serial link needs clock",
                 "Для Serial нужна тактовая частота",
             ),
+            SerialDce => ("DCE clock rate", "Частота DCE"),
+            SerialDte => ("DTE follows DCE", "DTE получает частоту от DCE"),
+            SerialClockOff => ("Clock off", "Частота не задана"),
+            SerialTry => ("Send 64 B on serial link", "Передать 64 Б по Serial"),
+            SerialLast => ("Last serial transfer", "Последняя передача Serial"),
+            SerialTransferError => ("Serial transfer failed", "Передача по Serial не удалась"),
             TraceArpRetry => ("ARP retry", "Повтор ARP"),
             TraceLearned => ("switch learned MAC", "коммутатор запомнил MAC"),
             TraceDropped => ("dropped", "отброшено"),
@@ -636,6 +648,11 @@ impl DeviceDrag {
     }
 }
 
+type SerialResult = (
+    Endpoint,
+    Result<netlab_packet_core::serial::Transfer, netlab_packet_core::serial::Error>,
+);
+
 struct Desktop {
     workspace: Workspace,
     locale: Locale,
@@ -648,6 +665,7 @@ struct Desktop {
     selected_cable: Option<LinkId>,
     rename: Option<(NodeId, String)>,
     lab_open: bool,
+    serial_result: Option<SerialResult>,
     ipv4_edit: Option<(NodeId, String, bool)>,
     echo_destination: String,
     echo_invalid_destination: bool,
@@ -679,6 +697,7 @@ impl Desktop {
             selected_cable: None,
             rename: None,
             lab_open: false,
+            serial_result: None,
             ipv4_edit: None,
             echo_destination: String::new(),
             echo_invalid_destination: false,
@@ -703,6 +722,7 @@ impl Desktop {
             self.selected_cable = None;
             self.rename = None;
             self.ipv4_edit = None;
+            self.serial_result = None;
             self.notice = None;
         }
     }
@@ -1089,6 +1109,95 @@ impl Desktop {
                                 if let Some(state) = self.workspace.topology.link_state(endpoint) {
                                     ui.label(tr(link_state_label(state)));
                                 }
+                                if let Some(serial) =
+                                    self.workspace.topology.serial_status(endpoint)
+                                {
+                                    if serial.role == netlab_topology::SerialRole::Dce {
+                                        ui.label(tr(Text::SerialDce));
+                                        let mut rate = serial.clock_bps;
+                                        let label = |value: Option<u32>| {
+                                            value.map_or_else(
+                                                || tr(Text::SerialClockOff).to_owned(),
+                                                |rate| format!("{rate} bps"),
+                                            )
+                                        };
+                                        egui::ComboBox::from_id_salt((
+                                            "serial-clock",
+                                            id.get(),
+                                            port,
+                                        ))
+                                        .selected_text(label(rate))
+                                        .show_ui(
+                                            ui,
+                                            |ui| {
+                                                ui.selectable_value(&mut rate, None, label(None));
+                                                for value in
+                                                    netlab_topology::SERIAL_CLOCK_RATES.map(Some)
+                                                {
+                                                    ui.selectable_value(
+                                                        &mut rate,
+                                                        value,
+                                                        label(value),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        if rate != serial.clock_bps {
+                                            let previous = self.workspace.topology.clone();
+                                            if self
+                                                .workspace
+                                                .topology
+                                                .set_running_clock(endpoint, rate)
+                                                .is_ok()
+                                            {
+                                                self.workspace.record_if_changed(previous);
+                                                self.serial_result = None;
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(format!(
+                                            "{} · {}",
+                                            tr(Text::SerialDte),
+                                            serial.clock_bps.map_or_else(
+                                                || tr(Text::SerialClockOff).to_owned(),
+                                                |rate| format!("{rate} bps")
+                                            )
+                                        ));
+                                    }
+                                    if ui.button(tr(Text::SerialTry)).clicked() {
+                                        self.serial_result = Some((
+                                            endpoint,
+                                            netlab_packet_core::serial::transfer(
+                                                &self.workspace.topology,
+                                                endpoint,
+                                                64,
+                                            ),
+                                        ));
+                                    }
+                                    if let Some((at, result)) = &self.serial_result
+                                        && *at == endpoint
+                                    {
+                                        let summary = match result {
+                                            Ok(receipt) => format!(
+                                                "{} · {} B · {} ms → {}:{}",
+                                                tr(Text::SerialLast),
+                                                receipt.bytes,
+                                                receipt.delivered_at.0,
+                                                receipt.peer.node.get(),
+                                                receipt.peer.port + 1
+                                            ),
+                                            Err(netlab_packet_core::serial::Error::LinkDown(
+                                                state,
+                                            )) => format!(
+                                                "{} · {}",
+                                                tr(Text::SerialTransferError),
+                                                tr(link_state_label(*state))
+                                            ),
+                                            Err(_) => tr(Text::SerialTransferError).to_owned(),
+                                        };
+                                        ui.label(summary);
+                                    }
+                                }
                             }
                             if ui.button(tr(Text::SaveStartup)).clicked() {
                                 let previous = self.workspace.topology.clone();
@@ -1180,6 +1289,7 @@ impl Desktop {
             self.recovery.adopt(&ws.topology);
         }
         self.workspace = ws;
+        self.serial_result = None;
         self.ipv4_edit = None;
         self.lab_report = None;
         self.echo_destination.clear();

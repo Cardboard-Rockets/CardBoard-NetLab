@@ -15,6 +15,22 @@ pub enum LinkState {
     SerialNeedsClock,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SerialRole {
+    Dce,
+    Dte,
+}
+
+pub const SERIAL_CLOCK_RATES: [u32; 6] = [9_600, 19_200, 38_400, 64_000, 128_000, 2_000_000];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SerialStatus {
+    pub peer: Endpoint,
+    pub role: SerialRole,
+    pub clock_bps: Option<u32>,
+    pub state: LinkState,
+}
+
 /// Persisted configuration only. No socket, timer, or learning-table state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +38,8 @@ pub struct PortConfig {
     disabled_ports: BTreeSet<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_ipv4: Option<HostIpv4>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    serial_clocks: BTreeMap<u16, u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,10 +182,83 @@ impl Project {
         if !self.enabled(other, false)? {
             return Some(LinkState::PeerAdminDown);
         }
-        Some(if cable.medium == Medium::Serial {
-            LinkState::SerialNeedsClock
+        Some(
+            if cable.medium == Medium::Serial && self.port_clock(cable.ends[0], false).is_none() {
+                LinkState::SerialNeedsClock
+            } else {
+                LinkState::Up
+            },
+        )
+    }
+
+    fn serial_port(&self, endpoint: Endpoint) -> bool {
+        self.node(endpoint.node)
+            .and_then(|node| node.profile.ports().get(usize::from(endpoint.port)))
+            == Some(&Medium::Serial)
+    }
+
+    /// The lower endpoint on an automatically selected serial cable is DCE.
+    /// The orientation is canonical, so opening a saved project never swaps roles.
+    pub fn serial_status(&self, endpoint: Endpoint) -> Option<SerialStatus> {
+        let (_, cable) = self
+            .links()
+            .find(|(_, cable)| cable.medium == Medium::Serial && cable.ends.contains(&endpoint))?;
+        let [dce, dte] = cable.ends;
+        let (role, peer) = if dce == endpoint {
+            (SerialRole::Dce, dte)
         } else {
-            LinkState::Up
+            (SerialRole::Dte, dce)
+        };
+        Some(SerialStatus {
+            role,
+            peer,
+            clock_bps: self.port_clock(dce, false),
+            state: self.link_state(endpoint)?,
+        })
+    }
+
+    pub fn port_clock(&self, endpoint: Endpoint, startup: bool) -> Option<u32> {
+        let config = self.configs.get(&endpoint.node)?;
+        let config = if startup {
+            &config.startup
+        } else {
+            &config.running
+        };
+        config.serial_clocks.get(&endpoint.port).copied()
+    }
+
+    pub fn set_running_clock(
+        &mut self,
+        endpoint: Endpoint,
+        clock_bps: Option<u32>,
+    ) -> Result<(), Error> {
+        let connected_dce = self
+            .serial_status(endpoint)
+            .is_some_and(|port| port.role == SerialRole::Dce);
+        if !self.serial_port(endpoint)
+            || (clock_bps.is_some() && !connected_dce)
+            || clock_bps.is_some_and(|bps| !SERIAL_CLOCK_RATES.contains(&bps))
+        {
+            return Err(Error::InvalidSerialClock);
+        }
+        let clocks = &mut self
+            .configs
+            .entry(endpoint.node)
+            .or_default()
+            .running
+            .serial_clocks;
+        if let Some(bps) = clock_bps {
+            clocks.insert(endpoint.port, bps);
+        } else {
+            clocks.remove(&endpoint.port);
+        }
+        self.prune(endpoint.node);
+        Ok(())
+    }
+
+    pub fn has_serial_clock(&self) -> bool {
+        self.configs.values().any(|config| {
+            !config.running.serial_clocks.is_empty() || !config.startup.serial_clocks.is_empty()
         })
     }
 
@@ -285,6 +376,15 @@ impl Project {
                     .any(|ip| {
                         !self.accepts_host_ipv4(node)
                             || HostIpv4::new(ip.address, ip.prefix).is_err()
+                    })
+                || config
+                    .running
+                    .serial_clocks
+                    .iter()
+                    .chain(&config.startup.serial_clocks)
+                    .any(|(&port, bps)| {
+                        !self.serial_port(Endpoint { node, port })
+                            || !SERIAL_CLOCK_RATES.contains(bps)
                     })
                 || self.configs.insert(node, config).is_some()
             {

@@ -68,3 +68,15 @@ Native Mac verification: disabled destination produced two ARP retries and
 a timeout; successful ping had no retries. A manually connected pair went
 from disconnected to up, then showed both local and peer shutdown correctly.
 Full workspace gate: 37 tests, release build, and macOS dev package passed.
+
+Sixth checkpoint: serial links assign DCE/DTE consistently (the smaller
+endpoint is DCE on auto cables). Only the DCE can assign clock while connected;
+the DTE uses the peer's clock. Running/startup clocks round-trip in CNL, with
+old project configurations still readable. The port inspector runs a one-hop
+virtual length/timing diagnostic through the scheduler. On Mac, two connected
+routers first rejected the attempt without a clock; at 64,000 bps the 64-byte
+transfer took 9 virtual ms including propagation. At 9,600 bps a DTE-side
+transfer took 55 virtual ms. No HDLC/PPP or routed serial IPv4 yet; this probe
+models timing/operability, not application traffic. Reference for DCE clock
+behavior: [Cisco IOS interface command reference](https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/interface/command/ir-cr-book/ir-c2.html).
+Full workspace gate: 39 tests, release build, and macOS dev package passed.

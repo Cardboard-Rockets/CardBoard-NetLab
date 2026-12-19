@@ -1,6 +1,7 @@
 //! Typed offline IPv4 echo through simulated copper links and learning switches.
 //! No host I/O. One bounded lab probe per run; deliberately no routing.
 
+pub mod serial;
 mod wire;
 
 use netlab_simulation_core::{Applied, Command, DeviceId, Engine, EventId, Limits, Step, Tick};
