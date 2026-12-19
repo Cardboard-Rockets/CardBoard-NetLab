@@ -61,6 +61,49 @@ pub enum Protocol {
         source: NonZeroU16,
         destination: NonZeroU16,
     },
+    Tcp(TcpHeader),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpHeader {
+    pub source: NonZeroU16,
+    pub destination: NonZeroU16,
+    pub sequence: u32,
+    pub acknowledgment: u32,
+    pub flags: TcpFlags,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TcpFlags {
+    Syn,
+    SynAck,
+    Ack,
+    FinAck,
+    ResetAck,
+}
+
+impl TcpFlags {
+    fn bits(self) -> u8 {
+        match self {
+            Self::Syn => 0x02,
+            Self::SynAck => 0x12,
+            Self::Ack => 0x10,
+            Self::FinAck => 0x11,
+            Self::ResetAck => 0x14,
+        }
+    }
+
+    fn from_bits(bits: u8) -> Option<Self> {
+        [
+            Self::Syn,
+            Self::SynAck,
+            Self::Ack,
+            Self::FinAck,
+            Self::ResetAck,
+        ]
+        .into_iter()
+        .find(|flag| flag.bits() == bits)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,11 +136,11 @@ pub enum Drop {
 /// The exact Ethernet, ARP or fixed IPv4+transport headers from one observed
 /// frame. Payload and Ethernet padding are not stored in the event list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FrameHeaders([u8; wire::OBSERVED_HEADER_LEN]);
+pub struct FrameHeaders([u8; wire::OBSERVED_HEADER_LEN], u8);
 
 impl FrameHeaders {
     pub fn bytes(&self) -> &[u8] {
-        &self.0
+        &self.0[..usize::from(self.1)]
     }
 
     pub fn macs(&self) -> ([u8; 6], [u8; 6]) {

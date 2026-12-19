@@ -1,7 +1,7 @@
-//! Ethernet II with ARP and fixed-header IPv4/ICMP echo and UDP, on virtual links only.
+//! Ethernet II with ARP and fixed-header IPv4, ICMP echo, UDP and TCP, on virtual links only.
 //! Frames include padding and IEEE FCS, but not the PHY preamble or interframe gap.
 
-use super::{Frame, FrameHeaders, Mac, Protocol};
+use super::{Frame, FrameHeaders, Mac, Protocol, TcpFlags, TcpHeader};
 use std::{net::Ipv4Addr, num::NonZeroU16};
 
 pub(super) const ETH_HEADER: usize = 14;
@@ -13,11 +13,15 @@ pub(super) const MTU: usize = 1500;
 const IPV4_HEADER: usize = 20;
 const TRANSPORT_HEADER: usize = 8;
 const UDP: u8 = 17;
+const TCP: u8 = 6;
+const TCP_HEADER: usize = 20;
+const TCP_WINDOW: u16 = u16::MAX;
+pub(super) const MAX_TCP_DATA: usize = MTU - IPV4_HEADER - TCP_HEADER;
 const ICMP: u8 = 1;
 pub(super) const MAX_TRANSPORT_DATA: usize = MTU - IPV4_HEADER - TRANSPORT_HEADER;
 const ARP_HEADER: [u8; 6] = [0, 1, 8, 0, 6, 4];
 const ARP_SIZE: usize = 28;
-pub(super) const OBSERVED_HEADER_LEN: usize = ETH_HEADER + ARP_SIZE;
+pub(super) const OBSERVED_HEADER_LEN: usize = ETH_HEADER + IPV4_HEADER + TCP_HEADER;
 const ETH_IPV4: u16 = 0x0800;
 const ETH_ARP: u16 = 0x0806;
 
@@ -79,23 +83,81 @@ fn internet_checksum(bytes: &[u8]) -> u16 {
 
 // RFC 768 pseudoheader; its even size means the datagram's padding remains
 // identical to checksumming the two spans together.
-fn udp_checksum(ip: &[u8], data: &[u8]) -> u16 {
+fn transport_checksum(protocol: u8, ip: &[u8], data: &[u8]) -> u16 {
     let mut pseudo = [0; 12];
     pseudo[..8].copy_from_slice(&ip[12..20]);
-    pseudo[9] = UDP;
+    pseudo[9] = protocol;
     pseudo[10..].copy_from_slice(&(data.len() as u16).to_be_bytes());
     internet_checksum(&[pseudo.as_slice(), data].concat())
 }
 
+fn valid_tcp_data(flags: TcpFlags, ack: u32, length: usize) -> bool {
+    if flags == TcpFlags::Syn && ack != 0 {
+        return false;
+    }
+    length == 0 || flags == TcpFlags::Ack
+}
+
+fn write_tcp(ip: &[u8], data: &mut [u8], header: TcpHeader) -> Result<(), Error> {
+    if !valid_tcp_data(header.flags, header.acknowledgment, data.len() - TCP_HEADER) {
+        return Err(Error::Header);
+    }
+    data[0..2].copy_from_slice(&header.source.get().to_be_bytes());
+    data[2..4].copy_from_slice(&header.destination.get().to_be_bytes());
+    data[4..8].copy_from_slice(&header.sequence.to_be_bytes());
+    data[8..12].copy_from_slice(&header.acknowledgment.to_be_bytes());
+    data[12] = 0x50;
+    data[13] = header.flags.bits();
+    data[14..16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+    let sum = transport_checksum(TCP, ip, data);
+    data[16..18].copy_from_slice(&sum.to_be_bytes());
+    Ok(())
+}
+
+fn read_tcp(ip: &[u8], data: &[u8]) -> Result<TcpHeader, Error> {
+    if data.len() < TCP_HEADER || data[12] != 0x50 || data[18..20] != [0, 0] {
+        return Err(Error::Header);
+    }
+    if transport_checksum(TCP, ip, data) != 0 {
+        return Err(Error::Checksum);
+    }
+    let source = NonZeroU16::new(u16::from_be_bytes([data[0], data[1]])).ok_or(Error::Header)?;
+    let destination =
+        NonZeroU16::new(u16::from_be_bytes([data[2], data[3]])).ok_or(Error::Header)?;
+    let sequence = u32::from_be_bytes(data[4..8].try_into().map_err(|_| Error::Header)?);
+    let acknowledgment = u32::from_be_bytes(data[8..12].try_into().map_err(|_| Error::Header)?);
+    let flags = TcpFlags::from_bits(data[13]).ok_or(Error::Unsupported)?;
+    if !valid_tcp_data(flags, acknowledgment, data.len() - TCP_HEADER) {
+        return Err(Error::Header);
+    }
+    Ok(TcpHeader {
+        source,
+        destination,
+        sequence,
+        acknowledgment,
+        flags,
+    })
+}
+
 pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
     let arp = matches!(frame.kind, Protocol::ArpRequest | Protocol::ArpReply);
-    if !arp && frame.data.len() > MAX_TRANSPORT_DATA {
+    let transport_header = if matches!(frame.kind, Protocol::Tcp(_)) {
+        TCP_HEADER
+    } else {
+        TRANSPORT_HEADER
+    };
+    let max_data = if transport_header == TCP_HEADER {
+        MAX_TCP_DATA
+    } else {
+        MAX_TRANSPORT_DATA
+    };
+    if !arp && frame.data.len() > max_data {
         return Err(Error::Mtu);
     }
     let body_len = if arp {
         ARP_SIZE
     } else {
-        IPV4_HEADER + TRANSPORT_HEADER + frame.data.len()
+        IPV4_HEADER + transport_header + frame.data.len()
     };
     let mut bytes = vec![0; ETH_HEADER + body_len.max(ETH_MIN_BODY)];
     bytes[..6].copy_from_slice(&frame.to.0);
@@ -121,17 +183,19 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
         ip[2..4].copy_from_slice(&(body_len as u16).to_be_bytes());
         ip[6] = 0x40; // Don't Fragment: this model reports MTU rather than fragmenting.
         ip[8] = 64;
-        ip[9] = if matches!(frame.kind, Protocol::Udp { .. }) {
-            UDP
-        } else {
-            ICMP
+        ip[9] = match frame.kind {
+            Protocol::Udp { .. } => UDP,
+            Protocol::Tcp(_) => TCP,
+            _ => ICMP,
         };
         ip[12..16].copy_from_slice(&frame.source.octets());
         ip[16..20].copy_from_slice(&frame.target.octets());
         let ip_sum = internet_checksum(ip);
         ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
-        transport[TRANSPORT_HEADER..].copy_from_slice(&frame.data);
-        if let Protocol::Udp {
+        transport[transport_header..].copy_from_slice(&frame.data);
+        if let Protocol::Tcp(header) = frame.kind {
+            write_tcp(ip, transport, header)?;
+        } else if let Protocol::Udp {
             source,
             destination,
         } = frame.kind
@@ -140,7 +204,7 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
             transport[2..4].copy_from_slice(&destination.get().to_be_bytes());
             let length = transport.len() as u16;
             transport[4..6].copy_from_slice(&length.to_be_bytes());
-            let sum = match udp_checksum(ip, transport) {
+            let sum = match transport_checksum(UDP, ip, transport) {
                 0 => u16::MAX,
                 sum => sum,
             };
@@ -162,8 +226,15 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
 
 // Only called with successfully encoded or decoded bytes.
 pub(super) fn headers(bytes: &[u8]) -> Option<FrameHeaders> {
-    let header = bytes.get(..OBSERVED_HEADER_LEN)?.try_into().ok()?;
-    Some(FrameHeaders(header))
+    let eth_ipv4 = bytes.get(12..14)? == ETH_IPV4.to_be_bytes();
+    let len = if eth_ipv4 && bytes.get(ETH_HEADER + 9) == Some(&TCP) {
+        OBSERVED_HEADER_LEN
+    } else {
+        ETH_HEADER + ARP_SIZE
+    };
+    let mut copied = [0; OBSERVED_HEADER_LEN];
+    copied[..len].copy_from_slice(bytes.get(..len)?);
+    Some(FrameHeaders(copied, len as u8))
 }
 
 pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
@@ -200,7 +271,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
             (ip(&body[14..18])?, ip(&body[24..28])?, kind, Vec::new())
         }
         ETH_IPV4 => {
-            if body[0] != 0x45 || !matches!(body[9], ICMP | UDP) {
+            if body[0] != 0x45 || !matches!(body[9], ICMP | UDP | TCP) {
                 return Err(Error::Unsupported);
             }
             let fragment = u16::from_be_bytes([body[6], body[7]]);
@@ -215,33 +286,39 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
             if internet_checksum(&body[..IPV4_HEADER]) != 0 {
                 return Err(Error::Checksum);
             }
-            let kind = if body[9] == UDP {
+            let (kind, header_size) = if body[9] == TCP {
+                (Protocol::Tcp(read_tcp(body, transport)?), TCP_HEADER)
+            } else if body[9] == UDP {
                 let word = |i| u16::from_be_bytes([transport[i], transport[i + 1]]);
                 if usize::from(word(4)) != transport.len() {
                     return Err(Error::Header);
                 }
-                if word(6) != 0 && udp_checksum(body, transport) != 0 {
+                if word(6) != 0 && transport_checksum(UDP, body, transport) != 0 {
                     return Err(Error::Checksum);
                 }
-                Protocol::Udp {
-                    source: NonZeroU16::new(word(0)).ok_or(Error::Unsupported)?,
-                    destination: NonZeroU16::new(word(2)).ok_or(Error::Unsupported)?,
-                }
+                (
+                    Protocol::Udp {
+                        source: NonZeroU16::new(word(0)).ok_or(Error::Unsupported)?,
+                        destination: NonZeroU16::new(word(2)).ok_or(Error::Unsupported)?,
+                    },
+                    TRANSPORT_HEADER,
+                )
             } else {
                 if internet_checksum(transport) != 0 {
                     return Err(Error::Checksum);
                 }
-                match [transport[0], transport[1]] {
+                let kind = match [transport[0], transport[1]] {
                     [8, 0] => Protocol::EchoRequest,
                     [0, 0] => Protocol::EchoReply,
                     _ => return Err(Error::Unsupported),
-                }
+                };
+                (kind, TRANSPORT_HEADER)
             };
             (
                 ip(&body[12..16])?,
                 ip(&body[16..20])?,
                 kind,
-                transport[TRANSPORT_HEADER..].to_vec(),
+                transport[header_size..].to_vec(),
             )
         }
         _ => return Err(Error::Unsupported),
@@ -339,6 +416,49 @@ mod tests {
         bytes[start + 6..start + 8].fill(0);
         reseal_frame(&mut bytes);
         assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+    }
+
+    #[test]
+    fn tcp_wire_vector_covers_pseudoheader_flags_padding_and_odd_payload() {
+        let header = TcpHeader {
+            source: NonZeroU16::new(5000).unwrap(),
+            destination: NonZeroU16::new(80).unwrap(),
+            sequence: 0x0102_0304,
+            acknowledgment: 0x1020_3040,
+            flags: TcpFlags::Ack,
+        };
+        let mut frame = fixture(Protocol::Tcp(header));
+        frame.data = vec![0xde, 0xad, 1];
+        let mut bytes = encode(&frame).unwrap();
+        let start = ETH_HEADER + IPV4_HEADER;
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(bytes[ETH_HEADER + 9], 6);
+        assert_eq!(headers(&bytes).unwrap().bytes().len(), start + TCP_HEADER);
+        assert_eq!(
+            &bytes[start..start + 23],
+            &[
+                0x13, 0x88, 0, 0x50, 1, 2, 3, 4, 0x10, 0x20, 0x30, 0x40, 0x50, 0x10, 0xff, 0xff,
+                0xf3, 0xe1, 0, 0, 0xde, 0xad, 1
+            ]
+        );
+        assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
+        bytes[start + 22] ^= 1;
+        reseal_frame(&mut bytes);
+        assert_eq!(decode(&bytes, 9), Err(Error::Checksum));
+        bytes[start + 22] ^= 1;
+        bytes[start + 12] = 0x60; // unsupported options
+        reseal_frame(&mut bytes);
+        assert_eq!(decode(&bytes, 9), Err(Error::Header));
+
+        frame.data = vec![0; MAX_TCP_DATA + 1];
+        assert_eq!(encode(&frame), Err(Error::Mtu));
+        frame.data.truncate(1);
+        frame.kind = Protocol::Tcp(TcpHeader {
+            flags: TcpFlags::Syn,
+            acknowledgment: 0,
+            ..header
+        });
+        assert_eq!(encode(&frame), Err(Error::Header));
     }
 
     #[test]

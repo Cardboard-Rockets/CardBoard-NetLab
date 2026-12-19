@@ -253,3 +253,13 @@ through the exact CLI sequence in the automated integration test, not
 through five native windows. The full local gate passed (110 tests,
 Clippy, release build and 202 dependency licenses); no Cisco state changed.
 LAB-02/03 and remaining Stage 06 work are not accepted yet.
+
+## TCP groundwork: virtual wire format
+
+The virtual Ethernet/IPv4 codec now reads and writes TCP's 20-byte
+base header, sequence and acknowledgment numbers, supported flags and
+mandatory pseudoheader checksum. No options, fragments, urgent data or
+host sockets. TCP preserves odd-sized payload and excludes Ethernet
+padding; the packet trace retains the full fixed protocol header.
+This change alone is not a TCP connection or TEST-TCP-01 acceptance.
+See [RFC 9293 §3.1](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.1).
