@@ -1,7 +1,7 @@
 //! Ethernet II with ARP and fixed-header IPv4/ICMP echo and UDP, on virtual links only.
 //! As at a MAC service boundary, preamble and FCS are not included.
 
-use super::{Frame, Mac, Protocol};
+use super::{Frame, FrameHeaders, Mac, Protocol};
 use std::{net::Ipv4Addr, num::NonZeroU16};
 
 pub(super) const ETH_HEADER: usize = 14;
@@ -14,6 +14,7 @@ const ICMP: u8 = 1;
 pub(super) const MAX_TRANSPORT_DATA: usize = MTU - IPV4_HEADER - TRANSPORT_HEADER;
 const ARP_HEADER: [u8; 6] = [0, 1, 8, 0, 6, 4];
 const ARP_SIZE: usize = 28;
+pub(super) const OBSERVED_HEADER_LEN: usize = ETH_HEADER + ARP_SIZE;
 const ETH_IPV4: u16 = 0x0800;
 const ETH_ARP: u16 = 0x0806;
 
@@ -116,6 +117,12 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
         }
     }
     Ok(bytes)
+}
+
+// Only called with successfully encoded or decoded bytes.
+pub(super) fn headers(bytes: &[u8]) -> Option<FrameHeaders> {
+    let header = bytes.get(..OBSERVED_HEADER_LEN)?.try_into().ok()?;
+    Some(FrameHeaders(header))
 }
 
 pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
@@ -229,6 +236,9 @@ mod tests {
             assert_eq!(bytes.len(), 60);
             assert_eq!(&bytes[12..20], &[0x08, 0x06, 0, 1, 8, 0, 6, 4]);
             assert_eq!(&bytes[28..32], &[192, 0, 2, 1]);
+            let header = headers(&bytes).unwrap();
+            assert_eq!(header.addresses(), (frame.source, frame.target));
+            assert_eq!(header.ipv4(), None);
             assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
         }
     }

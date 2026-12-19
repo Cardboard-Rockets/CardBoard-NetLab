@@ -75,6 +75,11 @@ enum Text {
     PduLiveTime,
     PduActive,
     PduLiveSnapshot,
+    PduFilter,
+    PduNoEvents,
+    PduFailures,
+    PduAllKinds,
+    PduHeaderBytes,
     EchoProject,
     EchoSelectSource,
     EchoTarget,
@@ -227,6 +232,11 @@ impl Locale {
             PduPause => ("Pause", "Пауза"),
             PduLiveTime => ("Virtual tick", "Виртуальный такт"),
             PduActive => ("Probe in progress", "Пакет в пути"),
+            PduFilter => ("Filter event list", "Фильтр событий"),
+            PduNoEvents => ("No matching events.", "Нет подходящих событий."),
+            PduFailures => ("Drops", "Сбросы"),
+            PduAllKinds => ("All", "Все"),
+            PduHeaderBytes => ("Captured header bytes", "Байты заголовка"),
             PduLiveSnapshot => (
                 "Runs on a copy of the topology · 1 tick = 100 µs",
                 "Запуск на снимке топологии · 1 такт = 100 мкс",
@@ -732,6 +742,49 @@ enum PingMode {
     Example,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EventFilter {
+    #[default]
+    All,
+    Arp,
+    Icmp,
+    Drops,
+}
+
+impl EventFilter {
+    fn accepts(self, action: netlab_packet_core::Action) -> bool {
+        use netlab_packet_core::{Action, Protocol};
+        match self {
+            Self::All => true,
+            Self::Arp => matches!(
+                action,
+                Action::ArpRetry { .. }
+                    | Action::Sent {
+                        protocol: Protocol::ArpRequest | Protocol::ArpReply,
+                        ..
+                    }
+                    | Action::Received {
+                        protocol: Protocol::ArpRequest | Protocol::ArpReply,
+                        ..
+                    }
+            ),
+            Self::Icmp => matches!(
+                action,
+                Action::Complete { .. }
+                    | Action::Sent {
+                        protocol: Protocol::EchoRequest | Protocol::EchoReply,
+                        ..
+                    }
+                    | Action::Received {
+                        protocol: Protocol::EchoRequest | Protocol::EchoReply,
+                        ..
+                    }
+            ),
+            Self::Drops => matches!(action, Action::Dropped { .. }),
+        }
+    }
+}
+
 struct Desktop {
     workspace: Workspace,
     locale: Locale,
@@ -748,6 +801,7 @@ struct Desktop {
     pdu_source: Option<NodeId>,
     pdu_target: Option<NodeId>,
     pdu_event: Option<usize>,
+    pdu_filter: EventFilter,
     pdu_session: Option<netlab_packet_core::EchoSession>,
     pdu_playback: Option<(Instant, Tick)>,
     serial_result: Option<SerialResult>,
@@ -786,6 +840,7 @@ impl Desktop {
             pdu_source: None,
             pdu_target: None,
             pdu_event: None,
+            pdu_filter: EventFilter::default(),
             pdu_session: None,
             pdu_playback: None,
             serial_result: None,
@@ -1166,7 +1221,30 @@ impl Desktop {
                         } else {
                             Text::PduSnapshot
                         }));
-                        let total = report.trace.len();
+                        let previous_filter = self.pdu_filter;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr(Text::PduFilter));
+                            for (filter, label) in [
+                                (EventFilter::All, tr(Text::PduAllKinds)),
+                                (EventFilter::Arp, "ARP"),
+                                (EventFilter::Icmp, "ICMP"),
+                                (EventFilter::Drops, tr(Text::PduFailures)),
+                            ] {
+                                ui.selectable_value(&mut self.pdu_filter, filter, label);
+                            }
+                        });
+                        if previous_filter != self.pdu_filter {
+                            self.pdu_event = None;
+                        }
+                        let events: Vec<_> = report
+                            .trace
+                            .iter()
+                            .filter(|entry| self.pdu_filter.accepts(entry.action))
+                            .collect();
+                        let total = events.len();
+                        if total == 0 {
+                            ui.label(tr(Text::PduNoEvents));
+                        }
                         ui.horizontal_wrapped(|ui| {
                             let prev = self.pdu_event.and_then(|index| index.checked_sub(1));
                             let next = match self.pdu_event {
@@ -1201,10 +1279,9 @@ impl Desktop {
                                 ui.monospace(format!("{}/{}", index + 1, total));
                             }
                         });
-                        if let Some(entry) =
-                            self.pdu_event.and_then(|index| report.trace.get(index))
-                        {
+                        if let Some(entry) = self.pdu_event.and_then(|index| events.get(index)) {
                             ui.monospace(lab_trace(self.locale, entry));
+                            packet_headers(ui, self.locale, entry.action);
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_salt("pdu-events")
@@ -1214,8 +1291,18 @@ impl Desktop {
                                     ui.text_style_height(&egui::TextStyle::Monospace),
                                     total,
                                     |ui, rows| {
-                                        for entry in &report.trace[rows] {
-                                            ui.monospace(lab_trace(self.locale, entry));
+                                        for index in rows {
+                                            let entry = events[index];
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    RichText::new(lab_trace(self.locale, entry))
+                                                        .monospace(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.pdu_event = Some(index);
+                                            }
                                         }
                                     },
                                 );
@@ -1637,6 +1724,7 @@ impl Desktop {
         self.lab_report = None;
         self.pdu_session = None;
         self.pdu_playback = None;
+        self.pdu_filter = EventFilter::default();
         self.pdu_source = None;
         self.pdu_target = None;
         self.pdu_event = None;
@@ -2155,18 +2243,54 @@ fn pick_pdu_device(
         });
 }
 
+fn packet_headers(ui: &mut egui::Ui, locale: Locale, action: netlab_packet_core::Action) {
+    use netlab_packet_core::Action;
+    let headers = match action {
+        Action::Sent { headers, .. } | Action::Received { headers, .. } => headers,
+        _ => return,
+    };
+    let mac = |bytes: [u8; 6]| bytes.map(|b| format!("{b:02x}")).join(":");
+    let (source_mac, target_mac) = headers.macs();
+    let (source_ip, target_ip) = headers.addresses();
+    ui.monospace(format!(
+        "Ethernet II 0x{:04X} · {} → {}",
+        headers.ethernet_type(),
+        mac(source_mac),
+        mac(target_mac),
+    ));
+    if let Some((ttl, length)) = headers.ipv4() {
+        ui.monospace(format!(
+            "IPv4 {source_ip} → {target_ip} · TTL {ttl} · {length} B"
+        ));
+    } else {
+        ui.monospace(format!("ARP {source_ip} → {target_ip}"));
+    }
+    ui.collapsing(locale.get(Text::PduHeaderBytes), |ui| {
+        for line in headers.bytes().chunks(14) {
+            let code = line
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            ui.monospace(code);
+        }
+    });
+}
+
 fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
     use netlab_packet_core::Action;
     let location = |port: Endpoint| format!("{}:{}", port.node.get(), port.port + 1);
     let tr = |key| locale.get(key);
     let detail = match entry.action {
-        Action::Sent { from, to, protocol } => format!(
+        Action::Sent {
+            from, to, protocol, ..
+        } => format!(
             "{protocol:?} · {} · {} → {}",
             tr(Text::TraceSent),
             location(from),
             location(to)
         ),
-        Action::Received { at, protocol } => format!(
+        Action::Received { at, protocol, .. } => format!(
             "{protocol:?} · {} · {}",
             tr(Text::TraceReceived),
             location(at)

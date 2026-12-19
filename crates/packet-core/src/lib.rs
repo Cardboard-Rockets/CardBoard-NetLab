@@ -76,16 +76,57 @@ pub enum Drop {
     NoUdpDelivery,
 }
 
+/// The exact Ethernet, ARP or fixed IPv4+transport headers from one observed
+/// frame. Payload and Ethernet padding are not stored in the event list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameHeaders([u8; wire::OBSERVED_HEADER_LEN]);
+
+impl FrameHeaders {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn macs(&self) -> ([u8; 6], [u8; 6]) {
+        let [d0, d1, d2, d3, d4, d5, s0, s1, s2, s3, s4, s5, ..] = self.0;
+        ([s0, s1, s2, s3, s4, s5], [d0, d1, d2, d3, d4, d5])
+    }
+
+    pub fn ethernet_type(&self) -> u16 {
+        u16::from_be_bytes([self.0[12], self.0[13]])
+    }
+
+    pub fn addresses(&self) -> (Ipv4Addr, Ipv4Addr) {
+        let ([a, b, c, d], [e, f, g, h]) = match self.ethernet_type() {
+            0x0806 => (
+                [self.0[28], self.0[29], self.0[30], self.0[31]],
+                [self.0[38], self.0[39], self.0[40], self.0[41]],
+            ),
+            _ => (
+                [self.0[26], self.0[27], self.0[28], self.0[29]],
+                [self.0[30], self.0[31], self.0[32], self.0[33]],
+            ),
+        };
+        (Ipv4Addr::new(a, b, c, d), Ipv4Addr::new(e, f, g, h))
+    }
+
+    pub fn ipv4(&self) -> Option<(u8, u16)> {
+        (self.ethernet_type() == 0x0800)
+            .then(|| (self.0[22], u16::from_be_bytes([self.0[16], self.0[17]])))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Sent {
         from: Endpoint,
         to: Endpoint,
         protocol: Protocol,
+        headers: FrameHeaders,
     },
     Received {
         at: Endpoint,
         protocol: Protocol,
+        headers: FrameHeaders,
     },
     Learned {
         at: Endpoint,
@@ -624,10 +665,15 @@ impl Lab<'_> {
         } else if let Some(delivery) = self.pending.remove(&timer.id) {
             match wire::decode(&delivery.bytes, delivery.remaining) {
                 Ok(frame) => {
+                    let Some(headers) = wire::headers(&delivery.bytes) else {
+                        self.frame_drop(delivery.at, Drop::InvalidFrame);
+                        self.settle(false);
+                        return true;
+                    };
                     let counters = self.counters.entry(delivery.at).or_default();
                     counters.frames_received += 1;
                     counters.bytes_received += delivery.bytes.len() as u64;
-                    self.receive(delivery.at, frame);
+                    self.receive(delivery.at, frame, headers);
                 }
                 Err(error) => self.frame_drop(delivery.at, frame_drop_reason(error)),
             }
@@ -798,6 +844,10 @@ impl Lab<'_> {
                 return;
             }
         };
+        let Some(headers) = wire::headers(&bytes) else {
+            self.frame_drop(from, Drop::InvalidFrame);
+            return;
+        };
         let payload = bytes.len() - wire::ETH_HEADER;
         for (port, settings) in [(from, tx), (to, rx)] {
             if payload > usize::from(settings.mtu) {
@@ -842,16 +892,18 @@ impl Lab<'_> {
                     from,
                     to,
                     protocol: frame.kind,
+                    headers,
                 });
             }
             _ => self.frame_drop(from, Drop::QueueBudget),
         }
     }
 
-    fn receive(&mut self, at: Endpoint, frame: Frame) {
+    fn receive(&mut self, at: Endpoint, frame: Frame, headers: FrameHeaders) {
         self.log(Action::Received {
             at,
             protocol: frame.kind,
+            headers,
         });
         match self.project.node(at.node).map(|node| node.profile) {
             Some(Profile::Switch) => self.switch(at, frame),

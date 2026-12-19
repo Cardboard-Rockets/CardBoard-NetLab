@@ -135,3 +135,13 @@ source port shut down, a manual step reached tick 80 and held there, then
 play reached tick 240 and reported DisabledPort/NoArpReply. Disposable
 topology closed. Full workspace gate: 46 tests; release and dev app built.
 Filtering, header inspection and the full stage acceptance matrix remain open.
+
+Eleventh checkpoint (REQ-31/32): the event list can show all events, ARP,
+ICMP, or drops without changing the engine. Click an ingress/egress row to
+inspect observed MAC/IP addresses, EtherType, IPv4 TTL/length and exact 42
+header bytes from the encoded/decoded frame, without retaining its payload.
+On Mac, ICMP filtering hid ARP, an Echo Request exposed EtherType 0x0800,
+TTL 64, IPv4 length 60 and matching captured bytes; ARP exposed 0x0806 and
+expected addresses; Drops showed DisabledPort and NoArpReply. No project
+state changed. Existing ID/packet tests and known wire vectors passed.
+Full workspace gate: 46 tests; release and dev app built.
