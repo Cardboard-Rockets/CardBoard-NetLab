@@ -1,4 +1,4 @@
-//! Validated DHCPv4 pool boundaries and lease state for simulated services.
+//! DHCPv4 lease state for simulated services. Pool settings live in topology.
 //!
 //! This file does not send packets, allocate a host address, or touch the OS.
 
@@ -7,129 +7,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
     num::NonZeroU64,
-    ops::RangeInclusive,
 };
 
-const MAX_SLOTS: u32 = 4096;
-const MAX_EXCLUSIONS: usize = 256;
-
-fn ordinary_unicast(ip: Ipv4Addr) -> bool {
-    matches!(ip.octets()[0], 1..=126 | 128..=223)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PoolError {
-    InvalidPrefix,
-    InvalidSize,
-    InvalidStart,
-    InvalidEnd,
-    InvalidExclusion,
-    InvalidGateway,
-    InvalidDns,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Pool {
-    first: u32,
-    last: u32,
-    prefix: u8,
-    gateway: Option<Ipv4Addr>,
-    dns: Option<Ipv4Addr>,
-    exclusions: Vec<RangeInclusive<u32>>,
-}
-
-impl Pool {
-    /// The configured slot count includes excluded positions. Exclusions
-    /// never expand the configured window into an adjacent range.
-    pub fn new(
-        start: Ipv4Addr,
-        prefix: u8,
-        slots: u32,
-        gateway: Option<Ipv4Addr>,
-        dns: Option<Ipv4Addr>,
-        exclusions: &[RangeInclusive<Ipv4Addr>],
-    ) -> Result<Self, PoolError> {
-        if !(1..=30).contains(&prefix) {
-            return Err(PoolError::InvalidPrefix);
-        }
-        if !(1..=MAX_SLOTS).contains(&slots) {
-            return Err(PoolError::InvalidSize);
-        }
-        let first = u32::from(start);
-        let mask = u32::MAX << (32 - prefix);
-        let network = first & mask;
-        let broadcast = network | !mask;
-        let usable = |ip| network < ip && ip < broadcast;
-        if !usable(first) || !ordinary_unicast(start) {
-            return Err(PoolError::InvalidStart);
-        }
-        let last = first
-            .checked_add(slots - 1)
-            .filter(|&ip| usable(ip) && ordinary_unicast(Ipv4Addr::from(ip)))
-            .ok_or(PoolError::InvalidEnd)?;
-        if gateway.is_some_and(|ip| !usable(u32::from(ip)) || !ordinary_unicast(ip)) {
-            return Err(PoolError::InvalidGateway);
-        }
-        if dns.is_some_and(|ip| !ordinary_unicast(ip)) {
-            return Err(PoolError::InvalidDns);
-        }
-        if exclusions.len() > MAX_EXCLUSIONS {
-            return Err(PoolError::InvalidExclusion);
-        }
-        let mut excluded = Vec::with_capacity(exclusions.len());
-        for range in exclusions {
-            let from = u32::from(*range.start());
-            let to = u32::from(*range.end());
-            if from > to || !usable(from) || !usable(to) {
-                return Err(PoolError::InvalidExclusion);
-            }
-            excluded.push(from..=to);
-        }
-        excluded.sort_unstable_by_key(|range| (*range.start(), *range.end()));
-        Ok(Self {
-            first,
-            last,
-            prefix,
-            gateway,
-            dns,
-            exclusions: excluded,
-        })
-    }
-
-    pub fn prefix(&self) -> u8 {
-        self.prefix
-    }
-
-    pub fn gateway(&self) -> Option<Ipv4Addr> {
-        self.gateway
-    }
-
-    pub fn dns(&self) -> Option<Ipv4Addr> {
-        self.dns
-    }
-
-    pub(crate) fn matches_interface(&self, address: Ipv4Addr, prefix: u8) -> bool {
-        if self.prefix != prefix {
-            return false;
-        }
-        let mask = u32::MAX << (32 - prefix);
-        u32::from(address) & mask == self.first & mask
-    }
-
-    pub fn offers(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
-        (self.first..=self.last)
-            .map(Ipv4Addr::from)
-            .filter(|&candidate| self.can_offer(candidate))
-    }
-
-    pub fn can_offer(&self, candidate: Ipv4Addr) -> bool {
-        let ip = u32::from(candidate);
-        self.gateway != Some(candidate)
-            && self.dns != Some(candidate)
-            && (self.first..=self.last).contains(&ip)
-            && !self.exclusions.iter().any(|range| range.contains(&ip))
-    }
-}
+pub use netlab_topology::{DhcpPool as Pool, DhcpPoolError as PoolError};
 
 /// Identity derived from the simulated Ethernet hardware address.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

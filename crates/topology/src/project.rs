@@ -1,4 +1,6 @@
-use crate::{Applied, Command, CopperWiring, Endpoint, Error, Medium, NodeId, Profile, Topology};
+use crate::{
+    Applied, Command, CopperWiring, DhcpPool, Endpoint, Error, Medium, NodeId, Profile, Topology,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -110,6 +112,10 @@ pub struct PortConfig {
     disabled_ports: BTreeSet<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_ipv4: Option<HostIpv4>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dhcp_client: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dhcp_pools: BTreeMap<u16, DhcpPool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -511,9 +517,73 @@ impl Project {
         if let Some(value) = value {
             HostIpv4::new(value.address, value.prefix)?;
         }
-        self.configs.entry(node).or_default().running.host_ipv4 = value;
+        let running = &mut self.configs.entry(node).or_default().running;
+        running.host_ipv4 = value;
+        running.dhcp_client = false;
         self.prune(node);
         Ok(())
+    }
+
+    fn permits_dhcp_client(&self, node: NodeId) -> bool {
+        self.node(node)
+            .is_some_and(|node| node.profile == Profile::Computer)
+    }
+
+    fn permits_dhcp_service(&self, end: Endpoint) -> bool {
+        self.node(end.node).is_some_and(|node| {
+            matches!(node.profile, Profile::Server | Profile::Router)
+                && node.profile.ports().get(usize::from(end.port)) == Some(&Medium::Copper)
+        })
+    }
+
+    pub fn dhcp_client(&self, node: NodeId, startup: bool) -> bool {
+        self.config_for(node, startup)
+            .is_some_and(|state| state.dhcp_client)
+    }
+
+    pub fn set_running_dhcp_client(&mut self, node: NodeId, enabled: bool) -> Result<(), Error> {
+        if !self.permits_dhcp_client(node) {
+            return Err(Error::InvalidDhcpEndpoint);
+        }
+        let running = &mut self.configs.entry(node).or_default().running;
+        if enabled {
+            running.host_ipv4 = None;
+        }
+        running.dhcp_client = enabled;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn dhcp_pool(&self, end: Endpoint, startup: bool) -> Option<&DhcpPool> {
+        self.config_for(end.node, startup)?
+            .dhcp_pools
+            .get(&end.port)
+    }
+
+    pub fn set_running_dhcp_pool(
+        &mut self,
+        end: Endpoint,
+        pool: Option<DhcpPool>,
+    ) -> Result<(), Error> {
+        if !self.permits_dhcp_service(end) {
+            return Err(Error::InvalidDhcpEndpoint);
+        }
+        let pools = &mut self.configs.entry(end.node).or_default().running.dhcp_pools;
+        if let Some(pool) = pool {
+            pools.insert(end.port, pool);
+        } else {
+            pools.remove(&end.port);
+        }
+        self.prune(end.node);
+        Ok(())
+    }
+
+    pub fn has_dhcp_settings(&self) -> bool {
+        self.configs.values().any(|config| {
+            [&config.running, &config.startup]
+                .into_iter()
+                .any(|ports| ports.dhcp_client || !ports.dhcp_pools.is_empty())
+        })
     }
 
     pub fn has_host_ipv4(&self) -> bool {
@@ -694,6 +764,14 @@ impl Project {
                             || !settings.valid()
                             || *settings == CopperSettings::default()
                     })
+                || [&config.running, &config.startup].into_iter().any(|ports| {
+                    (ports.dhcp_client
+                        && (!self.permits_dhcp_client(node) || ports.host_ipv4.is_some()))
+                        || ports
+                            .dhcp_pools
+                            .keys()
+                            .any(|&port| !self.permits_dhcp_service(Endpoint { node, port }))
+                })
                 || [&config.running, &config.startup].into_iter().any(|ports| {
                     ports.device_hostname.as_deref().is_some_and(|name| {
                         !self.accepts_hostname(node) || !Self::valid_device_hostname(name)

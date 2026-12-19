@@ -18,6 +18,7 @@ const COPPER_PORT: &str = "copper-port";
 const COPPER_WIRING: &str = "copper-wiring";
 const DEVICE_POWER: &str = "device-power";
 const DEVICE_CLI: &str = "device-cli-config";
+const DHCP_SETTINGS: &str = "dhcp-settings";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -83,6 +84,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_copper_wiring(), COPPER_WIRING),
         (project.has_power_overrides(), DEVICE_POWER),
         (project.has_device_cli_configuration(), DEVICE_CLI),
+        (project.has_dhcp_settings(), DHCP_SETTINGS),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -188,7 +190,13 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         || manifest.required_features.iter().any(|feature| {
             !matches!(
                 feature.as_str(),
-                HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT | COPPER_WIRING | DEVICE_POWER | DEVICE_CLI
+                HOST_IPV4
+                    | SERIAL_CLOCK
+                    | COPPER_PORT
+                    | COPPER_WIRING
+                    | DEVICE_POWER
+                    | DEVICE_CLI
+                    | DHCP_SETTINGS
             )
         })
     {
@@ -467,6 +475,95 @@ mod tests {
         assert_eq!(restored.host_ipv4(host, false), Some(first));
         assert!(HostIpv4::new("127.0.0.1".parse().unwrap(), 24).is_err());
         assert!(HostIpv4::new("192.0.2.1".parse().unwrap(), 33).is_err());
+    }
+
+    #[test]
+    fn dhcp_settings_roundtrip_without_storing_a_lease() {
+        use netlab_topology::{DhcpPool, HostIpv4};
+        let mut project = Project::from_topology(fixture());
+        let client = project
+            .nodes()
+            .find(|(_, node)| node.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        let Applied::NodeAdded(router) = project
+            .apply(Command::Add {
+                profile: Profile::Router,
+                name: "Router".into(),
+                position: Position { x: 30, y: 30 },
+            })
+            .unwrap()
+        else {
+            panic!("router missing");
+        };
+        let end = Endpoint {
+            node: router,
+            port: 0,
+        };
+        let ip = |last| std::net::Ipv4Addr::new(192, 168, 10, last);
+        let saved = DhcpPool::new(
+            ip(10),
+            24,
+            5,
+            Some(ip(1)),
+            Some(ip(2)),
+            &[ip(11)..=ip(12), ip(14)..=ip(14)],
+        )
+        .unwrap();
+        let live = DhcpPool::new(ip(20), 24, 7, None, None, &[]).unwrap();
+        let manual = HostIpv4::new(ip(40), 24).unwrap();
+        project.set_running_host_ipv4(client, Some(manual)).unwrap();
+        project.copy_running_to_startup(client).unwrap();
+        project.set_running_dhcp_client(client, true).unwrap();
+        project
+            .set_running_dhcp_pool(end, Some(saved.clone()))
+            .unwrap();
+        project.copy_running_to_startup(router).unwrap();
+        project
+            .set_running_dhcp_pool(end, Some(live.clone()))
+            .unwrap();
+
+        assert_eq!(required_features(&project), vec![HOST_IPV4, DHCP_SETTINGS]);
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut restored = read_from(archive).unwrap().project;
+        assert_eq!(restored, project);
+        assert!(restored.dhcp_client(client, false));
+        assert!(!restored.dhcp_client(client, true));
+        assert_eq!(restored.host_ipv4(client, false), None);
+        assert_eq!(restored.host_ipv4(client, true), Some(manual));
+        assert_eq!(restored.dhcp_pool(end, true), Some(&saved));
+        assert_eq!(restored.dhcp_pool(end, false), Some(&live));
+        restored.restore_startup(router).unwrap();
+        assert_eq!(restored.dhcp_pool(end, false), Some(&saved));
+        restored
+            .set_running_host_ipv4(client, Some(manual))
+            .unwrap();
+        assert!(!restored.dhcp_client(client, false));
+    }
+
+    #[test]
+    fn dhcp_snapshot_rejects_bad_settings_and_wrong_profiles() {
+        let project = Project::from_topology(fixture());
+        let decode =
+            |value: &str| serde_json::from_str::<netlab_topology::ConfigurationSnapshot>(value);
+        let conflicted = r#"[[1,{"running":{"disabled_ports":[],"dhcp_client":true,"host_ipv4":{"address":"192.168.10.2","prefix":24}},"startup":{"disabled_ports":[]}}]]"#;
+        let wrong_client = r#"[[2,{"running":{"disabled_ports":[],"dhcp_client":true},"startup":{"disabled_ports":[]}}]]"#;
+        for data in [conflicted, wrong_client] {
+            assert!(
+                project
+                    .clone()
+                    .with_configuration(decode(data).unwrap())
+                    .is_err()
+            );
+        }
+        let pool_on_pc = r#"[[1,{"running":{"disabled_ports":[],"dhcp_pools":{"0":{"start":"192.168.10.10","slots":3,"prefix":24,"gateway":null,"dns":null,"exclusions":[]}}},"startup":{"disabled_ports":[]}}]]"#;
+        assert!(
+            project
+                .with_configuration(decode(pool_on_pc).unwrap())
+                .is_err()
+        );
+        let overflowing = pool_on_pc.replace("\"slots\":3", "\"slots\":4097");
+        assert!(decode(&overflowing).is_err());
     }
 
     #[test]

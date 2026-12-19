@@ -78,3 +78,15 @@ with `DeviceUnpowered`, no ACK and no client address. The full local gate
 passed: 84 tests, Clippy, release build and 202 dependency licenses.
 This is not LAB-02 acceptance yet: no native setup, persistence, retry or
 on-wire release/renew, and no dynamic topology changes within one session.
+
+## Checkpoint: persisted DHCP settings, not leases
+
+The topology owns one validated pool type shared by simulation and CNL.
+Router/server pools are scoped to copper interfaces. The PC stores an
+exclusive static/DHCP mode; switching modes does not save a runtime lease.
+Running and startup are separate and use the existing copy/reload semantics.
+CNL marks the extension as `dhcp-settings`, rejects malformed ranges and
+invalid endpoints, and keeps earlier files without DHCP settings readable.
+The configured runtime rejects a disabled service or a static client.
+Local gate: 87 tests, Clippy, release build and 202 dependency licenses.
+Native configuration and CNL round-trip through the GUI remain to be checked.

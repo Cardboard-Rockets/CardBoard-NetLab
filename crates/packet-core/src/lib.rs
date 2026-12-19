@@ -688,6 +688,7 @@ pub struct DhcpSession<'a> {
     book: dhcp::LeaseBook,
     in_use: BTreeSet<Ipv4Addr>,
     acknowledged: BTreeSet<Endpoint>,
+    require_client_mode: bool,
     now: Tick,
 }
 
@@ -735,8 +736,21 @@ impl<'a> DhcpSession<'a> {
             pool,
             in_use,
             acknowledged: BTreeSet::new(),
+            require_client_mode: false,
             now: Tick(0),
         })
+    }
+
+    /// Starts a service explicitly enabled in the project configuration.
+    /// Only clients whose running mode is DHCP may acquire addresses.
+    pub fn configured(project: &'a Project, receiver: Endpoint) -> Result<Self, Error> {
+        let pool = project
+            .dhcp_pool(receiver, false)
+            .cloned()
+            .ok_or(Error::InvalidDhcpService)?;
+        let mut service = Self::new(project, receiver, pool)?;
+        service.require_client_mode = true;
+        Ok(service)
     }
 
     pub fn time(&self) -> Tick {
@@ -800,6 +814,9 @@ impl<'a> DhcpSession<'a> {
     /// Schedule one same-segment acquisition and retain only an acknowledged
     /// address as client state. Traces use a single monotonic virtual timeline.
     pub fn acquire(&mut self, source: Endpoint, transaction: u32) -> Result<DhcpReport, Error> {
+        if self.require_client_mode && !self.project.dhcp_client(source.node, false) {
+            return Err(Error::InvalidDhcpService);
+        }
         let client_mac = dhcp_endpoints(self.project, source, self.receiver)?;
         let exchange = DhcpExchange {
             receiver: self.receiver,
@@ -1907,6 +1924,32 @@ mod tests {
         assert_eq!(session.address(first), None);
         assert!(session.address(second).is_some());
         assert_eq!(project.host_ipv4(first.node, false), None);
+    }
+
+    #[test]
+    fn configured_dhcp_respects_explicit_service_and_client_modes() {
+        let (mut project, first, receiver) = discovery_fixture(Profile::Server);
+        configure_dhcp_server(&mut project, receiver, Profile::Server);
+        let start = Ipv4Addr::new(192, 168, 10, 10);
+        let pool = dhcp::Pool::new(start, 24, 2, None, None, &[]).unwrap();
+        assert!(matches!(
+            DhcpSession::configured(&project, receiver),
+            Err(Error::InvalidDhcpService)
+        ));
+        project.set_running_dhcp_pool(receiver, Some(pool)).unwrap();
+        assert!(matches!(
+            DhcpSession::configured(&project, receiver)
+                .unwrap()
+                .acquire(first, 1),
+            Err(Error::InvalidDhcpService)
+        ));
+        project.set_running_dhcp_client(first.node, true).unwrap();
+        let report = DhcpSession::configured(&project, receiver)
+            .unwrap()
+            .acquire(first, 2)
+            .unwrap();
+        assert_eq!(report.address.unwrap().lease.address, start);
+        assert!(project.host_ipv4(first.node, false).is_none());
     }
 
     fn udp_fixture(hosts: &[Host; 2]) -> (UdpSend<'static>, UdpBinding) {
