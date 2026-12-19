@@ -166,6 +166,13 @@ pub const MAX_NODES: usize = 4096;
 pub const MAX_LINKS: usize = 16384;
 
 impl Topology {
+    /// Adopt a previous editor state without recycling identifiers from its future.
+    pub fn historical(mut self, current: &Self) -> Self {
+        self.next_node = self.next_node.max(current.next_node);
+        self.next_link = self.next_link.max(current.next_link);
+        self
+    }
+
     pub fn snapshot(&self) -> TopologySnapshot {
         TopologySnapshot {
             next_node: self.next_node,

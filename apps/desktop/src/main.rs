@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZeroUsize,
+};
 
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Stroke, Vec2};
 use netlab_simulation_core::{Applied, Command, DeviceId, Engine, Limits, Snapshot, Step, Tick};
@@ -51,6 +54,8 @@ enum Text {
     AddServer,
     Server,
     File,
+    Undo,
+    Redo,
     Open,
     Save,
     SaveAs,
@@ -105,6 +110,8 @@ impl Locale {
             AddServer => ("Add server", "Добавить сервер"),
             Server => ("Server", "Сервер"),
             File => ("File", "Файл"),
+            Undo => ("Undo", "Отменить"),
+            Redo => ("Redo", "Повторить"),
             Open => ("Open…", "Открыть…"),
             Save => ("Save", "Сохранить"),
             SaveAs => ("Save as…", "Сохранить как…"),
@@ -223,12 +230,23 @@ impl Kind {
         }
     }
 }
+const HISTORY_LIMIT: usize = 24;
+
+fn remember(history: &mut VecDeque<Topology>, state: Topology) {
+    if history.len() >= HISTORY_LIMIT {
+        history.pop_front();
+    }
+    history.push_back(state);
+}
+
 struct Workspace {
     engine: Engine,
     topology: Topology,
     runtime: BTreeMap<NodeId, DeviceId>,
     selected: Option<NodeId>,
     dirty: bool,
+    undo: VecDeque<Topology>,
+    redo: VecDeque<Topology>,
 }
 impl Workspace {
     fn new() -> Self {
@@ -241,6 +259,8 @@ impl Workspace {
             runtime: BTreeMap::new(),
             selected: None,
             dirty: false,
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
         }
     }
     fn with_topology(topology: Topology) -> Option<Self> {
@@ -255,6 +275,7 @@ impl Workspace {
         Some(ws)
     }
     fn add(&mut self, kind: Kind) -> bool {
+        let previous = self.topology.clone();
         let i = self.topology.nodes().count() as i32;
         let Ok(Applied::Device(runtime)) = self.engine.apply(Command::AddDevice) else {
             return false;
@@ -272,16 +293,60 @@ impl Workspace {
         };
         self.runtime.insert(id, runtime);
         self.selected = Some(id);
-        self.dirty = true;
+        self.record(previous);
         true
     }
+    fn record(&mut self, previous: Topology) {
+        remember(&mut self.undo, previous);
+        self.redo.clear();
+        self.dirty = true;
+    }
     fn change(&mut self, command: Change) -> bool {
-        if self.topology.apply(command).is_ok() {
-            self.dirty = true;
-            true
-        } else {
-            false
+        let previous = self.topology.clone();
+        if self.topology.apply(command).is_err() {
+            return false;
         }
+        if self.topology != previous {
+            self.record(previous);
+        }
+        true
+    }
+    fn history(&mut self, redo: bool) -> bool {
+        let source = if redo { &mut self.redo } else { &mut self.undo };
+        let Some(target) = source.back() else {
+            return false;
+        };
+        let mut engine = self.engine.clone();
+        let mut runtime = self.runtime.clone();
+        for (&node, &device) in &self.runtime {
+            if target.node(node).is_none() {
+                if engine.apply(Command::RemoveDevice(device)).is_err() {
+                    return false;
+                }
+                runtime.remove(&node);
+            }
+        }
+        for (node, _) in target.nodes() {
+            if let std::collections::btree_map::Entry::Vacant(slot) = runtime.entry(node) {
+                let Ok(Applied::Device(id)) = engine.apply(Command::AddDevice) else {
+                    return false;
+                };
+                slot.insert(id);
+            }
+        }
+        let Some(target) = source.pop_back() else {
+            return false;
+        };
+        let target = target.historical(&self.topology);
+        let previous = std::mem::replace(&mut self.topology, target);
+        remember(if redo { &mut self.undo } else { &mut self.redo }, previous);
+        self.engine = engine;
+        self.runtime = runtime;
+        self.selected = self
+            .selected
+            .filter(|&node| self.topology.node(node).is_some());
+        self.dirty = true;
+        true
     }
     fn remove(&mut self, id: NodeId) {
         if self.change(Change::Remove(id)) {
@@ -326,6 +391,7 @@ struct DeviceDrag {
     node: NodeId,
     origin: Position,
     pointer: egui::Pos2,
+    preview: Option<Position>,
 }
 
 impl DeviceDrag {
@@ -376,6 +442,14 @@ impl Desktop {
             drag: None,
             allow_close: false,
             notice: None,
+        }
+    }
+
+    fn history(&mut self, redo: bool) {
+        if self.pending_file.is_none() && self.workspace.history(redo) {
+            self.drag = None;
+            self.pending_port = None;
+            self.notice = None;
         }
     }
 
@@ -674,6 +748,7 @@ impl Desktop {
                                                     node,
                                                     origin: data.position,
                                                     pointer: pos,
+                                                    preview: None,
                                                 });
                                             if let Some(drag) = self.drag {
                                                 self.workspace.selected = Some(drag.node);
@@ -687,29 +762,17 @@ impl Desktop {
                                         } => {
                                             if let Some(drag) = self.drag.take()
                                                 && (drag.pointer.distance(pos) >= 4.0
-                                                    || self
-                                                        .workspace
-                                                        .topology
-                                                        .node(drag.node)
-                                                        .is_some_and(|node| {
-                                                            node.position != drag.origin
-                                                        }))
+                                                    || drag.preview.is_some())
                                             {
                                                 move_to = Some((drag.node, drag.position(pos)));
                                             }
                                         }
                                         egui::Event::PointerMoved(pos) => {
-                                            if let Some(drag) = self.drag
+                                            if let Some(drag) = &mut self.drag
                                                 && (drag.pointer.distance(pos) >= 4.0
-                                                    || self
-                                                        .workspace
-                                                        .topology
-                                                        .node(drag.node)
-                                                        .is_some_and(|node| {
-                                                            node.position != drag.origin
-                                                        }))
+                                                    || drag.preview.is_some())
                                             {
-                                                move_to = Some((drag.node, drag.position(pos)));
+                                                drag.preview = Some(drag.position(pos));
                                             }
                                         }
                                         egui::Event::PointerGone
@@ -722,6 +785,15 @@ impl Desktop {
                             } else {
                                 self.drag = None;
                             }
+                            let position = |id, fallback| {
+                                self.drag
+                                    .filter(|drag| drag.node == id)
+                                    .and_then(|drag| drag.preview)
+                                    .or_else(|| {
+                                        move_to.filter(|(node, _)| *node == id).map(|(_, p)| p)
+                                    })
+                                    .unwrap_or(fallback)
+                            };
                             let grid_start =
                                 rect.min + ((clipped.min - rect.min) / 22.0).ceil() * 22.0;
                             for row in 0..=(clipped.height() / 22.0) as usize {
@@ -744,10 +816,10 @@ impl Desktop {
                                 );
                             }
                             for (_, link) in self.workspace.topology.links() {
-                                let [a, b] = link.ends;
+                                let [a_end, b_end] = link.ends;
                                 if let (Some(a), Some(b)) = (
-                                    self.workspace.topology.node(a.node),
-                                    self.workspace.topology.node(b.node),
+                                    self.workspace.topology.node(a_end.node),
+                                    self.workspace.topology.node(b_end.node),
                                 ) {
                                     let offset = egui::vec2(61.0, 27.0);
                                     let color = match link.medium {
@@ -757,8 +829,8 @@ impl Desktop {
                                     };
                                     painter.line_segment(
                                         [
-                                            to_screen(a.position) + offset,
-                                            to_screen(b.position) + offset,
+                                            to_screen(position(a_end.node, a.position)) + offset,
+                                            to_screen(position(b_end.node, b.position)) + offset,
                                         ],
                                         Stroke::new(2.0_f32, color),
                                     );
@@ -767,7 +839,7 @@ impl Desktop {
                             for (id, node) in nodes {
                                 let kind = Kind::from(node.profile);
                                 let card = egui::Rect::from_min_size(
-                                    to_screen(node.position),
+                                    to_screen(position(id, node.position)),
                                     egui::vec2(122.0, 54.0),
                                 );
                                 if !card.intersects(clipped) {
@@ -872,6 +944,12 @@ impl eframe::App for Desktop {
             self.pending_file = Some(FileAction::Quit);
         }
 
+        let redo = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        if ctx.input_mut(|input| input.consume_key(redo, Key::Z)) {
+            self.history(true);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
+            self.history(false);
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
             self.save(false);
         }
@@ -901,6 +979,17 @@ impl eframe::App for Desktop {
                         self.save(true);
                     }
                 });
+                for (redo, key, enabled) in [
+                    (false, Text::Undo, !self.workspace.undo.is_empty()),
+                    (true, Text::Redo, !self.workspace.redo.is_empty()),
+                ] {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(self.locale.get(key)))
+                        .clicked()
+                    {
+                        self.history(redo);
+                    }
+                }
                 ui.menu_button(self.locale.get(Text::Language), |ui| {
                     if ui
                         .selectable_label(self.locale == Locale::En, "English")
@@ -1032,6 +1121,27 @@ mod tests {
     fn metal_backend_is_compiled_in() {
         assert!(wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
     }
+    #[test]
+    fn history_keeps_runtime_for_kept_nodes_and_does_not_recycle_ids() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Pc));
+        let pc = ws.selected.unwrap();
+        assert!(ws.schedule());
+        assert!(ws.add(Kind::Switch));
+        let switch = ws.selected.unwrap();
+        assert!(ws.history(false));
+        assert!(ws.topology.node(switch).is_none());
+        assert_eq!(ws.engine.snapshot().pending, 1);
+        assert!(ws.history(true));
+        assert!(ws.topology.node(switch).is_some());
+        assert!(ws.history(false));
+        assert!(ws.add(Kind::Router));
+        assert!(ws.selected.unwrap() > switch);
+        assert!(!ws.history(true));
+        assert!(ws.topology.node(pc).is_some());
+        assert!(matches!(ws.engine.step(), Step::Event(_)));
+    }
+
     #[test]
     fn catalog_actions_reach_the_same_virtual_engine() {
         let mut ws = Workspace::new();

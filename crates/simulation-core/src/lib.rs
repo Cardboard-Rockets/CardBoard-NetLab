@@ -81,6 +81,7 @@ pub struct Snapshot {
     pub cancelled: u64,
 }
 
+#[derive(Clone)]
 pub struct Engine {
     state: Snapshot,
     limits: Limits,
