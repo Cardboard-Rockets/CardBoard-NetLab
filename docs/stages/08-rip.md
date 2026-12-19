@@ -32,3 +32,10 @@ displays learned candidates and actual UDP/520 frame updates. PC ping and
 traceroute share this runtime (including acknowledged DHCP leases when
 available). Port-only edits preserve the runtime clock; unrelated edits
 invalidate the snapshot. Native interaction and lab sign-off are pending.
+
+Automated synthetic fixtures A/B/C (2/4/4 routers) passed in both directions
+before and after CNL reopening. No static routes are present. Tests confirm
+the exact learned /24 or /27, metric and next hop, ping plus actual trace,
+loss/garbage collection after a transit break, and convergence after repair.
+D/E need the original report figures for exact replication; synthetic A–C
+alone are not the complete Stage 08 acceptance.
