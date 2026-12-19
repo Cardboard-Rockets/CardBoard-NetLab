@@ -2,6 +2,7 @@
 //! No host I/O. One bounded lab probe per run; deliberately no routing.
 
 pub mod dhcp;
+pub mod dns;
 pub mod serial;
 mod wire;
 

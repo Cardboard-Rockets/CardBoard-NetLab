@@ -104,3 +104,19 @@ Local gate: 89 tests, Clippy, release build and 202 dependency licenses.
 A signed isolated QA app opened the Server 01 window. Native entry,
 PC acquisition and save/reopen still need a hands-on pass after unlock;
 the automated multi-PC runtime, failure and CNL checks passed.
+
+## Checkpoint: virtual DNS A and NXDOMAIN
+
+The packet core delivers one bounded DNS IN/A question and the matching
+A or NXDOMAIN response through simulated Ethernet, ARP, IPv4 and UDP.
+An absent binding or disconnected port produces timeout, not NXDOMAIN.
+Case folding, deletion, transaction/question matching, reproducibility
+and disconnected/disabled tests passed. Each leg currently has its own
+probe clock; there is no recursive resolver, compression, host DNS, cache
+or other record types. Zone persistence, DHCP-selected DNS, the UI and
+LAB-03 remain pending.
+
+The DHCP form also has wider inputs and can scroll in a short window.
+That layout change passed the automated gate; native re-check is pending
+after unlock. Latest local gate: 91 tests, Clippy, release build and 202
+reviewed dependency licenses.
