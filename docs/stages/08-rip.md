@@ -39,3 +39,12 @@ the exact learned /24 or /27, metric and next hop, ping plus actual trace,
 loss/garbage collection after a transit break, and convergence after repair.
 D/E need the original report figures for exact replication; synthetic A–C
 alone are not the complete Stage 08 acceptance.
+
+Native macOS/Metal QA, `ee0b27a`, LAB-06A: the RIPv2 inspector showed the
+cold clock; +1 s installed 192.168.2.0/24 via 10.0.0.2 [120/2] and
+displayed both UDP/520 frame directions. PC0 `tracert 192.168.2.10` showed
+192.168.1.1 → 10.0.0.2 → destination in 16 ticks. R0 `show ip route`
+matched. CLI `shutdown` on G0/1 kept the session and showed [120/16]
+withdrawn; `no shutdown` and +30 s recovered [120/2]. Switching to Russian
+preserved the learned table and translated the clock and update controls.
+The fixture stayed unchanged on disk. B/C so far passed automated checks.
