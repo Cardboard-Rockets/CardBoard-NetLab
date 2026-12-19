@@ -2796,20 +2796,45 @@ fn packet_headers(ui: &mut egui::Ui, locale: Locale, action: netlab_packet_core:
 }
 
 fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
-    use netlab_packet_core::Action;
+    use netlab_packet_core::{Action, Protocol, TcpFlags};
     let location = |port: Endpoint| format!("{}:{}", port.node.get(), port.port + 1);
     let tr = |key| locale.get(key);
+    let flags = |flags| match flags {
+        TcpFlags::Syn => "SYN",
+        TcpFlags::SynAck => "SYN/ACK",
+        TcpFlags::Ack => "ACK",
+        TcpFlags::FinAck => "FIN/ACK",
+        TcpFlags::ResetAck => "RST/ACK",
+    };
+    let protocol_name = |protocol| match protocol {
+        Protocol::ArpRequest => "ARP request".into(),
+        Protocol::ArpReply => "ARP reply".into(),
+        Protocol::EchoRequest => "ICMP echo request".into(),
+        Protocol::EchoReply => "ICMP echo reply".into(),
+        Protocol::Udp {
+            source,
+            destination,
+        } => format!("UDP :{source} → :{destination}"),
+        Protocol::Tcp(header) => format!(
+            "TCP {} :{} → :{}",
+            flags(header.flags),
+            header.source,
+            header.destination
+        ),
+    };
     let detail = match entry.action {
         Action::Sent {
             from, to, protocol, ..
         } => format!(
-            "{protocol:?} · {} · {} → {}",
+            "{} · {} · {} → {}",
+            protocol_name(protocol),
             tr(Text::TraceSent),
             location(from),
             location(to)
         ),
         Action::Received { at, protocol, .. } => format!(
-            "{protocol:?} · {} · {}",
+            "{} · {} · {}",
+            protocol_name(protocol),
             tr(Text::TraceReceived),
             location(at)
         ),
@@ -2832,8 +2857,8 @@ fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
         }
         Action::TcpAccepted { at, header, bytes } => {
             format!(
-                "TCP {:?} · SEQ {} · ACK {} · {bytes} B · {}",
-                header.flags,
+                "TCP {} · SEQ {} · ACK {} · {bytes} B · {}",
+                flags(header.flags),
                 header.sequence,
                 header.acknowledgment,
                 location(at)

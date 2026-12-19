@@ -2435,12 +2435,22 @@ mod tests {
     fn virtual_browser_uses_dhcp_dns_and_tcp_and_reloads_project_pages() {
         use netlab_topology::http::{Config, Path};
         let (mut project, client, server) = discovery_fixture(Profile::Server);
-        configure_dhcp_server(&mut project, server, Profile::Server);
-        let ip = Ipv4Addr::new(192, 168, 10, 2);
+        let second = Endpoint {
+            node: project
+                .nodes()
+                .find(|(id, n)| *id != client.node && n.profile == Profile::Computer)
+                .unwrap()
+                .0,
+            port: 0,
+        };
+        let ip = Ipv4Addr::new(192, 168, 20, 2);
+        project
+            .set_running_host_ipv4(server.node, Some(HostIpv4::new(ip, 24).unwrap()))
+            .unwrap();
         let mut zone = dns::Zone::default();
         for (domain, address) in [
             ("lab.test", ip),
-            ("empty.test", Ipv4Addr::new(192, 168, 10, 222)),
+            ("empty.test", Ipv4Addr::new(192, 168, 20, 222)),
         ] {
             assert!(zone.put(
                 dns::Name::parse(domain).unwrap(),
@@ -2467,21 +2477,25 @@ mod tests {
             .set_running_http_config(server.node, Some(config.clone()))
             .unwrap();
         let pool =
-            dhcp::Pool::new(Ipv4Addr::new(192, 168, 10, 10), 24, 2, None, Some(ip), &[]).unwrap();
-        let mut session = DhcpSession::new(&project, server, pool.clone()).unwrap();
+            dhcp::Pool::new(Ipv4Addr::new(192, 168, 20, 10), 24, 2, None, Some(ip), &[]).unwrap();
+        let mut session = DhcpSession::new(&project, server, pool).unwrap();
         let url = http::Url::parse("lab.test").unwrap();
         assert_eq!(
             session.browse(client, &url).result,
             Err(http::Failure::Dns(dns::Error::NoLease))
         );
         let lease = session.acquire(client, 1).unwrap().address.unwrap();
+        let other_lease = session.acquire(second, 2).unwrap().address.unwrap();
+        assert_eq!(lease.lease.address, Ipv4Addr::new(192, 168, 20, 10));
+        assert_eq!(other_lease.lease.address, Ipv4Addr::new(192, 168, 20, 11));
         let first = session.browse(client, &url);
         assert!(first.dns.unwrap().query.received.is_some());
         assert!(first.tcp.is_some());
         assert_eq!(first.result.unwrap().body, "<h1>First</h1>");
+        assert_eq!(session.browse(second, &url).result.unwrap().status, 200);
         config.files.put(page, "<h1>Edited</h1>".into()).unwrap();
         session
-            .refresh_http_config(server.node, Some(config))
+            .refresh_http_config(server.node, Some(config.clone()))
             .unwrap();
         assert_eq!(session.address(client), Some(lease));
         assert_eq!(
@@ -2504,8 +2518,11 @@ mod tests {
             session.browse(client, &url).result,
             Err(http::Failure::Refused)
         );
-        project
-            .set_running_dns_config(
+        session
+            .refresh_http_config(server.node, Some(config))
+            .unwrap();
+        session
+            .refresh_dns_config(
                 server.node,
                 Some(netlab_topology::DnsConfig {
                     enabled: false,
@@ -2513,8 +2530,8 @@ mod tests {
                 }),
             )
             .unwrap();
-        let mut session = DhcpSession::new(&project, server, pool).unwrap();
-        session.acquire(client, 2).unwrap().address.unwrap();
+        assert_eq!(session.address(client), Some(lease));
+        assert_eq!(session.address(second), Some(other_lease));
         let no_dns = session.browse(client, &url);
         assert_eq!(no_dns.result, Err(http::Failure::DnsTimeout));
         assert!(no_dns.tcp.is_none());

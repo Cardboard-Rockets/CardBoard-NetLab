@@ -306,3 +306,15 @@ renewing DHCP. Enter opened the missing-file URL and displayed HTTP 404;
 an unregistered name displayed NXDOMAIN separately. The source fixture on
 disk and Cisco were left untouched. Full local gate: 123 tests and 202
 dependency license entries. Native packet detail/persistence follow-up pending.
+
+Second native QA run (19 Dec): saved a new .cnl, restarted only the isolated
+QA app, opened that .cnl, and confirmed the edited page survived but the
+runtime lease did not. After fresh DHCP, the virtual browser displayed separate
+DNS request, DNS response and TCP/HTTP trace sections. With DNS disabled, name
+failed with timeout and only DNS packets; direct IPv4 produced 200 with only
+TCP/HTTP. With DNS enabled and HTTP disabled, trace showed DNS response and
+TCP RST/ACK; re-enabling HTTP brought back 200 without DHCP renewal.
+The automated LAB-03 network uses two switched PCs on 192.168.20.0/24, with
+leases .10/.11 and working HTTP on both; the native run used the direct-link
+one-PC variant. Trace view shows at most 120 rows per phase, preserving first
+and last events and indicating omitted rows.

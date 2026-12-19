@@ -322,7 +322,87 @@ impl Browser {
                 ui.colored_label(ui.visuals().error_fg_color, message);
             }
         }
+        ui.separator();
+        egui::CollapsingHeader::new(tr("Packet trace", "Трасса пакетов"))
+            .id_salt(("web-trace", node.get()))
+            .show(ui, |ui| {
+                let phases = trace_phases(visit, locale);
+                if phases.is_empty() {
+                    ui.weak(tr("No packets were sent.", "Пакеты не отправлялись."));
+                }
+                egui::ScrollArea::both()
+                    .id_salt(("web-trace-rows", node.get()))
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for phase in phases {
+                            ui.strong(phase.title);
+                            for (i, event) in trace_rows(phase.entries) {
+                                if i == TRACE_EDGE && phase.entries.len() > 2 * TRACE_EDGE {
+                                    ui.weak(format!(
+                                        "{}: {}",
+                                        tr("Middle events hidden", "Скрыто промежуточных событий"),
+                                        phase.entries.len() - 2 * TRACE_EDGE
+                                    ));
+                                }
+                                ui.monospace(crate::lab_trace(locale, event));
+                            }
+                            if phase.truncated {
+                                ui.weak(locale.get(crate::Text::TraceTruncated));
+                            }
+                        }
+                    });
+            });
     }
+}
+
+const TRACE_EDGE: usize = 60;
+
+struct TracePhase<'a> {
+    title: &'static str,
+    entries: &'a [netlab_packet_core::Entry],
+    truncated: bool,
+}
+
+fn trace_phases(visit: &http::Visit, locale: Locale) -> Vec<TracePhase<'_>> {
+    let mut phases = Vec::new();
+    if let Some(report) = &visit.dns {
+        phases.push(TracePhase {
+            title: label(locale, "DNS request", "Запрос DNS"),
+            entries: &report.query.trace,
+            truncated: report.query.trace_truncated,
+        });
+        if let Some(reply) = &report.reply {
+            phases.push(TracePhase {
+                title: label(locale, "DNS response", "Ответ DNS"),
+                entries: &reply.trace,
+                truncated: reply.trace_truncated,
+            });
+        }
+    }
+    if let Some(tcp) = &visit.tcp {
+        phases.push(TracePhase {
+            title: "TCP / HTTP",
+            entries: &tcp.trace,
+            truncated: tcp.trace_truncated,
+        });
+    }
+    phases
+}
+
+fn trace_rows(
+    entries: &[netlab_packet_core::Entry],
+) -> impl Iterator<Item = (usize, &netlab_packet_core::Entry)> {
+    let split = if entries.len() > 2 * TRACE_EDGE {
+        TRACE_EDGE
+    } else {
+        entries.len()
+    };
+    let tail = if split < entries.len() {
+        entries.len() - TRACE_EDGE
+    } else {
+        entries.len()
+    };
+    entries[..split].iter().chain(&entries[tail..]).enumerate()
 }
 
 // Converts a tiny static subset to native labels. Never passes HTML to a
@@ -402,6 +482,36 @@ fn inert_html(body: &str) -> Vec<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_trace_shows_opening_and_final_events_without_rendering_the_middle() {
+        let mut workspace = Workspace::new();
+        assert!(workspace.add(crate::Kind::Pc));
+        let endpoint = Endpoint {
+            node: workspace.selected.unwrap(),
+            port: 0,
+        };
+        let entries = (0..4096)
+            .map(|time| netlab_packet_core::Entry {
+                time: netlab_simulation_core::Tick(time),
+                action: netlab_packet_core::Action::Learned { at: endpoint },
+            })
+            .collect::<Vec<_>>();
+        let displayed = trace_rows(&entries)
+            .map(|(_, event)| event.time.0)
+            .collect::<Vec<_>>();
+        assert_eq!(displayed.len(), 2 * TRACE_EDGE);
+        assert_eq!(
+            (
+                displayed[0],
+                displayed[TRACE_EDGE - 1],
+                displayed[TRACE_EDGE],
+                *displayed.last().unwrap()
+            ),
+            (0, 59, 4036, 4095)
+        );
+        assert_eq!(trace_rows(&entries[..65]).count(), 65);
+    }
+
     #[test]
     fn inert_labels_show_structure_without_links_or_active_content() {
         assert_eq!(
