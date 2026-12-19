@@ -157,45 +157,49 @@ impl ServerDesktop {
         } else {
             tr("Service disabled", "Служба выключена")
         });
-        egui::Grid::new(("dhcp-settings", id.get())).show(ui, |ui| {
-            for (name, value, limit) in [
-                (tr("Start address", "Начальный адрес"), &mut self.start, 15),
-                (
-                    tr("Subnet prefix (e.g. 24)", "Префикс подсети (например, 24)"),
-                    &mut self.prefix,
-                    2,
-                ),
-                (tr("Maximum users", "Максимум клиентов"), &mut self.slots, 4),
-                (
-                    tr("Router (optional)", "Шлюз (необязательно)"),
-                    &mut self.router,
-                    15,
-                ),
-                (
-                    tr("DNS (optional)", "DNS (необязательно)"),
-                    &mut self.dns,
-                    15,
-                ),
-                (
-                    tr("Excluded ranges (optional)", "Исключённые диапазоны"),
-                    &mut self.exclusions,
-                    1024,
-                ),
-            ] {
-                ui.label(name);
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(value)
-                            .desired_width(200.0)
-                            .char_limit(limit),
-                    )
-                    .changed()
-                {
-                    self.invalid = false;
+        egui::Grid::new(("dhcp-settings", id.get(), matches!(locale, Locale::Ru)))
+            .num_columns(2)
+            .min_col_width(168.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                for (name, value, limit) in [
+                    (tr("Start address", "Начальный адрес"), &mut self.start, 15),
+                    (
+                        tr("Subnet prefix (e.g. 24)", "Префикс подсети (например, 24)"),
+                        &mut self.prefix,
+                        2,
+                    ),
+                    (tr("Maximum users", "Максимум клиентов"), &mut self.slots, 4),
+                    (
+                        tr("Router (optional)", "Шлюз (необязательно)"),
+                        &mut self.router,
+                        15,
+                    ),
+                    (
+                        tr("DNS (optional)", "DNS (необязательно)"),
+                        &mut self.dns,
+                        15,
+                    ),
+                    (
+                        tr("Excluded ranges (optional)", "Исключённые диапазоны"),
+                        &mut self.exclusions,
+                        1024,
+                    ),
+                ] {
+                    ui.label(name);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(value)
+                                .desired_width(196.0)
+                                .char_limit(limit),
+                        )
+                        .changed()
+                    {
+                        self.invalid = false;
+                    }
+                    ui.end_row();
                 }
-                ui.end_row();
-            }
-        });
+            });
         ui.weak(tr(
             "Separate excluded addresses or IP-IP ranges with commas.",
             "Исключения: отдельные адреса или диапазоны IP-IP через запятую.",

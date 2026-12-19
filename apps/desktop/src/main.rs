@@ -3062,10 +3062,17 @@ impl eframe::App for Desktop {
                 egui::ViewportId::from_hash_of(("device", id.get())),
                 egui::ViewportBuilder::default()
                     .with_title(&name)
-                    .with_inner_size(if supports_cli || is_pc || is_server {
+                    .with_inner_size(if is_server {
+                        [550.0, 430.0]
+                    } else if supports_cli || is_pc {
                         [550.0, 410.0]
                     } else {
                         [350.0, 220.0]
+                    })
+                    .with_min_inner_size(if is_server {
+                        [460.0, 270.0]
+                    } else {
+                        [0.0, 0.0]
                     }),
                 |dialog, class| {
                     let mut close = dialog.input(|i| i.viewport().close_requested());
@@ -3083,10 +3090,12 @@ impl eframe::App for Desktop {
                             return;
                         }
                         if is_server {
-                            close |= servers
-                                .entry(id)
-                                .or_default()
-                                .show(ui, workspace, id, locale);
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                close |= servers
+                                    .entry(id)
+                                    .or_default()
+                                    .show(ui, workspace, id, locale);
+                            });
                             return;
                         }
                         if supports_cli {
