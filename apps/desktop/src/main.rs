@@ -1132,11 +1132,23 @@ impl DeviceTerminal {
                 expires_at_tick: lease.expires.0,
             })
             .collect();
-        match self.session.execute_with_bindings(
+        let rip_rows: Option<Vec<_>> = workspace.rip.as_ref().map(|runtime| {
+            runtime
+                .routes(id)
+                .map(|(destination, route)| netlab_device_cli::RipRoute {
+                    destination,
+                    next_hop: route.next_hop,
+                    port: route.learned_from.via.port,
+                    metric: route.metric,
+                })
+                .collect()
+        });
+        match self.session.execute_with_runtime(
             &mut workspace.topology,
             id,
             &line,
             Some(&bindings),
+            rip_rows.as_deref(),
         ) {
             Ok(reply) => {
                 workspace.record_if_changed(previous);

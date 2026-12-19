@@ -137,6 +137,32 @@ mod tests {
         assert!(config.matches("10.55.0.1".parse().unwrap()));
         assert!(config.matches("192.0.2.63".parse().unwrap()));
         assert!(!config.matches("192.0.2.64".parse().unwrap()));
+        let cold = cli.execute(&mut project, device, "show ip route").unwrap();
+        assert!(cold.output.contains("has not started"));
+        let live = cli
+            .execute_with_runtime(
+                &mut project,
+                device,
+                "show ip route",
+                None,
+                Some(&[
+                    RipRoute {
+                        destination: Network::new("192.0.2.0".parse().unwrap(), 26).unwrap(),
+                        next_hop: "10.0.0.2".parse().unwrap(),
+                        port: 0,
+                        metric: 2,
+                    },
+                    RipRoute {
+                        destination: Network::new("198.51.100.0".parse().unwrap(), 24).unwrap(),
+                        next_hop: "10.0.0.2".parse().unwrap(),
+                        port: 0,
+                        metric: 16,
+                    },
+                ]),
+            )
+            .unwrap();
+        assert!(live.output.contains("R  192.0.2.0/26 [120/2] via 10.0.0.2"));
+        assert!(live.output.contains("R! 198.51.100.0/24 [120/16]"));
         let dump = export_config(&project, device, false).unwrap();
         assert!(dump.contains(" network 10.0.0.0\n"));
         assert!(dump.contains(" network 192.0.2.0/26\n"));

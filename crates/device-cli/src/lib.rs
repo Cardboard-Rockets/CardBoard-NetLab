@@ -67,6 +67,15 @@ pub struct DhcpBinding {
     pub expires_at_tick: u64,
 }
 
+/// A virtual RIP candidate supplied by the owning application's live runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RipRoute {
+    pub destination: netlab_topology::routing::Network,
+    pub next_hop: Ipv4Addr,
+    pub port: u16,
+    pub metric: u8,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Session {
     mode: Mode,
@@ -782,6 +791,17 @@ impl Session {
         line: &str,
         bindings: Option<&[DhcpBinding]>,
     ) -> Result<Reply, Error> {
+        self.execute_with_runtime(project, device, line, bindings, None)
+    }
+
+    pub fn execute_with_runtime(
+        &mut self,
+        project: &mut Project,
+        device: NodeId,
+        line: &str,
+        bindings: Option<&[DhcpBinding]>,
+        rip: Option<&[RipRoute]>,
+    ) -> Result<Reply, Error> {
         let Some(node) = project.node(device) else {
             return Err(Error::new(ErrorKind::DeviceNotSupported, 1));
         };
@@ -944,6 +964,32 @@ impl Session {
                             let _ = write!(reply.output, ", {intf}");
                         }
                         reply.output.push('\n');
+                    }
+                }
+                if project.rip_config(device, false).is_some() {
+                    if let Some(rows) = rip {
+                        reply.output.push_str("R = RIP candidate, R! = withdrawn\n");
+                        for row in rows.iter().take(512) {
+                            if !(1..=16).contains(&row.metric) {
+                                continue;
+                            }
+                            let Some(interface) = interface_name(profile, row.port) else {
+                                continue;
+                            };
+                            let mark = if row.metric == 16 { "R!" } else { "R " };
+                            let _ = writeln!(
+                                reply.output,
+                                "{mark} {}/{} [120/{}] via {}, {interface}",
+                                row.destination.address(),
+                                row.destination.prefix(),
+                                row.metric,
+                                row.next_hop,
+                            );
+                        }
+                    } else {
+                        reply
+                            .output
+                            .push_str("RIPv2 enabled; virtual RIP clock has not started.\n");
                     }
                 }
             }
