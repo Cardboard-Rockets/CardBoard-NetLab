@@ -5,6 +5,7 @@ pub mod dhcp;
 pub mod dns;
 pub mod http;
 mod routing;
+pub use routing::{TraceHop, TraceOutcome, project_trace_route};
 pub mod serial;
 pub mod tcp;
 mod wire;
@@ -63,6 +64,7 @@ pub enum Protocol {
     ArpReply,
     EchoRequest,
     EchoReply,
+    TimeExceeded,
     Udp {
         source: NonZeroU16,
         destination: NonZeroU16,
@@ -468,6 +470,8 @@ struct Lab<'a> {
     routed_arp: routing::NeighborQueue,
     lease_gateways: BTreeMap<Endpoint, Ipv4Addr>,
     first_hop: Ipv4Addr,
+    echo_ttl: u8,
+    expired_at: Option<Ipv4Addr>,
     tcp_timer: Option<EventId>,
     arp_attempts: u8,
     pending: BTreeMap<EventId, Delivery>,
@@ -1368,6 +1372,8 @@ fn empty_lab<'a>(
         routed_arp: routing::NeighborQueue::default(),
         lease_gateways: BTreeMap::new(),
         first_hop: destination,
+        echo_ttl: 64,
+        expired_at: None,
         tcp_timer: None,
         arp_attempts: 0,
         pending: BTreeMap::new(),
@@ -1468,7 +1474,10 @@ impl Lab<'_> {
     }
 
     fn finished(&self) -> bool {
-        self.rtt.is_some() || self.datagram.is_some() || self.udp_rejected
+        self.rtt.is_some()
+            || self.expired_at.is_some()
+            || self.datagram.is_some()
+            || self.udp_rejected
     }
 
     fn resolve_neighbor(&mut self) {
@@ -1546,6 +1555,9 @@ impl Lab<'_> {
             kind,
         );
         frame.data = data;
+        if kind == Protocol::EchoRequest {
+            frame.ttl = self.echo_ttl;
+        }
         self.emit(self.source, frame);
     }
 
@@ -1942,7 +1954,7 @@ impl Lab<'_> {
         }
         match self.project.node(at.node).map(|node| node.profile) {
             Some(Profile::Switch) => self.switch(at, frame),
-            Some(Profile::Router) => self.route_input(at, frame),
+            Some(Profile::Router) => self.route_input(at, frame, headers),
             Some(Profile::Computer | Profile::Server) => {
                 if let Some(host) = self.hosts.get(&at).cloned() {
                     self.host(at, host, frame);
@@ -2048,6 +2060,13 @@ impl Lab<'_> {
                     self.emit(at, reply);
                 } else {
                     self.send_via(at, address, record.mac, next_hop, reply);
+                }
+            }
+            Protocol::TimeExceeded if at == self.source && self.echo_sent_at.is_some() => {
+                if let Probe::Echo(size) = self.probe
+                    && wire::quote_matches_echo(&frame.data, address, self.destination, size)
+                {
+                    self.expired_at = Some(frame.source);
                 }
             }
             Protocol::EchoReply if at == self.source && frame.source == self.destination => {

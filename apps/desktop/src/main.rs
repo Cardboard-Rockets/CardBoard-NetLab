@@ -864,11 +864,15 @@ impl EventFilter {
                 action,
                 Action::Complete { .. }
                     | Action::Sent {
-                        protocol: Protocol::EchoRequest | Protocol::EchoReply,
+                        protocol: Protocol::EchoRequest
+                            | Protocol::EchoReply
+                            | Protocol::TimeExceeded,
                         ..
                     }
                     | Action::Received {
-                        protocol: Protocol::EchoRequest | Protocol::EchoReply,
+                        protocol: Protocol::EchoRequest
+                            | Protocol::EchoReply
+                            | Protocol::TimeExceeded,
                         ..
                     }
             ),
@@ -2811,6 +2815,7 @@ fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
         Protocol::ArpReply => "ARP reply".into(),
         Protocol::EchoRequest => "ICMP echo request".into(),
         Protocol::EchoReply => "ICMP echo reply".into(),
+        Protocol::TimeExceeded => "ICMP time exceeded".into(),
         Protocol::Udp {
             source,
             destination,

@@ -213,11 +213,16 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
             };
             transport[6..8].copy_from_slice(&sum.to_be_bytes());
         } else {
-            transport[0] = if frame.kind == Protocol::EchoRequest {
-                8
-            } else {
-                0
+            transport[0] = match frame.kind {
+                Protocol::EchoRequest => 8,
+                Protocol::TimeExceeded => 11,
+                _ => 0,
             };
+            if frame.kind == Protocol::TimeExceeded
+                && frame.data.len() != IPV4_HEADER + TRANSPORT_HEADER
+            {
+                return Err(Error::Header);
+            }
             let sum = internet_checksum(transport);
             transport[2..4].copy_from_slice(&sum.to_be_bytes());
         }
@@ -225,6 +230,32 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
     let fcs = frame_check_sequence(&bytes);
     bytes.extend_from_slice(&fcs);
     Ok(bytes)
+}
+
+// RFC 792: quote the received IPv4 header and the first eight data bytes.
+pub(super) fn icmp_quote(headers: FrameHeaders) -> Vec<u8> {
+    headers.bytes()[ETH_HEADER..ETH_HEADER + IPV4_HEADER + TRANSPORT_HEADER].to_vec()
+}
+
+pub(super) fn quote_matches_echo(
+    quote: &[u8],
+    source: Ipv4Addr,
+    target: Ipv4Addr,
+    echo_data: usize,
+) -> bool {
+    if quote.len() != IPV4_HEADER + TRANSPORT_HEADER {
+        return false;
+    }
+    let (ip, icmp) = quote.split_at(IPV4_HEADER);
+    ip[0] == 0x45
+        && usize::from(u16::from_be_bytes([ip[2], ip[3]])) == quote.len() + echo_data
+        && ip[8] == 1
+        && ip[9] == ICMP
+        && ip[12..16] == source.octets()
+        && ip[16..20] == target.octets()
+        && internet_checksum(ip) == 0
+        && icmp[..2] == [8, 0]
+        && icmp[4..] == [0; 4]
 }
 
 // Only called with successfully encoded or decoded bytes.
@@ -313,6 +344,12 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
                 let kind = match [transport[0], transport[1]] {
                     [8, 0] => Protocol::EchoRequest,
                     [0, 0] => Protocol::EchoReply,
+                    [11, 0]
+                        if transport.len() == IPV4_HEADER + TRANSPORT_HEADER * 2
+                            && transport[4..8] == [0; 4] =>
+                    {
+                        Protocol::TimeExceeded
+                    }
                     _ => return Err(Error::Unsupported),
                 };
                 (kind, TRANSPORT_HEADER)

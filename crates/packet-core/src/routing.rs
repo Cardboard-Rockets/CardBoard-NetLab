@@ -34,7 +34,7 @@ impl Lab<'_> {
         (gateway != host.address && subnet.contains_host(gateway)).then_some(gateway)
     }
 
-    pub(super) fn route_input(&mut self, at: Endpoint, mut frame: Frame) {
+    pub(super) fn route_input(&mut self, at: Endpoint, mut frame: Frame, headers: FrameHeaders) {
         let Some(ip) = self.project.interface_ipv4(at, false) else {
             return;
         };
@@ -66,14 +66,17 @@ impl Lab<'_> {
             _ if frame.to == Mac::BROADCAST => {}
             _ if frame.to != mac => self.frame_drop(at, Drop::WrongDestinationMac),
             _ => {
+                if frame.ttl <= 1 {
+                    self.drop(at, Drop::TtlExpired);
+                    if frame.kind == Protocol::EchoRequest {
+                        self.send_time_exceeded(at.node, mac, frame.source, headers);
+                    }
+                    return;
+                }
                 let Some(route) = self.project.select_route(at.node, frame.target) else {
                     self.drop(at, Drop::NoRoute);
                     return;
                 };
-                if frame.ttl <= 1 {
-                    self.drop(at, Drop::TtlExpired);
-                    return;
-                }
                 let out = route.interface;
                 // Serial links have independent framing and cannot be emitted
                 // through the Copper pipeline.
@@ -88,6 +91,35 @@ impl Lab<'_> {
                 self.send_via(out, sender.address(), mac, route.next_hop, frame);
             }
         }
+    }
+
+    fn send_time_exceeded(
+        &mut self,
+        node: NodeId,
+        mac: Mac,
+        target: Ipv4Addr,
+        headers: FrameHeaders,
+    ) {
+        let Some(back) = self.project.select_route(node, target) else {
+            return;
+        };
+        let out = back.interface;
+        let Some(ip) = self
+            .project
+            .interface_ipv4(out, false)
+            .filter(|_| self.neighbors.contains_key(&out))
+        else {
+            return;
+        };
+        let mut reply = Frame::new(
+            mac,
+            Mac::BROADCAST,
+            ip.address(),
+            target,
+            Protocol::TimeExceeded,
+        );
+        reply.data = wire::icmp_quote(headers);
+        self.send_via(out, ip.address(), mac, back.next_hop, reply);
     }
 
     pub(super) fn send_via(
@@ -212,6 +244,59 @@ impl Lab<'_> {
     }
 }
 
+/// One virtual echo probe in the route trace. A silent router is not inferred
+/// from the topology: a hop only appears after a real virtual ICMP response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TraceHop {
+    pub ttl: u8,
+    pub outcome: TraceOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TraceOutcome {
+    ExpiredAt(Ipv4Addr),
+    Reached { address: Ipv4Addr, rtt: Tick },
+    NoResponse,
+}
+
+/// One ICMP Echo per TTL, capped at 30. Uses only the immutable project;
+/// no external sockets, host DNS, or system traceroute.
+pub fn project_trace_route(
+    project: &Project,
+    source: NodeId,
+    destination: Ipv4Addr,
+    max_hops: NonZeroU16,
+) -> Result<Vec<TraceHop>, Error> {
+    let hosts = project_hosts(project);
+    let mut result = Vec::new();
+    for ttl in 1..=max_hops.get().min(30) as u8 {
+        let mut lab = start_probe(
+            Cow::Borrowed(project),
+            &hosts,
+            host_port(source),
+            destination,
+            Probe::Echo(32),
+        )?;
+        lab.echo_ttl = ttl; // No Echo is sent before initial ARP resolution.
+        while lab.step() {}
+        let outcome = if let Some(rtt) = lab.rtt {
+            TraceOutcome::Reached {
+                address: destination,
+                rtt,
+            }
+        } else if let Some(hop) = lab.expired_at {
+            TraceOutcome::ExpiredAt(hop)
+        } else {
+            TraceOutcome::NoResponse
+        };
+        result.push(TraceHop { ttl, outcome });
+        if matches!(outcome, TraceOutcome::Reached { .. }) {
+            break;
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +363,49 @@ mod tests {
             p.set_running_static_routes(router.node, table).unwrap();
         }
         (p, [client, r0, r0_transit, r1, r1_lan, server])
+    }
+
+    #[test]
+    fn trace_requires_icmp_return_path_and_stops_at_the_destination() {
+        let (mut p, [pc, r0, _, r1, _, _]) = lab05a();
+        let limit = NonZeroU16::new(4).unwrap();
+        let trace = project_trace_route(&p, pc.node, SERVER, limit).unwrap();
+        assert_eq!(trace.len(), 3);
+        assert_eq!(
+            trace[0],
+            TraceHop {
+                ttl: 1,
+                outcome: TraceOutcome::ExpiredAt(LEFT)
+            }
+        );
+        assert_eq!(
+            trace[1],
+            TraceHop {
+                ttl: 2,
+                outcome: TraceOutcome::ExpiredAt(TRANSIT_RIGHT)
+            }
+        );
+        assert!(matches!(
+            trace[2],
+            TraceHop {
+                ttl: 3,
+                outcome: TraceOutcome::Reached {
+                    address: SERVER,
+                    ..
+                }
+            }
+        ));
+        p.set_running_static_routes(r1.node, Table::default())
+            .unwrap();
+        let trace = project_trace_route(&p, pc.node, SERVER, limit).unwrap();
+        assert_eq!(trace.len(), 4);
+        assert_eq!(trace[0].outcome, TraceOutcome::ExpiredAt(LEFT));
+        assert!(
+            trace[1..]
+                .iter()
+                .all(|hop| hop.outcome == TraceOutcome::NoResponse)
+        );
+        assert!(p.static_routes(r0.node, false).is_some());
     }
 
     #[test]

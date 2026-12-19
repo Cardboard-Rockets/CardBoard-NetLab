@@ -52,3 +52,12 @@ are pending. Routed TCP and routed DHCP DNS/HTTP are not enabled in this
 checkpoint.
 
 Full Mac offline gate: 132 tests, release build and 202 dependency reviews.
+
+## ICMP route trace checkpoint
+
+The tracer sends one virtual Echo per TTL (maximum 30) and only reports a hop
+when an ICMP Time Exceeded packet with the matching Echo quote returns. The
+reply follows its own routing lookup. LAB-05A reports R0, then R1, then the
+destination; removing R1's return route hides R1 and the destination, not R0.
+This is the engine API, not yet a GUI control. ICMP errors for non-Echo
+transports are not generated in this subset.
