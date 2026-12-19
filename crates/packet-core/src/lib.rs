@@ -797,8 +797,50 @@ impl<'a> DhcpSession<'a> {
     /// Ping with virtual leases from this runtime and the snapshot's ordinary
     /// configured host addresses. Does not read the host routing table.
     pub fn echo(&self, client: Endpoint, destination: Ipv4Addr) -> Result<EchoReport, Error> {
-        let hosts: Vec<_> = self
-            .project
+        run_echo(
+            self.project.as_ref(),
+            &self.leased_hosts(),
+            client,
+            destination,
+        )
+    }
+
+    /// Use the DNS server actually delivered to this client in its ACK.
+    /// The zone must be attached to a virtual server; none means UDP/53 is off.
+    pub fn resolve(
+        &self,
+        client: UdpBinding,
+        zone: Option<&dns::Zone>,
+        name: &dns::Name,
+        id: u16,
+    ) -> Result<dns::Report, dns::Error> {
+        let address = self.address(client.host).ok_or(dns::Error::NoLease)?;
+        let destination = address.dns.ok_or(dns::Error::NoDnsOption)?;
+        let hosts = self.leased_hosts();
+        let server = hosts
+            .iter()
+            .find(|h| {
+                h.address == destination
+                    && self
+                        .project
+                        .node(h.port.node)
+                        .is_some_and(|node| node.profile == Profile::Server)
+            })
+            .copied()
+            .ok_or(dns::Error::UnknownDnsServer)?;
+        dns::query(
+            self.project.as_ref(),
+            &hosts,
+            client,
+            server,
+            zone,
+            name,
+            id,
+        )
+    }
+
+    fn leased_hosts(&self) -> Vec<Host> {
+        self.project
             .nodes()
             .filter(|(_, node)| matches!(node.profile, Profile::Computer | Profile::Server))
             .filter_map(|(node, _)| {
@@ -817,8 +859,7 @@ impl<'a> DhcpSession<'a> {
                     prefix: config.prefix(),
                 })
             })
-            .collect();
-        run_echo(self.project.as_ref(), &hosts, client, destination)
+            .collect()
     }
 
     /// Schedule one same-segment acquisition and retain only an acknowledged
@@ -1948,6 +1989,61 @@ mod tests {
         assert_eq!(session.address(first), None);
         assert!(session.address(second).is_some());
         assert_eq!(project.host_ipv4(first.node, false), None);
+    }
+
+    #[test]
+    fn leased_client_resolves_using_dns_from_ack_and_stops_after_expiry() {
+        let (mut project, first, receiver) = discovery_fixture(Profile::Server);
+        configure_dhcp_server(&mut project, receiver, Profile::Server);
+        let server = Ipv4Addr::new(192, 168, 10, 2);
+        let client = UdpBinding {
+            host: first,
+            port: NonZeroU16::new(53000).unwrap(),
+        };
+        let pool = dhcp::Pool::new(
+            Ipv4Addr::new(192, 168, 10, 10),
+            24,
+            2,
+            None,
+            Some(server),
+            &[],
+        )
+        .unwrap();
+        let mut session = DhcpSession::new(&project, receiver, pool).unwrap();
+        let name = dns::Name::parse("lab.example").unwrap();
+        let record = dns::Record {
+            address: server,
+            ttl: 30,
+        };
+        let mut zone = dns::Zone::default();
+        assert!(zone.put(name.clone(), record));
+        assert_eq!(
+            session.resolve(client, Some(&zone), &name, 1),
+            Err(dns::Error::NoLease)
+        );
+        let ack = session.acquire(first, 1).unwrap().address.unwrap();
+        assert_eq!(ack.dns, Some(server));
+        let reply = session.resolve(client, Some(&zone), &name, 2).unwrap();
+        assert_eq!(reply.outcome, dns::Outcome::Address(record));
+        assert_eq!(reply.query.received.unwrap().from.0, ack.lease.address);
+        assert_eq!(
+            session.resolve(client, None, &name, 3).unwrap().outcome,
+            dns::Outcome::Timeout
+        );
+        session.advance(ack.lease.expires).unwrap();
+        assert_eq!(
+            session.resolve(client, Some(&zone), &name, 4),
+            Err(dns::Error::NoLease)
+        );
+
+        let pool =
+            dhcp::Pool::new(Ipv4Addr::new(192, 168, 10, 10), 24, 2, None, None, &[]).unwrap();
+        let mut session = DhcpSession::new(&project, receiver, pool).unwrap();
+        session.acquire(first, 1).unwrap().address.unwrap();
+        assert_eq!(
+            session.resolve(client, Some(&zone), &name, 1),
+            Err(dns::Error::NoDnsOption)
+        );
     }
 
     #[test]

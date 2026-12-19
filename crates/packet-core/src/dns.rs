@@ -74,6 +74,9 @@ pub enum Outcome {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    NoLease,
+    NoDnsOption,
+    UnknownDnsServer,
     InvalidEndpoints,
     InvalidMessage,
     Network(NetworkError),

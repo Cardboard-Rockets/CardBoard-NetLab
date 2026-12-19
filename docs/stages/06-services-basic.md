@@ -120,3 +120,12 @@ The DHCP form also has wider inputs and can scroll in a short window.
 That layout change passed the automated gate; native re-check is pending
 after unlock. Latest local gate: 91 tests, Clippy, release build and 202
 reviewed dependency licenses.
+
+## Checkpoint: DNS selected by the DHCP ACK
+
+The virtual resolver now uses the DNS option from an active lease and
+sends the query from the leased address. There is no physical DNS fallback.
+The integration test covers A, disabled service timeout, no DNS option
+and refusal after expiry. This is core wiring; persisted server records,
+PC resolver controls and HTTP are not yet part of the app.
+Full local gate: 92 tests, Clippy, release build and 202 dependency licenses.
