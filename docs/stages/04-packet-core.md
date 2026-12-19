@@ -1,4 +1,4 @@
-# Stage 04 — Offline packet engine (in progress)
+# Stage 04 — Offline packet engine (local-subnet checkpoint verified)
 
 This first checkpoint uses a bounded timed frame pipeline, not graph reachability.
 The fixture is PC A → L2 switch → PC B. Typed ARP request/reply resolve the
@@ -214,3 +214,31 @@ Gate review at this checkpoint:
   startup restore. All 55 tests, Clippy, release/dev builds and license check
   passed. The built-in checks do not certify downstream routed gateway/TTL or
   the eventual persistent multi-traffic simulation.
+
+### Handoff to Stage 05 — verified local-subnet scope
+Ethernet now reserves separate transmit and pending receive slots for each
+scheduled frame (16 each per port); delivery frees both even on FCS failure.
+The current point-to-point medium has one peer and no propagation gap, so
+the identical limits normally first report TxQueueFull on the sender. This
+is a finite pending-frame model, not an independently paced receive NIC.
+The test fills the queue, observes refusal without extra transmission, frees
+a slot on a damaged frame, and sends another frame. Hosts reject mismatched
+destination MACs for their own IPv4 address, and accept Ethernet broadcast
+only for ARP requests in the supported protocol set. Unknown unicast floods
+eligible links, never ingress; known same-ingress unicast is filtered.
+
+| Gate | Evidence and scope |
+|---|---|
+| TEST-ENG-01–03 | Deterministic order, repeated CLI trace, cancellation/removal at scheduler boundary, zero-time/queue/overflow limits. No live topology mutation of a running copied probe. |
+| TEST-LINK-01 | Native wrong pinout, power off, disconnected/admin-down and Serial clock checks; typed drop events and recovery. |
+| TEST-LINK-02 | Serialization, MTU, speed/duplex, counters and bounded pending frames checked. Independent RX service and general link fault models not part of this checkpoint. |
+| TEST-ETH-01/02 | Learning/flood/filter and TTL of table entries; FCS/length checked before acceptance, invalid destination filtered. No VLAN/STP. |
+| TEST-IP-01 (local) | CIDR, duplicate addresses, ARP request/reply/retries, ICMP echo/asymmetric off-subnet; native PC–Switch–PC RTT 4 and explicit shutdown failure. Gateway, routed TTL and routed ICMP errors stay open for Stage 07. |
+| TEST-SIM-01 (single probe) | Native paused/step/play/event filters; captured frame headers and reproducible equivalent CLI trace. Persistent multi-traffic simulation remains open. |
+
+Final check for this checkpoint: 57 automated tests, offline format/Clippy,
+release and native dev build, 201 dependency licenses. Same build opened on
+Apple Silicon/Metal: built-in PC–Switch–PC got an Echo reply in 4 ticks with
+ARP and ICMP trace; disabled destination returned DisabledPort/NoArpReply
+instead of success. This is a usable dependency for Stage 05, not full G1,
+a public merge, or a release. The later gates above remain explicitly open.

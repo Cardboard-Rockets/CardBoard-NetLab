@@ -18,6 +18,8 @@ use std::{
 const FRAME_HOPS: u8 = 32;
 const MAX_PENDING: NonZeroUsize = NonZeroUsize::new(2048).unwrap();
 const MAX_STEPS: usize = 4096;
+const MAX_PENDING_TX: u16 = 16;
+const MAX_PENDING_RX: u16 = 16;
 const MAX_TRACE: usize = 8192;
 const ARP_ATTEMPTS: u8 = 3;
 const ARP_RETRY: Tick = Tick(80);
@@ -67,6 +69,9 @@ pub enum Drop {
     ReplyOffSubnet,
     HopBudget,
     QueueBudget,
+    TxQueueFull,
+    RxQueueFull,
+    WrongDestinationMac,
     NoArpReply,
     NoEchoReply,
     UnsupportedDevice,
@@ -349,6 +354,8 @@ struct Lab<'a> {
     devices: BTreeMap<NodeId, DeviceId>,
     neighbors: BTreeMap<Endpoint, (Endpoint, CopperWiring)>,
     tx_available: BTreeMap<Endpoint, Tick>,
+    tx_pending: BTreeMap<Endpoint, u16>,
+    rx_pending: BTreeMap<Endpoint, u16>,
     hosts: BTreeMap<Endpoint, HostState>,
     learned: BTreeMap<(NodeId, Mac), Timed<Endpoint>>,
     arp_cache: BTreeMap<(Endpoint, Ipv4Addr), Timed<Mac>>,
@@ -371,6 +378,7 @@ struct Lab<'a> {
 }
 
 struct Delivery {
+    from: Endpoint,
     at: Endpoint,
     bytes: Vec<u8>,
     remaining: u8,
@@ -609,6 +617,8 @@ fn start_probe<'a>(
         devices,
         neighbors,
         tx_available: BTreeMap::new(),
+        tx_pending: BTreeMap::new(),
+        rx_pending: BTreeMap::new(),
         hosts: ports,
         learned: BTreeMap::new(),
         arp_cache: BTreeMap::new(),
@@ -667,6 +677,8 @@ impl Lab<'_> {
                 self.resolve_neighbor();
             }
         } else if let Some(delivery) = self.pending.remove(&timer.id) {
+            Self::release_slot(&mut self.tx_pending, delivery.from);
+            Self::release_slot(&mut self.rx_pending, delivery.at);
             match wire::decode(&delivery.bytes, delivery.remaining) {
                 Ok(frame) => {
                     let Some(headers) = wire::headers(&delivery.bytes) else {
@@ -807,6 +819,16 @@ impl Lab<'_> {
         self.drop(at, reason);
     }
 
+    fn release_slot(slots: &mut BTreeMap<Endpoint, u16>, at: Endpoint) {
+        if let std::collections::btree_map::Entry::Occupied(mut count) = slots.entry(at) {
+            if *count.get() == 1 {
+                count.remove();
+            } else {
+                *count.get_mut() -= 1;
+            }
+        }
+    }
+
     fn emit(&mut self, from: Endpoint, frame: Frame) {
         if self.project.powered(from.node) == Some(false) {
             self.frame_drop(from, Drop::DeviceUnpowered);
@@ -875,6 +897,17 @@ impl Lab<'_> {
                 return;
             }
         }
+        // A scheduled frame reserves one egress slot and one receive slot.
+        // On this zero-propagation copper model, both free when the frame arrives,
+        // even if the frame later fails FCS or link-layer destination validation.
+        if self.tx_pending.get(&from).copied().unwrap_or(0) >= MAX_PENDING_TX {
+            self.frame_drop(from, Drop::TxQueueFull);
+            return;
+        }
+        if self.rx_pending.get(&to).copied().unwrap_or(0) >= MAX_PENDING_RX {
+            self.frame_drop(to, Drop::RxQueueFull);
+            return;
+        }
         let now = self.engine.snapshot().now;
         let mut available = self.tx_available.get(&from).copied().unwrap_or(now);
         if duplex == Duplex::Half {
@@ -900,9 +933,12 @@ impl Lab<'_> {
                 let counters = self.counters.entry(from).or_default();
                 counters.frames_sent += 1;
                 counters.bytes_sent += bytes.len() as u64;
+                *self.tx_pending.entry(from).or_default() += 1;
+                *self.rx_pending.entry(to).or_default() += 1;
                 self.pending.insert(
                     id,
                     Delivery {
+                        from,
                         at: to,
                         bytes,
                         remaining: frame.remaining - 1,
@@ -974,7 +1010,13 @@ impl Lab<'_> {
 
     fn host(&mut self, at: Endpoint, record: HostState, frame: Frame) {
         let address = record.host.address;
-        if frame.target != address || (frame.to != record.mac && frame.to != Mac::BROADCAST) {
+        if frame.target != address {
+            return;
+        }
+        if frame.to != record.mac
+            && !(frame.to == Mac::BROADCAST && frame.kind == Protocol::ArpRequest)
+        {
+            self.frame_drop(at, Drop::WrongDestinationMac);
             return;
         }
         match frame.kind {
@@ -1517,6 +1559,116 @@ mod tests {
         assert_eq!(entry.fresh(Tick(305), MAC_LIFETIME), None);
         assert_eq!(entry.fresh(Tick(604), ARP_LIFETIME), Some(42));
         assert_eq!(entry.fresh(Tick(605), ARP_LIFETIME), None);
+    }
+
+    #[test]
+    fn egress_backpressure_is_bounded_and_fcs_failure_releases_slots() {
+        let (project, hosts) = training_topology().unwrap();
+        let [a, b] = hosts;
+        let mut lab = start_probe(
+            Cow::Borrowed(&project),
+            &hosts,
+            a.port,
+            b.address,
+            Probe::Echo(32),
+        )
+        .unwrap();
+        let peer = lab.neighbors[&a.port].0;
+        let packet = Frame::new(
+            lab.hosts[&a.port].mac,
+            Mac::BROADCAST,
+            a.address,
+            b.address,
+            Protocol::ArpRequest,
+        );
+        for _ in 0..MAX_PENDING_TX {
+            lab.emit(a.port, packet.clone());
+        }
+        assert_eq!(lab.tx_pending[&a.port], MAX_PENDING_TX);
+        assert_eq!(lab.rx_pending[&peer], MAX_PENDING_RX);
+        assert_eq!(lab.pending.len(), usize::from(MAX_PENDING_TX));
+        assert_eq!(
+            lab.trace.last().unwrap().action,
+            Action::Dropped {
+                at: a.port,
+                reason: Drop::TxQueueFull
+            }
+        );
+        lab.pending.values_mut().next().unwrap().bytes[0] ^= 1;
+        assert!(lab.step());
+        assert_eq!(lab.tx_pending[&a.port], MAX_PENDING_TX - 1);
+        assert_eq!(lab.rx_pending[&peer], MAX_PENDING_RX - 1);
+        assert_eq!(
+            lab.trace.last().unwrap().action,
+            Action::Dropped {
+                at: peer,
+                reason: Drop::BadFrameCheckSequence
+            }
+        );
+        lab.emit(a.port, packet);
+        assert_eq!(lab.pending.len(), usize::from(MAX_PENDING_TX));
+        assert_eq!(
+            lab.counters[&a.port].frames_sent,
+            u32::from(MAX_PENDING_TX) + 1
+        );
+    }
+
+    #[test]
+    fn ethernet_host_ignores_l2_mismatch_and_switch_flood_never_reflects_ingress() {
+        let (project, hosts) = training_topology().unwrap();
+        let [a, b] = hosts;
+        let mut lab = start_probe(
+            Cow::Borrowed(&project),
+            &hosts,
+            a.port,
+            b.address,
+            Probe::Echo(32),
+        )
+        .unwrap();
+        let a_mac = lab.hosts[&a.port].mac;
+        let b_state = lab.hosts[&b.port].clone();
+        let wrong_mac = Mac::for_host(100);
+        for mac in [wrong_mac, Mac::BROADCAST] {
+            let frame = Frame::new(a_mac, mac, a.address, b.address, Protocol::EchoRequest);
+            lab.host(b.port, b_state.clone(), frame);
+            assert_eq!(
+                lab.trace.last().unwrap().action,
+                Action::Dropped {
+                    at: b.port,
+                    reason: Drop::WrongDestinationMac
+                }
+            );
+        }
+        let ingress = lab.neighbors[&a.port].0;
+        lab.trace.clear();
+        let frame = Frame::new(
+            a_mac,
+            wrong_mac,
+            a.address,
+            b.address,
+            Protocol::EchoRequest,
+        );
+        lab.switch(ingress, frame.clone());
+        let forwarded: Vec<_> = lab
+            .trace
+            .iter()
+            .filter_map(|entry| match entry.action {
+                Action::Sent { to, .. } => Some(to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forwarded, [b.port]);
+        // A known destination on the same ingress segment is filtered, not reflected.
+        lab.learned.insert(
+            (ingress.node, wrong_mac),
+            Timed {
+                value: ingress,
+                seen: Tick(0),
+            },
+        );
+        lab.trace.clear();
+        lab.switch(ingress, frame);
+        assert!(lab.trace.is_empty());
     }
 
     #[test]
