@@ -18,3 +18,12 @@ acceptance LAB-05A/B/C and TEST-ROUTE-01/02.
   advertise the ipv4-routing feature only when settings exist.
 - Mac full offline gate: 127 tests, 202 dependency reviews. No forwarding,
   routed UI/CLI or LAB-05 acceptance yet.
+
+## Wire checkpoint
+
+IPv4 TTL now survives encoding and decoding separately from NetLab's internal
+Ethernet delivery budget. Default packets still start at 64; encoding rejects
+TTL zero, and header observations show the transmitted TTL. Forwarding and
+Time Exceeded are still pending. Reference:
+[RFC 1812 §5.3.1](https://www.rfc-editor.org/rfc/rfc1812.html#section-5.3.1).
+Mac full gate: 128 tests and 202 dependency reviews.

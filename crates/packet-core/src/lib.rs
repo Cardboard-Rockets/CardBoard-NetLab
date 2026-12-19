@@ -413,6 +413,7 @@ struct Frame {
     target: Ipv4Addr,
     kind: Protocol,
     remaining: u8,
+    ttl: u8,
     data: Vec<u8>,
 }
 
@@ -425,6 +426,7 @@ impl Frame {
             target,
             kind,
             remaining: FRAME_HOPS,
+            ttl: 64,
             data: Vec::new(),
         }
     }

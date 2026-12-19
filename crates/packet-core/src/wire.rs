@@ -182,7 +182,10 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
         ip[0] = 0x45;
         ip[2..4].copy_from_slice(&(body_len as u16).to_be_bytes());
         ip[6] = 0x40; // Don't Fragment: this model reports MTU rather than fragmenting.
-        ip[8] = 64;
+        if frame.ttl == 0 {
+            return Err(Error::Header);
+        }
+        ip[8] = frame.ttl;
         ip[9] = match frame.kind {
             Protocol::Udp { .. } => UDP,
             Protocol::Tcp(_) => TCP,
@@ -258,7 +261,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
             .map(Ipv4Addr::from)
             .map_err(|_| Error::Header)
     };
-    let (source, target, kind, data) = match u16::from_be_bytes([bytes[12], bytes[13]]) {
+    let (source, target, kind, ttl, data) = match u16::from_be_bytes([bytes[12], bytes[13]]) {
         ETH_ARP => {
             if body[..6] != ARP_HEADER || body[8..14] != from.0 || body.len() != ETH_MIN_BODY {
                 return Err(Error::Header);
@@ -268,7 +271,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
                 [0, 2] if body[18..24] == to.0 => Protocol::ArpReply,
                 _ => return Err(Error::Unsupported),
             };
-            (ip(&body[14..18])?, ip(&body[24..28])?, kind, Vec::new())
+            (ip(&body[14..18])?, ip(&body[24..28])?, kind, 64, Vec::new())
         }
         ETH_IPV4 => {
             if body[0] != 0x45 || !matches!(body[9], ICMP | UDP | TCP) {
@@ -318,6 +321,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
                 ip(&body[12..16])?,
                 ip(&body[16..20])?,
                 kind,
+                body[8],
                 transport[header_size..].to_vec(),
             )
         }
@@ -330,6 +334,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
         target,
         kind,
         remaining,
+        ttl,
         data,
     })
 }
@@ -337,6 +342,18 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_ttl_is_in_wire_header_and_independent_from_link_budget() {
+        let mut frame = fixture(Protocol::EchoRequest);
+        frame.ttl = 3;
+        let bytes = encode(&frame).unwrap();
+        assert_eq!(headers(&bytes).unwrap().ipv4().unwrap().0, 3);
+        let decoded = decode(&bytes, 9).unwrap();
+        assert_eq!((decoded.ttl, decoded.remaining), (3, 9));
+        frame.ttl = 0;
+        assert_eq!(encode(&frame), Err(Error::Header));
+    }
 
     fn fixture(kind: Protocol) -> Frame {
         Frame::new(
