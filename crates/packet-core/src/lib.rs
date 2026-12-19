@@ -63,6 +63,7 @@ pub enum Drop {
     Disconnected,
     DisabledPort,
     OffSubnet,
+    ReplyOffSubnet,
     HopBudget,
     QueueBudget,
     NoArpReply,
@@ -72,6 +73,7 @@ pub enum Drop {
     SpeedMismatch,
     DuplexMismatch,
     InvalidFrame,
+    BadFrameCheckSequence,
     UdpPortUnbound,
     NoUdpDelivery,
 }
@@ -639,10 +641,10 @@ fn start_probe<'a>(
 }
 
 fn frame_drop_reason(error: wire::Error) -> Drop {
-    if error == wire::Error::Mtu {
-        Drop::MtuExceeded
-    } else {
-        Drop::InvalidFrame
+    match error {
+        wire::Error::Mtu => Drop::MtuExceeded,
+        wire::Error::FrameCheckSequence => Drop::BadFrameCheckSequence,
+        _ => Drop::InvalidFrame,
     }
 }
 
@@ -848,7 +850,7 @@ impl Lab<'_> {
             self.frame_drop(from, Drop::InvalidFrame);
             return;
         };
-        let payload = bytes.len() - wire::ETH_HEADER;
+        let payload = bytes.len() - wire::ETH_HEADER - wire::FCS_LEN;
         for (port, settings) in [(from, tx), (to, rx)] {
             if payload > usize::from(settings.mtu) {
                 self.frame_drop(port, Drop::MtuExceeded);
@@ -983,7 +985,11 @@ impl Lab<'_> {
                 );
                 self.resolve_neighbor();
             }
-            Protocol::EchoRequest if same_network(address, frame.source, record.host.prefix) => {
+            Protocol::EchoRequest => {
+                if !same_network(address, frame.source, record.host.prefix) {
+                    self.drop(at, Drop::ReplyOffSubnet);
+                    return;
+                }
                 let mut reply = Frame::new(
                     record.mac,
                     frame.from,
@@ -1401,6 +1407,42 @@ mod tests {
     }
 
     #[test]
+    fn damaged_virtual_frame_is_dropped_before_receive_or_mac_learning() {
+        let (project, hosts) = training_topology().unwrap();
+        let mut lab = start_probe(
+            Cow::Borrowed(&project),
+            &hosts,
+            hosts[0].port,
+            hosts[1].address,
+            Probe::Echo(32),
+        )
+        .unwrap();
+        let first = lab.pending.values_mut().next().unwrap();
+        let at = first.at;
+        first.bytes[0] ^= 1;
+        assert!(lab.step());
+        assert_eq!(
+            lab.trace.last().unwrap().action,
+            Action::Dropped {
+                at,
+                reason: Drop::BadFrameCheckSequence
+            }
+        );
+        assert_eq!(lab.counters[&at].frame_drops, 1);
+        assert_eq!(lab.counters[&at].frames_received, 0);
+        assert_eq!(lab.counters[&at].bytes_received, 0);
+        assert!(lab.learned.is_empty());
+        while lab.step() {}
+        assert_eq!(lab.rtt, Some(Tick(4)));
+        assert_eq!(lab.counters[&at].frame_drops, 1);
+        assert!(
+            lab.trace
+                .iter()
+                .any(|entry| matches!(entry.action, Action::ArpRetry { attempt: 2, .. }))
+        );
+    }
+
+    #[test]
     fn port_counters_account_for_virtual_frames_and_not_timeout_diagnostics() {
         let (mut project, hosts) = training_topology().unwrap();
         let [a, b] = hosts;
@@ -1414,8 +1456,8 @@ mod tests {
                 PortCounters {
                     frames_sent: 2,
                     frames_received: 2,
-                    bytes_sent: 134,
-                    bytes_received: 134,
+                    bytes_sent: 142,
+                    bytes_received: 142,
                     frame_drops: 0
                 }
             );
@@ -1583,6 +1625,110 @@ mod tests {
             entry.action,
             Action::Sent {
                 protocol: Protocol::EchoRequest,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn asymmetric_netmask_reports_the_return_path_failure_at_the_receiver() {
+        let (project, mut hosts) = training_topology().unwrap();
+        hosts[1].prefix = 32;
+        let failure = run_echo(&project, &hosts, hosts[0].port, hosts[1].address).unwrap();
+        assert_eq!(failure.rtt, None);
+        assert!(failure.trace.iter().any(|entry| entry.action
+            == Action::Dropped {
+                at: hosts[1].port,
+                reason: Drop::ReplyOffSubnet
+            }));
+        assert!(!failure.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Sent {
+                protocol: Protocol::EchoReply,
+                ..
+            }
+        )));
+        assert_eq!(failure.ports[&hosts[1].port].frame_drops, 0);
+    }
+
+    #[test]
+    fn ethernet_loop_bounds_broadcast_and_does_not_invent_an_arp_reply() {
+        use netlab_topology::{Applied as Edit, Command as Change, Position};
+        let (mut project, hosts) = training_topology().unwrap();
+        let root = project
+            .nodes()
+            .find(|&(_, node)| node.profile == Profile::Switch)
+            .unwrap()
+            .0;
+        let mut add_switch = |name: &str| {
+            let Edit::NodeAdded(node) = project
+                .apply(Change::Add {
+                    profile: Profile::Switch,
+                    name: name.into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!("switch did not get a node id")
+            };
+            node
+        };
+        let left = add_switch("Left switch");
+        let right = add_switch("Right switch");
+        for (a, b) in [
+            (
+                Endpoint {
+                    node: root,
+                    port: 2,
+                },
+                Endpoint {
+                    node: left,
+                    port: 0,
+                },
+            ),
+            (
+                Endpoint {
+                    node: left,
+                    port: 1,
+                },
+                Endpoint {
+                    node: right,
+                    port: 0,
+                },
+            ),
+            (
+                Endpoint {
+                    node: right,
+                    port: 1,
+                },
+                Endpoint {
+                    node: root,
+                    port: 3,
+                },
+            ),
+        ] {
+            project
+                .apply(Change::Connect { a, b, cable: None })
+                .unwrap();
+        }
+        let target = Ipv4Addr::new(192, 0, 2, 99);
+        let run = || run_echo(&project, &hosts, hosts[0].port, target).unwrap();
+        let report = run();
+        assert_eq!(report, run());
+        assert_eq!(report.rtt, None);
+        assert!(!report.trace_truncated);
+        assert!(report.trace.len() < MAX_TRACE);
+        assert!(report.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::HopBudget,
+                ..
+            }
+        )));
+        assert!(report.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::NoArpReply,
                 ..
             }
         )));

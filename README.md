@@ -9,14 +9,26 @@ sh scripts/verify-foundation.sh
 
 The demo prints its event trace and final counters. Repeating the same seed produces the same output. It does not open network sockets or change host networking. The timer fixture uses the seed to offset virtual time; it is separate from the packet lab.
 
-The synthetic packet lab is standalone and does not change the open project. Open **Ping lab** in the desktop app or run:
+In the desktop app, configure the IPv4 address and prefix of two PCs or
+servers, connect their copper ports (directly or through a switch), then open
+**Ping lab → Simple PDU**. Pick a source and destination and send an ICMP Echo,
+or start paused and advance one scheduled event at a time. Click an event row
+to inspect its headers, or filter by ARP, ICMP, and drops. The probe uses a
+snapshot and never edits the open project or touches the host network.
+
+**Ping lab → Examples** runs a standalone PC–switch–PC lab. The same example
+is available from the terminal:
 
 ```sh
 cargo run --locked --offline -p netlab -- lab-echo
 cargo run --locked --offline -p netlab -- lab-echo --port-disabled
 ```
 
-The first command traces ARP and ICMP. The second reports a disabled virtual port and exits unsuccessfully. Routing and general packet import are not included.
+The first command traces ARP and ICMP. The second reports a disabled
+virtual port and exits unsuccessfully. Copper counters include Ethernet FCS
+but not the preamble. IPv4 traffic is local-subnet only; there is no routing
+or general packet import. UDP is supported in the packet engine only; Serial
+in the editor is a clock and transfer-time diagnostic, not yet a routed link.
 
 Packet Tracer 8.2.2 integration remains experimental. A disposable topology created through Cisco's documented scripting interface saved and reopened natively. That is not standalone .pkt import/export support.
 

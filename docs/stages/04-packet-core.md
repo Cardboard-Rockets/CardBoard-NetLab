@@ -145,3 +145,34 @@ TTL 64, IPv4 length 60 and matching captured bytes; ARP exposed 0x0806 and
 expected addresses; Drops showed DisabledPort and NoArpReply. No project
 state changed. Existing ID/packet tests and known wire vectors passed.
 Full workspace gate: 46 tests; release and dev app built.
+
+Twelfth checkpoint (REQ-12/14/15/16, TEST-ETH-02 / TEST-ENG-03): Ethernet II
+now appends the four-byte IEEE CRC-32 FCS over header, payload and pad,
+checks it before MAC learning or transport delivery, and reports
+BadFrameCheckSequence independently. Counters and serialization include FCS;
+port MTU excludes it. Fixed CRC vectors, a damaged in-flight virtual ARP
+request and the subsequent successful scheduled retry passed. A three-switch
+loop terminated at the hop bound without a fictitious ARP reply. The
+scheduler stopped a zero-delay event chain without losing other queued
+work. The local Echo receiver now records ReplyOffSubnet when the return
+subnet mask prevents an Echo Reply. This is a local diagnostic, not a routed
+ICMP error on the wire. On macOS, the built-in switch lab showed 2 frames and
+142 B in each direction per port. Two connected PCs with /24 and /32 showed
+ReplyOffSubnet, then returned a 2-tick Echo when both used /24. No user
+projects modified. Offline workspace gate: 51 tests, release build, dev app,
+201 dependency licenses. Ethernet reference:
+[IEEE 802.3as draft, MAC frame/FCS](https://www.ieee802.org/3/as/public/0503/3d0_1_CMP.pdf#page=6).
+
+Gate review at this checkpoint:
+- TEST-ENG-01/02/03: order, cancellation/removal, overflow, repeatability,
+  queue bounds, zero-delay event chain and recovery covered.
+- TEST-ETH-01/02: learning/flooding, aging primitives, loop bounds,
+  packet/header/length/FCS regressions; no VLAN or STP in this stage.
+- TEST-LINK-01/02: connection, shutdown, missing Serial clock, speed/duplex,
+  serialization, MTU and counters covered. Copper straight/cross-over and
+  auto-MDI/MDIX, device power and complete media behavior need separate gates.
+- TEST-IP-01: masks, duplicate IP, ARP, Echo, local drop diagnostics and
+  IPv4 MTU covered. Gateway and routed TTL/traceroute are Stage 07.
+- TEST-SIM-01: time/pause/step/filter checked natively for a single snapshot
+  probe. Persistent multi-traffic/project simulation is not claimed.
+- Full Stage 04 acceptance stays open pending link/UI scope and evidence.

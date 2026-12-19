@@ -1,10 +1,13 @@
 //! Ethernet II with ARP and fixed-header IPv4/ICMP echo and UDP, on virtual links only.
-//! As at a MAC service boundary, preamble and FCS are not included.
+//! Frames include padding and IEEE FCS, but not the PHY preamble or interframe gap.
 
 use super::{Frame, FrameHeaders, Mac, Protocol};
 use std::{net::Ipv4Addr, num::NonZeroU16};
 
 pub(super) const ETH_HEADER: usize = 14;
+pub(super) const FCS_LEN: usize = 4;
+const CRC32: [u32; 256] = crc_table();
+const REFLECTED_IEEE_POLYNOMIAL: u32 = 0xedb8_8320;
 const ETH_MIN_BODY: usize = 46;
 pub(super) const MTU: usize = 1500;
 const IPV4_HEADER: usize = 20;
@@ -21,10 +24,46 @@ const ETH_ARP: u16 = 0x0806;
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Error {
     FrameLength,
+    FrameCheckSequence,
     Unsupported,
     Header,
     Checksum,
     Mtu,
+}
+
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = (value >> 1)
+                ^ if value & 1 == 1 {
+                    REFLECTED_IEEE_POLYNOMIAL
+                } else {
+                    0
+                };
+            bit += 1;
+        }
+        table[index] = value;
+        index += 1;
+    }
+    table
+}
+
+fn frame_check_sequence(frame: &[u8]) -> [u8; FCS_LEN] {
+    let crc = frame.iter().fold(u32::MAX, |crc, &b| {
+        let index = usize::from((crc as u8) ^ b);
+        (crc >> 8) ^ CRC32[index]
+    });
+    (!crc).to_le_bytes()
+}
+
+#[cfg(test)]
+fn reseal_frame(bytes: &mut [u8]) {
+    let (frame, fcs) = bytes.split_at_mut(bytes.len() - FCS_LEN);
+    fcs.copy_from_slice(&frame_check_sequence(frame));
 }
 
 fn internet_checksum(bytes: &[u8]) -> u16 {
@@ -116,6 +155,8 @@ pub(super) fn encode(frame: &Frame) -> Result<Vec<u8>, Error> {
             transport[2..4].copy_from_slice(&sum.to_be_bytes());
         }
     }
+    let fcs = frame_check_sequence(&bytes);
+    bytes.extend_from_slice(&fcs);
     Ok(bytes)
 }
 
@@ -126,12 +167,18 @@ pub(super) fn headers(bytes: &[u8]) -> Option<FrameHeaders> {
 }
 
 pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
+    let without_fcs = bytes.len().checked_sub(FCS_LEN).ok_or(Error::FrameLength)?;
+    let (frame, fcs) = bytes.split_at(without_fcs);
+    let bytes = frame;
     let body = bytes.get(ETH_HEADER..).ok_or(Error::FrameLength)?;
     if body.len() < ETH_MIN_BODY {
         return Err(Error::FrameLength);
     }
     if body.len() > MTU {
         return Err(Error::Mtu);
+    }
+    if frame_check_sequence(frame) != fcs {
+        return Err(Error::FrameCheckSequence);
     }
     let from = Mac(bytes[6..12].try_into().map_err(|_| Error::FrameLength)?);
     let to = Mac(bytes[..6].try_into().map_err(|_| Error::FrameLength)?);
@@ -229,11 +276,23 @@ mod tests {
     }
 
     #[test]
+    fn ethernet_fcs_matches_reference_and_covers_padding_and_addresses() {
+        assert_eq!(frame_check_sequence(b"123456789"), [0x26, 0x39, 0xf4, 0xcb]);
+        let frame = encode(&fixture(Protocol::ArpRequest)).unwrap();
+        assert_eq!(&frame[60..], &[0x51, 0xa7, 0x8d, 0x1c]); // Python zlib fixture.
+        for offset in [0, 6, 12, 21, 59, 63] {
+            let mut corrupted = frame.clone();
+            corrupted[offset] ^= 1;
+            assert_eq!(decode(&corrupted, 2), Err(Error::FrameCheckSequence));
+        }
+    }
+
+    #[test]
     fn arp_wire_fields_and_padding_match_ethernet_ipv4_profile() {
         for kind in [Protocol::ArpRequest, Protocol::ArpReply] {
             let frame = fixture(kind);
             let bytes = encode(&frame).unwrap();
-            assert_eq!(bytes.len(), 60);
+            assert_eq!(bytes.len(), 64);
             assert_eq!(&bytes[12..20], &[0x08, 0x06, 0, 1, 8, 0, 6, 4]);
             assert_eq!(&bytes[28..32], &[192, 0, 2, 1]);
             let header = headers(&bytes).unwrap();
@@ -248,7 +307,7 @@ mod tests {
         let mut frame = fixture(Protocol::EchoRequest);
         frame.data = vec![0xaa, 0xbb, 0x0c];
         let bytes = encode(&frame).unwrap();
-        assert_eq!(bytes.len(), 60);
+        assert_eq!(bytes.len(), 64);
         assert_eq!(&bytes[12..18], &[0x08, 0, 0x45, 0, 0, 31]);
         assert_eq!(internet_checksum(&[0x01, 0x02, 0x03]), 0xfbfd);
         assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
@@ -270,12 +329,15 @@ mod tests {
         );
         assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
         bytes[start + 8] ^= 1;
+        reseal_frame(&mut bytes);
         assert_eq!(decode(&bytes, 2), Err(Error::Checksum));
         bytes[start + 8] ^= 1;
         bytes[start + 5] -= 1;
+        reseal_frame(&mut bytes);
         assert_eq!(decode(&bytes, 2), Err(Error::Header));
         bytes[start + 5] += 1;
         bytes[start + 6..start + 8].fill(0);
+        reseal_frame(&mut bytes);
         assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
     }
 
@@ -284,10 +346,12 @@ mod tests {
         let mut frame = fixture(Protocol::EchoReply);
         frame.data = vec![0xa5; MAX_TRANSPORT_DATA];
         let mut bytes = encode(&frame).unwrap();
-        assert_eq!(bytes.len(), 1514);
+        assert_eq!(bytes.len(), 1518);
         assert_eq!(decode(&bytes, frame.remaining).unwrap(), frame);
         assert_eq!(decode(&bytes[..54], 2), Err(Error::FrameLength));
         bytes[IPV4_HEADER + ETH_HEADER + TRANSPORT_HEADER] ^= 0x01;
+        assert_eq!(decode(&bytes, 2), Err(Error::FrameCheckSequence));
+        reseal_frame(&mut bytes);
         assert_eq!(decode(&bytes, 2), Err(Error::Checksum));
         bytes.push(0);
         assert_eq!(decode(&bytes, 2), Err(Error::Mtu));

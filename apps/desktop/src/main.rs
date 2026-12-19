@@ -260,8 +260,8 @@ impl Locale {
                 "Превышен MTU одного из портов на пути.",
             ),
             EchoCounters => (
-                "Port counters for this run",
-                "Счётчики портов этого запуска",
+                "Port counters (bytes include FCS)",
+                "Счётчики портов (байты включают FCS)",
             ),
             EchoTx => ("TX", "Передано"),
             EchoRx => ("RX", "Получено"),
