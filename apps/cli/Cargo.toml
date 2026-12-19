@@ -1,0 +1,12 @@
+[package]
+name = "netlab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+netlab-simulation-core = { path = "../../crates/simulation-core" }
+
+[lints]
+workspace = true
