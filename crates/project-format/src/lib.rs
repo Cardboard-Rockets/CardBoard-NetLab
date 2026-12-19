@@ -24,6 +24,7 @@ const HTTP_SETTINGS: &str = "http-settings";
 const IPV4_ROUTING: &str = "ipv4-routing";
 const RIPV2_CONFIG: &str = "ripv2-config";
 const ROUTER_DHCP: &str = "router-dhcp";
+const SWITCH_VLAN: &str = "switch-vlan-config";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -95,6 +96,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_http_settings(), HTTP_SETTINGS),
         (project.has_routing_settings(), IPV4_ROUTING),
         (project.has_rip_settings(), RIPV2_CONFIG),
+        (project.has_switch_vlan(), SWITCH_VLAN),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -212,6 +214,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | HTTP_SETTINGS
                     | IPV4_ROUTING
                     | RIPV2_CONFIG
+                    | SWITCH_VLAN
             )
         })
     {
@@ -355,6 +358,92 @@ mod tests {
         reopened.restore_startup(router).unwrap();
         assert_eq!(reopened.device_hostname(router, false), Some("Saved"));
         assert_eq!(reopened.interface_ipv4(port, false), Some(ipv4));
+    }
+
+    #[test]
+    fn switch_vlan_round_trip_separates_startup_and_rejects_non_switch_ports() {
+        use netlab_topology::vlan::{Allowed, Id, Port, SwitchConfig};
+        let mut project = Project::from_topology(fixture());
+        let [pc, switch] = project.links().next().unwrap().1.ends;
+        let mut saved = SwitchConfig::default();
+        let two = Id::new(2).unwrap();
+        let three = Id::new(3).unwrap();
+        saved.registry_mut().configure(two, "two".into()).unwrap();
+        saved
+            .registry_mut()
+            .configure(three, "three".into())
+            .unwrap();
+        saved.set_port(0, Port::Access { id: two });
+        saved.set_port(
+            1,
+            Port::Trunk {
+                native: Id::DEFAULT,
+                allowed: Allowed::Only([two, three].into()),
+            },
+        );
+        assert!(
+            project
+                .set_running_switch_vlan(pc.node, saved.clone())
+                .is_err()
+        );
+        let mut invalid = saved.clone();
+        invalid.set_port(8, Port::Access { id: two });
+        assert!(
+            project
+                .set_running_switch_vlan(switch.node, invalid)
+                .is_err()
+        );
+        assert!(!project.has_switch_vlan());
+        project
+            .set_running_switch_vlan(switch.node, saved.clone())
+            .unwrap();
+        project.copy_running_to_startup(switch.node).unwrap();
+        let mut running = saved.clone();
+        running.registry_mut().remove(two).unwrap();
+        project
+            .set_running_switch_vlan(switch.node, running.clone())
+            .unwrap();
+        assert_eq!(required_features(&project), vec![SWITCH_VLAN]);
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert_eq!(reopened.switch_vlan(switch.node, false), Some(&running));
+        assert_eq!(reopened.switch_vlan(switch.node, true), Some(&saved));
+        reopened.restore_startup(switch.node).unwrap();
+        assert_eq!(reopened.switch_vlan(switch.node, false), Some(&saved));
+        reopened
+            .set_running_switch_vlan(switch.node, SwitchConfig::default())
+            .unwrap();
+        reopened.copy_running_to_startup(switch.node).unwrap();
+        assert!(required_features(&reopened).is_empty());
+    }
+
+    #[test]
+    fn malformed_vlan_settings_are_not_accepted_by_snapshot_restore() {
+        let topology = fixture();
+        let [pc, switch] = topology.links().next().unwrap().1.ends;
+        for (port_owner, settings) in [
+            (
+                switch.node,
+                serde_json::json!({"registry":{"2":"invalid name"}}),
+            ),
+            (
+                switch.node,
+                serde_json::json!({"ports":{"8":{"Access":{"id":2}}}}),
+            ),
+            (pc.node, serde_json::json!({"registry":{"2":"two"}})),
+        ] {
+            let input = serde_json::json!([[port_owner, {
+                "startup": {"disabled_ports":[]},
+                "running": {"disabled_ports":[], "switch_vlan":settings}
+            }]]);
+            let snapshot = serde_json::from_value(input).unwrap();
+            assert!(
+                Project::from_topology(topology.clone())
+                    .with_configuration(snapshot)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

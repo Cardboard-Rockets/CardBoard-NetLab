@@ -31,6 +31,7 @@ const MAX_TRACE: usize = 8192;
 const ARP_ATTEMPTS: u8 = 3;
 const ARP_RETRY: Tick = Tick(80);
 const MAC_LIFETIME: Tick = Tick(300);
+const MAX_LEARNED_MACS: usize = 4096;
 const ARP_LIFETIME: Tick = Tick(600);
 const DELIVER_FRAME: u32 = 0;
 const RESOLVE_NEIGHBOR: u32 = 1;
@@ -137,6 +138,7 @@ pub enum Drop {
     DuplexMismatch,
     WiringMismatch,
     InvalidFrame,
+    VlanFiltered,
     BadFrameCheckSequence,
     UdpPortUnbound,
     NoUdpDelivery,
@@ -150,11 +152,25 @@ pub enum Drop {
 /// The exact Ethernet, ARP or fixed IPv4+transport headers from one observed
 /// frame. Payload and Ethernet padding are not stored in the event list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FrameHeaders([u8; wire::OBSERVED_HEADER_LEN], u8);
+pub struct FrameHeaders(
+    [u8; wire::OBSERVED_HEADER_LEN + wire::DOT1Q_LEN],
+    u8,
+    Option<VlanId>,
+);
+
+use netlab_topology::vlan::{Id as VlanId, Tag as VlanTag};
 
 impl FrameHeaders {
+    fn tag_len(&self) -> usize {
+        if self.2.is_some() { wire::DOT1Q_LEN } else { 0 }
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0[..usize::from(self.1)]
+    }
+
+    pub fn vlan(&self) -> Option<VlanId> {
+        self.2
     }
 
     pub fn macs(&self) -> ([u8; 6], [u8; 6]) {
@@ -162,27 +178,55 @@ impl FrameHeaders {
         ([s0, s1, s2, s3, s4, s5], [d0, d1, d2, d3, d4, d5])
     }
 
+    /// EtherType of the carried protocol, after any VLAN tag.
     pub fn ethernet_type(&self) -> u16 {
-        u16::from_be_bytes([self.0[12], self.0[13]])
+        let t = self.tag_len();
+        u16::from_be_bytes([self.0[12 + t], self.0[13 + t]])
     }
 
     pub fn addresses(&self) -> (Ipv4Addr, Ipv4Addr) {
+        let t = self.tag_len();
         let ([a, b, c, d], [e, f, g, h]) = match self.ethernet_type() {
             0x0806 => (
-                [self.0[28], self.0[29], self.0[30], self.0[31]],
-                [self.0[38], self.0[39], self.0[40], self.0[41]],
+                [
+                    self.0[28 + t],
+                    self.0[29 + t],
+                    self.0[30 + t],
+                    self.0[31 + t],
+                ],
+                [
+                    self.0[38 + t],
+                    self.0[39 + t],
+                    self.0[40 + t],
+                    self.0[41 + t],
+                ],
             ),
             _ => (
-                [self.0[26], self.0[27], self.0[28], self.0[29]],
-                [self.0[30], self.0[31], self.0[32], self.0[33]],
+                [
+                    self.0[26 + t],
+                    self.0[27 + t],
+                    self.0[28 + t],
+                    self.0[29 + t],
+                ],
+                [
+                    self.0[30 + t],
+                    self.0[31 + t],
+                    self.0[32 + t],
+                    self.0[33 + t],
+                ],
             ),
         };
         (Ipv4Addr::new(a, b, c, d), Ipv4Addr::new(e, f, g, h))
     }
 
     pub fn ipv4(&self) -> Option<(u8, u16)> {
-        (self.ethernet_type() == 0x0800)
-            .then(|| (self.0[22], u16::from_be_bytes([self.0[16], self.0[17]])))
+        let t = self.tag_len();
+        (self.ethernet_type() == 0x0800).then(|| {
+            (
+                self.0[22 + t],
+                u16::from_be_bytes([self.0[16 + t], self.0[17 + t]]),
+            )
+        })
     }
 }
 
@@ -420,6 +464,7 @@ struct Frame {
     kind: Protocol,
     remaining: u8,
     ttl: u8,
+    vlan: Option<VlanId>,
     data: Vec<u8>,
 }
 
@@ -433,6 +478,7 @@ impl Frame {
             kind,
             remaining: FRAME_HOPS,
             ttl: 64,
+            vlan: None,
             data: Vec::new(),
         }
     }
@@ -467,7 +513,7 @@ struct Lab<'a> {
     tx_pending: BTreeMap<Endpoint, u16>,
     rx_pending: BTreeMap<Endpoint, u16>,
     hosts: BTreeMap<Endpoint, HostState>,
-    learned: BTreeMap<(NodeId, Mac), Timed<Endpoint>>,
+    learned: BTreeMap<(NodeId, VlanId, Mac), Timed<Endpoint>>,
     arp_cache: BTreeMap<(Endpoint, Ipv4Addr), Timed<Mac>>,
     arp_timer: Option<EventId>,
     routed_arp: routing::NeighborQueue,
@@ -1768,7 +1814,7 @@ impl Lab<'_> {
             self.frame_drop(from, Drop::InvalidFrame);
             return;
         };
-        let payload = bytes.len() - wire::ETH_HEADER - wire::FCS_LEN;
+        let payload = bytes.len() - wire::ethernet_header_len(frame.vlan) - wire::FCS_LEN;
         for (port, settings) in [(from, tx), (to, rx)] {
             if payload > usize::from(settings.mtu) {
                 self.frame_drop(port, Drop::MtuExceeded);
@@ -1988,6 +2034,9 @@ impl Lab<'_> {
         }
         match self.project.node(at.node).map(|node| node.profile) {
             Some(Profile::Switch) => self.switch(at, frame),
+            Some(Profile::Computer | Profile::Server | Profile::Router) if frame.vlan.is_some() => {
+                self.frame_drop(at, Drop::VlanFiltered);
+            }
             Some(Profile::Router) => self.route_input(at, frame, headers),
             Some(Profile::Computer | Profile::Server) => {
                 if let Some(host) = self.hosts.get(&at).cloned() {
@@ -1998,27 +2047,60 @@ impl Lab<'_> {
         }
     }
 
-    fn switch(&mut self, at: Endpoint, frame: Frame) {
-        let now = self.engine.snapshot().now;
-        let key = (at.node, frame.from);
-        let previous = self.learned.insert(
-            key,
-            Timed {
-                value: at,
-                seen: now,
-            },
-        );
-        if previous.and_then(|entry| entry.fresh(now, MAC_LIFETIME)) != Some(at) {
-            self.log(Action::Learned { at });
+    fn switch_egress(&self, port: Endpoint, id: VlanId) -> Option<VlanTag> {
+        match self.project.switch_vlan(port.node, false) {
+            Some(config) => config.egress(port.port, id),
+            None => (id == VlanId::DEFAULT).then_some(VlanTag::Untagged),
         }
-        let destination = (at.node, frame.to);
+    }
+
+    fn emit_switched(&mut self, port: Endpoint, mut frame: Frame, tag: VlanTag) {
+        frame.vlan = match tag {
+            VlanTag::Untagged => None,
+            VlanTag::Dot1q(id) => Some(id),
+        };
+        self.emit(port, frame);
+    }
+
+    fn switch(&mut self, at: Endpoint, frame: Frame) {
+        let tag = frame.vlan.map_or(VlanTag::Untagged, VlanTag::Dot1q);
+        let id = match self.project.switch_vlan(at.node, false) {
+            Some(config) => config.ingress(at.port, tag),
+            None => (tag == VlanTag::Untagged).then_some(VlanId::DEFAULT),
+        };
+        let Some(id) = id else {
+            self.frame_drop(at, Drop::VlanFiltered);
+            return;
+        };
+        let now = self.engine.snapshot().now;
+        let key = (at.node, id, frame.from);
+        if frame.from.0[0] & 1 == 0 {
+            if self.learned.len() >= MAX_LEARNED_MACS && !self.learned.contains_key(&key) {
+                self.learned
+                    .retain(|_, entry| entry.fresh(now, MAC_LIFETIME).is_some());
+            }
+            if self.learned.len() < MAX_LEARNED_MACS || self.learned.contains_key(&key) {
+                let previous = self.learned.insert(
+                    key,
+                    Timed {
+                        value: at,
+                        seen: now,
+                    },
+                );
+                if previous.and_then(|entry| entry.fresh(now, MAC_LIFETIME)) != Some(at) {
+                    self.log(Action::Learned { at });
+                }
+            }
+        }
+        let destination = (at.node, id, frame.to);
         if let Some(port) = self
             .learned
             .get(&destination)
             .and_then(|entry| entry.fresh(now, MAC_LIFETIME))
+            && let Some(tag) = self.switch_egress(port, id)
         {
             if port != at {
-                self.emit(port, frame);
+                self.emit_switched(port, frame, tag);
             }
             return;
         }
@@ -2028,8 +2110,12 @@ impl Lab<'_> {
                 node: at.node,
                 port: port as u16,
             };
-            if port != at && medium == Medium::Copper && self.neighbors.contains_key(&port) {
-                self.emit(port, frame.clone());
+            if port != at
+                && medium == Medium::Copper
+                && self.neighbors.contains_key(&port)
+                && let Some(tag) = self.switch_egress(port, id)
+            {
+                self.emit_switched(port, frame.clone(), tag);
             }
         }
     }
@@ -2215,6 +2301,186 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vlan_switches_forward_same_vlan_and_prune_only_the_selected_lane() {
+        use netlab_topology::{
+            Applied, Command, Position,
+            vlan::{Allowed, Port, SwitchConfig},
+        };
+        let mut project = Project::default();
+        let mut node = |profile, name: &str| {
+            let Applied::NodeAdded(id) = project
+                .apply(Command::Add {
+                    profile,
+                    name: name.into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!("missing node")
+            };
+            id
+        };
+        let switches = [node(Profile::Switch, "S1"), node(Profile::Switch, "S2")];
+        let pcs = ["A2", "A3", "B2", "B3"].map(|name| node(Profile::Computer, name));
+        let hosts: [Host; 4] = std::array::from_fn(|i| Host {
+            port: Endpoint {
+                node: pcs[i],
+                port: 0,
+            },
+            address: Ipv4Addr::new(192, 0, 2, 10 + i as u8),
+            prefix: 24,
+        });
+        let trunk = switches.map(|node| Endpoint { node, port: 0 });
+        project
+            .apply(Command::Connect {
+                a: trunk[0],
+                b: trunk[1],
+                cable: None,
+            })
+            .unwrap();
+        for (i, host) in hosts.iter().enumerate() {
+            project
+                .apply(Command::Connect {
+                    a: host.port,
+                    b: Endpoint {
+                        node: switches[i / 2],
+                        port: 1 + (i % 2) as u16,
+                    },
+                    cable: None,
+                })
+                .unwrap();
+        }
+        let two = VlanId::new(2).unwrap();
+        let three = VlanId::new(3).unwrap();
+        let mut config = SwitchConfig::default();
+        config.registry_mut().configure(two, "two".into()).unwrap();
+        config
+            .registry_mut()
+            .configure(three, "three".into())
+            .unwrap();
+        config.set_port(
+            0,
+            Port::Trunk {
+                native: VlanId::DEFAULT,
+                allowed: Allowed::default(),
+            },
+        );
+        config.set_port(1, Port::Access { id: two });
+        config.set_port(2, Port::Access { id: three });
+        for switch in switches {
+            project
+                .set_running_switch_vlan(switch, config.clone())
+                .unwrap();
+        }
+        let ping = |p: &Project, from: usize, to: usize| {
+            run_echo(p, &hosts, hosts[from].port, hosts[to].address).unwrap()
+        };
+        let first = ping(&project, 0, 2);
+        assert!(first.rtt.is_some());
+        assert!(first.trace.iter().any(|entry| matches!(entry.action,
+            Action::Sent { from, to, protocol: Protocol::ArpRequest, headers }
+            if from == trunk[0] && to == trunk[1] && headers.vlan() == Some(two))));
+        assert!(first.trace.iter().any(|entry| matches!(entry.action,
+            Action::Sent { to, protocol: Protocol::EchoRequest, headers, .. }
+            if to == hosts[2].port && headers.vlan().is_none())));
+        assert!(ping(&project, 3, 1).rtt.is_some());
+        let cross = ping(&project, 0, 3);
+        assert!(cross.rtt.is_none());
+        assert!(!cross.trace.iter().any(|entry| matches!(entry.action,
+            Action::Received { at, .. } if at == hosts[3].port)));
+        let mut blocked = config.clone();
+        let mut allowed = Allowed::default();
+        allowed.set(three, false);
+        blocked.set_port(
+            0,
+            Port::Trunk {
+                native: VlanId::DEFAULT,
+                allowed,
+            },
+        );
+        project
+            .set_running_switch_vlan(switches[1], blocked)
+            .unwrap();
+        assert!(ping(&project, 0, 2).rtt.is_some());
+        let pruned = ping(&project, 1, 3);
+        assert!(pruned.rtt.is_none());
+        assert!(pruned.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason: Drop::VlanFiltered } if at == trunk[1])));
+
+        for switch in switches {
+            let mut native = config.clone();
+            native.set_port(
+                0,
+                Port::Trunk {
+                    native: two,
+                    allowed: Allowed::default(),
+                },
+            );
+            project.set_running_switch_vlan(switch, native).unwrap();
+        }
+        let native = ping(&project, 0, 2);
+        assert!(native.rtt.is_some());
+        assert!(native.trace.iter().any(|entry| matches!(entry.action,
+            Action::Sent { from, to, protocol: Protocol::ArpRequest, headers }
+            if from == trunk[0] && to == trunk[1] && headers.vlan().is_none())));
+        assert!(ping(&project, 1, 3).rtt.is_some());
+        assert!(ping(&project, 0, 3).rtt.is_none());
+    }
+
+    #[test]
+    fn identical_virtual_macs_are_learned_independently_per_vlan() {
+        use netlab_topology::vlan::{Port, SwitchConfig};
+        let (mut project, hosts) = training_topology().unwrap();
+        let (switch, _) = project
+            .nodes()
+            .find(|(_, node)| node.profile == Profile::Switch)
+            .unwrap();
+        let mut config = SwitchConfig::default();
+        let two = VlanId::new(2).unwrap();
+        config.registry_mut().configure(two, "two".into()).unwrap();
+        config.set_port(1, Port::Access { id: two });
+        project.set_running_switch_vlan(switch, config).unwrap();
+        let mut lab = start_probe(
+            Cow::Borrowed(&project),
+            &hosts,
+            hosts[0].port,
+            hosts[1].address,
+            Probe::Echo(32),
+        )
+        .unwrap();
+        let shared = Frame::new(
+            Mac::for_host(33),
+            Mac::BROADCAST,
+            hosts[0].address,
+            hosts[1].address,
+            Protocol::ArpRequest,
+        );
+        let ports = [
+            Endpoint {
+                node: switch,
+                port: 0,
+            },
+            Endpoint {
+                node: switch,
+                port: 1,
+            },
+        ];
+        lab.switch(ports[0], shared.clone());
+        lab.switch(ports[1], shared.clone());
+        assert_eq!(
+            lab.learned[&(switch, VlanId::DEFAULT, shared.from)].value,
+            ports[0]
+        );
+        assert_eq!(lab.learned[&(switch, two, shared.from)].value, ports[1]);
+        let mut tagged = shared;
+        tagged.vlan = Some(two);
+        lab.switch(ports[0], tagged);
+        assert!(matches!(lab.trace.last().unwrap().action,
+            Action::Dropped { at, reason: Drop::VlanFiltered } if at == ports[0]));
+        assert_eq!(lab.learned.len(), 2);
+    }
 
     fn discovery_fixture(profile: Profile) -> (Project, Endpoint, Endpoint) {
         use netlab_topology::{Applied, Command, Position};
@@ -3399,7 +3665,7 @@ mod tests {
         assert_eq!(forwarded, [b.port]);
         // A known destination on the same ingress segment is filtered, not reflected.
         lab.learned.insert(
-            (ingress.node, wrong_mac),
+            (ingress.node, VlanId::DEFAULT, wrong_mac),
             Timed {
                 value: ingress,
                 seen: Tick(0),

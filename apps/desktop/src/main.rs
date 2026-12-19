@@ -3,6 +3,7 @@ mod recovery;
 mod rip_ui;
 mod route_ui;
 mod services;
+mod vlan;
 mod web;
 
 use std::{
@@ -59,6 +60,26 @@ enum Locale {
 
 #[derive(Clone, Copy)]
 enum Text {
+    VlanTab,
+    VlanTable,
+    VlanId,
+    VlanName,
+    VlanSave,
+    VlanDelete,
+    VlanPort,
+    VlanAccess,
+    VlanTrunk,
+    VlanAccessId,
+    VlanNative,
+    VlanAllowed,
+    VlanAll,
+    VlanOnly,
+    VlanExcept,
+    VlanListHint,
+    VlanInactive,
+    VlanMismatch,
+    VlanCurrent,
+    VlanPoweredOff,
     EchoLab,
     SimplePdu,
     PduManual,
@@ -504,6 +525,32 @@ impl Locale {
             AddSwitch => ("Add switch", "Добавить коммутатор"),
             AddRouter => ("Add router", "Добавить маршрутизатор"),
             Inspector => ("Inspector", "Инспектор"),
+            VlanTab => ("VLAN", "VLAN"),
+            VlanTable => ("VLAN directory", "Список VLAN"),
+            VlanId => ("VLAN ID", "Номер VLAN"),
+            VlanName => ("Name", "Название"),
+            VlanSave => ("Add / rename", "Добавить / переименовать"),
+            VlanDelete => ("Remove VLAN", "Удалить VLAN"),
+            VlanPort => ("Copper port", "Медный порт"),
+            VlanAccess => ("Access", "Access"),
+            VlanTrunk => ("Trunk", "Trunk"),
+            VlanAccessId => ("Access VLAN", "VLAN доступа"),
+            VlanNative => ("Native VLAN", "Нативная VLAN"),
+            VlanAllowed => ("Allowed VLANs", "Разрешённые VLAN"),
+            VlanAll => ("All", "Все"),
+            VlanOnly => ("Only listed", "Только указанные"),
+            VlanExcept => ("All except listed", "Все, кроме указанных"),
+            VlanListHint => ("Example: 2,10-12", "Пример: 2,10-12"),
+            VlanInactive => (
+                "This VLAN is not configured on this switch.",
+                "Эта VLAN не настроена на коммутаторе.",
+            ),
+            VlanMismatch => (
+                "Native VLAN differs on the other end of the trunk.",
+                "На другом конце транка настроена другая нативная VLAN.",
+            ),
+            VlanCurrent => ("Running configuration", "Текущая конфигурация"),
+            VlanPoweredOff => ("Switch is powered off.", "Коммутатор выключен."),
             NoSelection => (
                 "Select a device on the canvas.",
                 "Выберите устройство на схеме.",
@@ -1258,6 +1305,7 @@ struct Desktop {
     device_windows: std::collections::BTreeSet<NodeId>,
     focus_device_window: Option<NodeId>,
     terminals: BTreeMap<NodeId, DeviceTerminal>,
+    vlan_drafts: BTreeMap<NodeId, vlan::Draft>,
     computers: BTreeMap<NodeId, pc::ComputerDesktop>,
     servers: BTreeMap<NodeId, services::ServerDesktop>,
     hostname_drafts: BTreeMap<NodeId, ConfigDraft>,
@@ -1303,6 +1351,7 @@ impl Desktop {
             inspector_left: false,
             inspector_visible: true,
             device_windows: Default::default(),
+            vlan_drafts: Default::default(),
             focus_device_window: None,
             terminals: Default::default(),
             computers: Default::default(),
@@ -2299,6 +2348,7 @@ impl Desktop {
         self.device_windows.clear();
         self.focus_device_window = None;
         self.terminals.clear();
+        self.vlan_drafts.clear();
         self.computers.clear();
         self.servers.clear();
         self.hostname_drafts.clear();
@@ -2839,6 +2889,9 @@ fn packet_headers(ui: &mut egui::Ui, locale: Locale, action: netlab_packet_core:
         mac(source_mac),
         mac(target_mac),
     ));
+    if let Some(id) = headers.vlan() {
+        ui.monospace(format!("802.1Q · VLAN {}", u16::from(id)));
+    }
     if let Some((ttl, length)) = headers.ipv4() {
         ui.monospace(format!(
             "IPv4 {source_ip} → {target_ip} · TTL {ttl} · {length} B"
@@ -3175,6 +3228,9 @@ impl eframe::App for Desktop {
             .retain(|end, _| self.workspace.topology.node(end.node).is_some());
         let workspace = &mut self.workspace;
         let terminals = &mut self.terminals;
+        self.vlan_drafts
+            .retain(|id, _| workspace.topology.node(*id).is_some());
+        let vlan_drafts = &mut self.vlan_drafts;
         self.computers.retain(|&id, computer| {
             if workspace.topology.node(id).is_none() {
                 return false;
@@ -3195,6 +3251,7 @@ impl eframe::App for Desktop {
             let supports_cli = matches!(node.profile, Profile::Router | Profile::Switch);
             let is_pc = node.profile == Profile::Computer;
             let is_server = node.profile == Profile::Server;
+            let is_switch = node.profile == Profile::Switch;
             !ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("device", id.get())),
                 egui::ViewportBuilder::default()
@@ -3237,20 +3294,33 @@ impl eframe::App for Desktop {
                         }
                         if supports_cli {
                             let terminal = terminals.entry(id).or_default();
+                            let draft = is_switch.then(|| vlan_drafts.entry(id).or_default());
+                            let mut tab = if draft.as_ref().is_some_and(|draft| draft.open) {
+                                2
+                            } else if terminal.config_open {
+                                1
+                            } else {
+                                0
+                            };
                             ui.horizontal_wrapped(|ui| {
-                                ui.selectable_value(
-                                    &mut terminal.config_open,
-                                    false,
-                                    locale.get(Text::DeviceTerminal),
-                                );
-                                ui.selectable_value(
-                                    &mut terminal.config_open,
-                                    true,
-                                    locale.get(Text::ConfigTab),
-                                );
+                                ui.selectable_value(&mut tab, 0, locale.get(Text::DeviceTerminal));
+                                ui.selectable_value(&mut tab, 1, locale.get(Text::ConfigTab));
+                                if is_switch {
+                                    ui.selectable_value(&mut tab, 2, locale.get(Text::VlanTab));
+                                }
                                 close |= ui.button(locale.get(Text::Close)).clicked();
                             });
                             ui.separator();
+                            terminal.config_open = tab == 1;
+                            if let Some(draft) = draft {
+                                draft.open = tab == 2;
+                                if draft.open {
+                                    egui::ScrollArea::vertical().show(ui, |ui| {
+                                        draft.show(ui, workspace, id, locale);
+                                    });
+                                    return;
+                                }
+                            }
                             if terminal.config_open {
                                 terminal.configuration_ui(ui, workspace, id, locale);
                                 return;

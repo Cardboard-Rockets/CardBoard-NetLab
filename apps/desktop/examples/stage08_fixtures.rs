@@ -157,3 +157,109 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn routed_vlan_transit_carries_ripv2_and_preserves_isolation() -> Result<()> {
+    use netlab_topology::{
+        Applied, Command, HostIpv4, Position,
+        vlan::{Allowed, Id, Port, SwitchConfig},
+    };
+
+    let mut project = Project::default();
+    let mut add = |profile, name: &str| match checked(project.apply(Command::Add {
+        profile,
+        name: name.into(),
+        position: Position { x: 0, y: 0 },
+    }))? {
+        Applied::NodeAdded(id) => Ok::<NodeId, String>(id),
+        _ => Err("expected added device".into()),
+    };
+    let routers = [add(Profile::Router, "R0")?, add(Profile::Router, "R1")?];
+    let switches = [add(Profile::Switch, "SW0")?, add(Profile::Switch, "SW1")?];
+    let pcs = [
+        add(Profile::Computer, "PC0")?,
+        add(Profile::Computer, "PC1")?,
+    ];
+    let end = |node, port| Endpoint { node, port };
+    let transit = checked(Id::try_from(9))?;
+    let trunk = Port::Trunk {
+        native: Id::DEFAULT,
+        allowed: Allowed::Only([transit].into()),
+    };
+    let mut config = SwitchConfig::default();
+    checked(config.registry_mut().configure(transit, "TRANSIT".into()))?;
+    config.set_port(0, trunk);
+    config.set_port(1, Port::Access { id: transit });
+    for i in 0..2 {
+        let gateway = Ipv4Addr::new(192, 168, (i + 1) as u8, 1);
+        let host = Ipv4Addr::new(192, 168, (i + 1) as u8, 10);
+        let router = routers[i];
+        let pc = pcs[i];
+        let switch = switches[i];
+        checked(project.set_running_host_ipv4(pc, Some(checked(HostIpv4::new(host, 24))?)))?;
+        checked(project.set_running_host_gateway(pc, Some(gateway)))?;
+        for (port, addr, prefix) in [
+            (0, gateway, 24),
+            (1, Ipv4Addr::new(10, 0, 0, (i + 1) as u8), 30),
+        ] {
+            checked(project.set_running_interface_ipv4(
+                end(router, port),
+                Some(checked(HostIpv4::new(addr, prefix))?),
+            ))?;
+        }
+        checked(project.set_running_rip_config(
+            router,
+            Config::new(
+                vec![
+                    Network::new(Ipv4Addr::new(10, 0, 0, 0), 8).unwrap(),
+                    Network::containing(gateway, 24).unwrap(),
+                ],
+                vec![0],
+            ),
+        ))?;
+        checked(project.set_running_switch_vlan(switch, config.clone()))?;
+        for (a, b) in [
+            (end(pc, 0), end(router, 0)),
+            (end(router, 1), end(switch, 1)),
+        ] {
+            checked(project.apply(Command::Connect { a, b, cable: None }))?;
+        }
+    }
+    let [a, b] = switches.map(|switch| end(switch, 0));
+    checked(project.apply(Command::Connect { a, b, cable: None }))?;
+    let check = |project: &Project, reachable| -> Result<()> {
+        let mut live = checked(rip::Session::new(project))?;
+        checked(live.advance(Tick(30 * SECOND)))?;
+        for (i, dst) in [RIGHT, LEFT].into_iter().enumerate() {
+            if checked(live.echo(pcs[i], dst))?.rtt.is_some() != reachable
+                || live
+                    .routes(routers[i])
+                    .any(|(net, _)| net == Network::containing(dst, 24).unwrap())
+                    != reachable
+            {
+                return Err(
+                    "RIPv2 route learning or end-to-end traffic disagrees with VLAN policy".into(),
+                );
+            }
+        }
+        Ok(())
+    };
+    check(&project, true)?;
+    let saved = checked(netlab_project_format::write_to(
+        Cursor::new(Vec::new()),
+        &project,
+    ))?
+    .into_inner();
+    let mut reopened = checked(netlab_project_format::read_from(Cursor::new(saved)))?.project;
+    assert_eq!(project, reopened);
+    check(&reopened, true)?;
+    config.set_port(
+        0,
+        Port::Trunk {
+            native: Id::DEFAULT,
+            allowed: Allowed::Only(Default::default()),
+        },
+    );
+    checked(reopened.set_running_switch_vlan(switches[1], config))?;
+    check(&reopened, false)
+}

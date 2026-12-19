@@ -1,4 +1,5 @@
 //! An offline command interpreter. It only reads or changes a virtual project.
+use netlab_topology::vlan::Id as VlanId;
 use netlab_topology::{Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
 use std::{fmt::Write as _, net::Ipv4Addr};
 
@@ -14,6 +15,7 @@ pub enum Mode {
     Interface(u16),
     Dhcp,
     Rip,
+    Vlan(VlanId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +28,7 @@ pub enum ErrorKind {
     IncompleteCommand,
     UnexpectedArgument,
     InvalidHostname,
+    InvalidVlan,
     InvalidIpv4,
     InvalidMask,
     UnsupportedInterface,
@@ -95,6 +98,19 @@ enum Op {
     AddRoute,
     RemoveRoute,
     ShowRoutes,
+    ShowVlan,
+    ShowTrunk,
+    CreateVlan,
+    DeleteVlan,
+    VlanName,
+    SwitchAccess,
+    SwitchTrunk,
+    SwitchAccessId,
+    SwitchNativeId,
+    SwitchAllowAdd,
+    SwitchAllowRemove,
+    SwitchAllowAll,
+    SwitchAllowNone,
     Address,
     ClearAddress,
     Save,
@@ -140,7 +156,9 @@ const R: u8 = 0b100000;
 
 impl Spec {
     fn available(self, mode: Mode, profile: Profile) -> bool {
-        self.modes & mode.flag() != 0 && (!self.op.router_only() || profile == Profile::Router)
+        self.modes & mode.flag() != 0
+            && (!self.op.router_only() || profile == Profile::Router)
+            && (!self.op.is_vlan() || profile == Profile::Switch)
     }
 
     fn max_args(self) -> usize {
@@ -177,6 +195,7 @@ impl Op {
     }
 }
 
+const V: u8 = 0b100_0000;
 const REGISTRY: &[Spec] = &[
     Spec {
         words: &["router", "rip"],
@@ -395,16 +414,94 @@ const REGISTRY: &[Spec] = &[
         modes: U | P,
     },
     Spec {
+        words: &["show", "vlan", "brief"],
+        op: Op::ShowVlan,
+        args: 0,
+        modes: U | P,
+    },
+    Spec {
+        words: &["show", "interfaces", "trunk"],
+        op: Op::ShowTrunk,
+        args: 0,
+        modes: U | P,
+    },
+    Spec {
+        words: &["vlan"],
+        op: Op::CreateVlan,
+        args: 1,
+        modes: G | V,
+    },
+    Spec {
+        words: &["no", "vlan"],
+        op: Op::DeleteVlan,
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["name"],
+        op: Op::VlanName,
+        args: 1,
+        modes: V,
+    },
+    Spec {
+        words: &["switchport", "mode", "access"],
+        op: Op::SwitchAccess,
+        args: 0,
+        modes: I,
+    },
+    Spec {
+        words: &["switchport", "mode", "trunk"],
+        op: Op::SwitchTrunk,
+        args: 0,
+        modes: I,
+    },
+    Spec {
+        words: &["switchport", "access", "vlan"],
+        op: Op::SwitchAccessId,
+        args: 1,
+        modes: I,
+    },
+    Spec {
+        words: &["switchport", "trunk", "native", "vlan"],
+        op: Op::SwitchNativeId,
+        args: 1,
+        modes: I,
+    },
+    Spec {
+        words: &["switchport", "trunk", "allowed", "vlan", "add"],
+        op: Op::SwitchAllowAdd,
+        args: 1,
+        modes: I,
+    },
+    Spec {
+        words: &["switchport", "trunk", "allowed", "vlan", "remove"],
+        op: Op::SwitchAllowRemove,
+        args: 1,
+        modes: I,
+    },
+    Spec {
+        words: &["switchport", "trunk", "allowed", "vlan", "all"],
+        op: Op::SwitchAllowAll,
+        args: 0,
+        modes: I,
+    },
+    Spec {
+        words: &["switchport", "trunk", "allowed", "vlan", "none"],
+        op: Op::SwitchAllowNone,
+        args: 0,
+        modes: I,
+    },
+    Spec {
         words: &["exit"],
         op: Op::Exit,
         args: 0,
-        modes: U | P | G | I | D | R,
+        modes: U | P | G | I | D | R | V,
     },
     Spec {
         words: &["end"],
         op: Op::End,
         args: 0,
-        modes: G | I | D | R,
+        modes: G | I | D | R | V,
     },
 ];
 
@@ -417,6 +514,7 @@ impl Mode {
             Self::Interface(_) => I,
             Self::Dhcp => D,
             Self::Rip => R,
+            Self::Vlan(_) => V,
         }
     }
 }
@@ -461,7 +559,15 @@ fn parse<'a>(
         .collect();
     let mut depth = 0;
     loop {
-        if let Some(spec) = specs.iter().find(|spec| spec.words.len() == depth) {
+        let next_literal = input.get(depth).is_some_and(|token| {
+            let word = token.text.to_ascii_lowercase();
+            specs.iter().any(|spec| {
+                spec.words
+                    .get(depth)
+                    .is_some_and(|literal| literal.starts_with(&word))
+            })
+        });
+        if !next_literal && let Some(spec) = specs.iter().find(|spec| spec.words.len() == depth) {
             let count = depth + spec.args;
             if input.len() < count {
                 return Err(Error::new(ErrorKind::IncompleteCommand, end));
@@ -472,6 +578,8 @@ fn parse<'a>(
             }
             return Ok((spec.op, &input[depth..]));
         }
+        // A longer matching subcommand takes precedence over a completed prefix.
+        specs.retain(|spec| spec.words.len() > depth);
         let token = input
             .get(depth)
             .ok_or(Error::new(ErrorKind::IncompleteCommand, end))?;
@@ -532,7 +640,10 @@ pub fn interface_name(profile: Profile, port: u16) -> Option<String> {
 fn resolve_interface(profile: Profile, input: &str) -> Option<u16> {
     interfaces(profile).find_map(|(id, prefix, short, index)| {
         (input.eq_ignore_ascii_case(&format!("{prefix}0/{index}"))
-            || input.eq_ignore_ascii_case(&format!("{short}0/{index}")))
+            || input.eq_ignore_ascii_case(&format!("{short}0/{index}"))
+            || (profile == Profile::Switch
+                && (input.eq_ignore_ascii_case(&format!("FastEthernet0/{index}"))
+                    || input.eq_ignore_ascii_case(&format!("Fa0/{index}")))))
         .then_some(id)
     })
 }
@@ -568,6 +679,10 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
     if let Some(name) = project.device_hostname(device, startup) {
         let _ = writeln!(output, "hostname {name}");
     }
+    let vlan = project.switch_vlan(device, startup);
+    if let Some(config) = vlan {
+        vlan::write_vlans(&mut output, config);
+    }
     for (port, prefix, _, index) in interfaces(profile) {
         let end = Endpoint { node: device, port };
         let _ = writeln!(output, "interface {prefix}0/{index}");
@@ -578,6 +693,9 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
                 ip.address(),
                 dotted_mask(ip.prefix())
             );
+        }
+        if let Some(config) = vlan {
+            vlan::write_vlan_port(&mut output, config.port(port));
         }
         let status = if project.enabled(end, startup) == Some(true) {
             "no shutdown"
@@ -609,6 +727,8 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
 mod config;
 mod dhcp;
 mod rip;
+mod vlan;
+pub use vlan::{parse_vlan_list, vlan_list_text};
 
 pub use config::{ConfigError, ConfigPlan, export_config, preflight_config};
 
@@ -627,6 +747,7 @@ impl Session {
             Mode::Interface(_) => "(config-if)#",
             Mode::Dhcp => "(dhcp-config)#",
             Mode::Rip => "(config-router)#",
+            Mode::Vlan(_) => "(config-vlan)#",
         };
         Some(format!("{name}{suffix}"))
     }
@@ -661,10 +782,16 @@ impl Session {
         let depth = input.len();
         let mut matches = Vec::new();
         for (index, token) in input.iter().enumerate() {
-            if specs.iter().any(|spec| spec.words.len() == index) {
+            let word = token.text.to_ascii_lowercase();
+            if specs.iter().any(|spec| spec.words.len() == index)
+                && !specs.iter().any(|spec| {
+                    spec.words
+                        .get(index)
+                        .is_some_and(|literal| literal.starts_with(&word))
+                })
+            {
                 break;
             }
-            let word = token.text.to_ascii_lowercase();
             let exact = specs
                 .iter()
                 .any(|spec| spec.words.get(index) == Some(&word.as_str()));
@@ -701,6 +828,14 @@ impl Session {
                             }
                         }
                     }
+                    (
+                        Op::CreateVlan | Op::DeleteVlan | Op::SwitchAccessId | Op::SwitchNativeId,
+                        0,
+                    ) if partial.is_none() => matches.push("<VLAN 1-4094>".into()),
+                    (Op::SwitchAllowAdd | Op::SwitchAllowRemove, 0) if partial.is_none() => {
+                        matches.push("<VLAN list>".into())
+                    }
+                    (Op::VlanName, 0) if partial.is_none() => matches.push("<name>".into()),
                     (Op::Hostname, 0) if partial.is_none() => matches.push("<hostname>".into()),
                     (Op::DhcpEnter | Op::DhcpRemove, 0) => {
                         if let Some(model) = project.router_dhcp(device, false) {
@@ -818,6 +953,9 @@ impl Session {
         }
         let (op, argument) = parse(self.mode, profile, &input, line.len() + 1)?;
         let mut reply = Reply::default();
+        if op.is_vlan() {
+            return self.execute_vlan(project, device, profile, op, argument, input[0].column);
+        }
         if self.mode == Mode::Dhcp && matches!(op, Op::Exit | Op::End) {
             self.commit_dhcp(project, device, input[0].column)?;
         }
@@ -869,7 +1007,7 @@ impl Session {
                 self.mode = match self.mode {
                     Mode::User | Mode::Privileged => Mode::User,
                     Mode::Global => Mode::Privileged,
-                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip => Mode::Global,
+                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip | Mode::Vlan(_) => Mode::Global,
                 }
             }
             Op::Interface => {
@@ -1028,6 +1166,7 @@ impl Session {
                     );
                 }
             }
+            _ => return Err(Error::new(ErrorKind::UnknownCommand, input[0].column)),
         }
         Ok(reply)
     }

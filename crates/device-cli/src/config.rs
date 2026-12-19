@@ -41,12 +41,9 @@ pub fn export_config(
     device: NodeId,
     startup: bool,
 ) -> Result<String, ConfigError> {
-    Ok(config_text(
-        project,
-        device,
-        profile(project, device)?,
-        startup,
-    ))
+    let result = config_text(project, device, profile(project, device)?, startup);
+    validate_size(&result)?;
+    Ok(result)
 }
 
 pub fn preflight_config(
@@ -56,11 +53,13 @@ pub fn preflight_config(
 ) -> Result<ConfigPlan, ConfigError> {
     let kind = profile(project, device)?;
     let preview = stage(project, device, kind, input)?;
+    let after = config_text(&preview, device, kind, false);
+    validate_size(&after)?;
     Ok(ConfigPlan {
         device,
         profile: kind,
         before: config_text(project, device, kind, false),
-        after: config_text(&preview, device, kind, false),
+        after,
     })
 }
 
@@ -86,24 +85,33 @@ impl ConfigPlan {
     }
 }
 
-fn stage(
-    project: &Project,
-    device: NodeId,
-    kind: Profile,
-    source: &str,
-) -> Result<Project, ConfigError> {
+fn validate_size(source: &str) -> Result<(), ConfigError> {
     if source.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
     }
     if source.lines().count() > MAX_CONFIG_LINES {
         return Err(ConfigError::TooManyLines);
     }
+    Ok(())
+}
+
+fn stage(
+    project: &Project,
+    device: NodeId,
+    kind: Profile,
+    source: &str,
+) -> Result<Project, ConfigError> {
+    validate_size(source)?;
     if project.powered(device) != Some(true) {
         return Err(ConfigError::Device(ErrorKind::DeviceUnpowered));
     }
     let rejected = |_| ConfigError::Device(ErrorKind::ConfigurationRejected);
     let mut next = project.clone();
     next.set_running_hostname(device, None).map_err(rejected)?;
+    if kind == Profile::Switch {
+        next.set_running_switch_vlan(device, Default::default())
+            .map_err(rejected)?;
+    }
     for (port, ..) in interfaces(kind) {
         let endpoint = Endpoint { node: device, port };
         next.set_running_port(endpoint, true).map_err(rejected)?;
@@ -139,7 +147,11 @@ fn stage(
         // accept operational, persistence or session-changing commands here.
         let (op, _) = parse(session.mode, kind, &args, line.len() + 1).map_err(err)?;
         match op {
-            Op::Exit if matches!(session.mode, Mode::Interface(_) | Mode::Dhcp | Mode::Rip) => {}
+            Op::Exit
+                if matches!(
+                    session.mode,
+                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip | Mode::Vlan(_)
+                ) => {}
             Op::DhcpEnter
             | Op::DhcpRemove
             | Op::DhcpExclude
@@ -162,7 +174,18 @@ fn stage(
             | Op::RipPassive
             | Op::RipUnpassive
             | Op::Shutdown
-            | Op::EnablePort => configured = true,
+            | Op::EnablePort
+            | Op::CreateVlan
+            | Op::DeleteVlan
+            | Op::VlanName
+            | Op::SwitchAccess
+            | Op::SwitchTrunk
+            | Op::SwitchAccessId
+            | Op::SwitchNativeId
+            | Op::SwitchAllowAdd
+            | Op::SwitchAllowRemove
+            | Op::SwitchAllowAll
+            | Op::SwitchAllowNone => configured = true,
             _ => {
                 return Err(ConfigError::NonConfigurationCommand {
                     number,
@@ -188,6 +211,63 @@ fn stage(
 mod tests {
     use super::*;
     use crate::tests::add;
+
+    #[test]
+    fn vlan_export_import_preserves_both_allowed_forms_and_startup() {
+        use netlab_topology::vlan::{Allowed, Id, Port, SwitchConfig};
+        let mut project = Project::default();
+        let switch = add(&mut project, Profile::Switch);
+        let id = |n| Id::new(n).unwrap();
+        let mut existing = SwitchConfig::default();
+        existing
+            .registry_mut()
+            .configure(id(2), "old".into())
+            .unwrap();
+        project
+            .set_running_switch_vlan(switch, existing.clone())
+            .unwrap();
+        project.copy_running_to_startup(switch).unwrap();
+        let mut desired = SwitchConfig::default();
+        desired
+            .registry_mut()
+            .configure(id(1), "native_campus".into())
+            .unwrap();
+        desired
+            .registry_mut()
+            .configure(id(3), "student".into())
+            .unwrap();
+        desired.set_port(
+            0,
+            Port::Trunk {
+                native: id(3),
+                allowed: Allowed::Except([id(4), id(5)].into()),
+            },
+        );
+        desired.set_port(
+            1,
+            Port::Trunk {
+                native: id(1),
+                allowed: Allowed::Only([id(1), id(3)].into()),
+            },
+        );
+        desired.set_port(2, Port::Access { id: id(3) });
+        let mut source = project.clone();
+        source
+            .set_running_switch_vlan(switch, desired.clone())
+            .unwrap();
+        let text = export_config(&source, switch, false).unwrap();
+        assert!(text.contains("switchport trunk allowed vlan remove 4-5"));
+        assert!(text.contains("switchport trunk allowed vlan none"));
+        let plan = preflight_config(&project, switch, &text).unwrap();
+        assert_eq!(plan.after(), text);
+        plan.apply(&mut project).unwrap();
+        assert_eq!(project.switch_vlan(switch, false), Some(&desired));
+        assert_eq!(project.switch_vlan(switch, true), Some(&existing));
+        let unchanged = project.clone();
+        let bad = text.replace("vlan add 1,3", "vlan add 1,4095");
+        assert!(preflight_config(&project, switch, &bad).is_err());
+        assert_eq!(project, unchanged);
+    }
 
     #[test]
     fn preview_replaces_only_supported_running_fields_and_round_trips() {
