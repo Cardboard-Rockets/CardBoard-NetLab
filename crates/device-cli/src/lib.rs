@@ -12,6 +12,7 @@ pub enum Mode {
     Privileged,
     Global,
     Interface(u16),
+    Dhcp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,11 @@ pub enum ErrorKind {
     DeviceNotSupported,
     DeviceUnpowered,
     ConfigurationRejected,
+    InvalidPoolName,
+    MissingDhcpNetwork,
+    InvalidDhcpPool,
+    InvalidDhcpExclusion,
+    StaleDhcpDraft,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +60,7 @@ pub struct Reply {
 #[derive(Clone, Debug, Default)]
 pub struct Session {
     mode: Mode,
+    dhcp: Option<dhcp::Draft>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +79,15 @@ enum Op {
     Reload,
     ShowRunning,
     ShowStartup,
+    DhcpExclude,
+    DhcpUnexclude,
+    DhcpEnter,
+    DhcpRemove,
+    DhcpNetwork,
+    DhcpRouter,
+    DhcpDns,
+    ShowDhcpPools,
+    DhcpAbort,
     Exit,
     End,
 }
@@ -88,7 +104,90 @@ const U: u8 = 0b0001;
 const P: u8 = 0b0010;
 const G: u8 = 0b0100;
 const I: u8 = 0b1000;
+const D: u8 = 0b10000;
+
+impl Spec {
+    fn available(self, mode: Mode, profile: Profile) -> bool {
+        self.modes & mode.flag() != 0 && (!self.op.router_only() || profile == Profile::Router)
+    }
+
+    fn max_args(self) -> usize {
+        self.args + usize::from(matches!(self.op, Op::DhcpExclude | Op::DhcpUnexclude))
+    }
+}
+
+impl Op {
+    fn router_only(self) -> bool {
+        matches!(
+            self,
+            Self::DhcpExclude
+                | Self::DhcpUnexclude
+                | Self::DhcpEnter
+                | Self::DhcpRemove
+                | Self::DhcpNetwork
+                | Self::DhcpRouter
+                | Self::DhcpDns
+                | Self::ShowDhcpPools
+                | Self::DhcpAbort
+        )
+    }
+}
+
 const REGISTRY: &[Spec] = &[
+    Spec {
+        words: &["abort"],
+        op: Op::DhcpAbort,
+        args: 0,
+        modes: D,
+    },
+    Spec {
+        words: &["ip", "dhcp", "excluded-address"],
+        op: Op::DhcpExclude,
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "ip", "dhcp", "excluded-address"],
+        op: Op::DhcpUnexclude,
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["ip", "dhcp", "pool"],
+        op: Op::DhcpEnter,
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "ip", "dhcp", "pool"],
+        op: Op::DhcpRemove,
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["network"],
+        op: Op::DhcpNetwork,
+        args: 2,
+        modes: D,
+    },
+    Spec {
+        words: &["default-router"],
+        op: Op::DhcpRouter,
+        args: 1,
+        modes: D,
+    },
+    Spec {
+        words: &["dns-server"],
+        op: Op::DhcpDns,
+        args: 1,
+        modes: D,
+    },
+    Spec {
+        words: &["show", "ip", "dhcp", "pool"],
+        op: Op::ShowDhcpPools,
+        args: 0,
+        modes: P,
+    },
     Spec {
         words: &["ip", "address"],
         op: Op::Address,
@@ -183,13 +282,13 @@ const REGISTRY: &[Spec] = &[
         words: &["exit"],
         op: Op::Exit,
         args: 0,
-        modes: U | P | G | I,
+        modes: U | P | G | I | D,
     },
     Spec {
         words: &["end"],
         op: Op::End,
         args: 0,
-        modes: G | I,
+        modes: G | I | D,
     },
 ];
 
@@ -200,6 +299,7 @@ impl Mode {
             Self::Privileged => P,
             Self::Global => G,
             Self::Interface(_) => I,
+            Self::Dhcp => D,
         }
     }
 }
@@ -234,12 +334,13 @@ fn tokens(line: &str) -> Result<Vec<Token<'_>>, Error> {
 
 fn parse<'a>(
     mode: Mode,
+    profile: Profile,
     input: &'a [Token<'a>],
     end: usize,
 ) -> Result<(Op, &'a [Token<'a>]), Error> {
     let mut specs: Vec<_> = REGISTRY
         .iter()
-        .filter(|spec| spec.modes & mode.flag() != 0)
+        .filter(|spec| spec.available(mode, profile))
         .collect();
     let mut depth = 0;
     loop {
@@ -248,13 +349,11 @@ fn parse<'a>(
             if input.len() < count {
                 return Err(Error::new(ErrorKind::IncompleteCommand, end));
             }
-            if input.len() > count {
-                return Err(Error::new(
-                    ErrorKind::UnexpectedArgument,
-                    input[count].column,
-                ));
+            let max = depth + spec.max_args();
+            if input.len() > max {
+                return Err(Error::new(ErrorKind::UnexpectedArgument, input[max].column));
             }
-            return Ok((spec.op, &input[depth..count]));
+            return Ok((spec.op, &input[depth..]));
         }
         let token = input
             .get(depth)
@@ -321,16 +420,30 @@ fn resolve_interface(profile: Profile, input: &str) -> Option<u16> {
     })
 }
 
-fn parse_address(address: Token<'_>, mask: Token<'_>) -> Result<HostIpv4, Error> {
-    let ipv4 = || Error::new(ErrorKind::InvalidIpv4, address.column);
-    let ip = address.text.parse::<Ipv4Addr>().map_err(|_| ipv4())?;
+fn parse_ipv4(token: Token<'_>) -> Result<Ipv4Addr, Error> {
+    token
+        .text
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::InvalidIpv4, token.column))
+}
+
+fn parse_mask(mask: Token<'_>) -> Result<u8, Error> {
     let invalid_mask = || Error::new(ErrorKind::InvalidMask, mask.column);
     let bits = u32::from(mask.text.parse::<Ipv4Addr>().map_err(|_| invalid_mask())?);
     let prefix = bits.leading_ones();
     if bits.count_ones() != prefix {
         return Err(invalid_mask());
     }
-    HostIpv4::new(ip, prefix as u8).map_err(|_| ipv4())
+    Ok(prefix as u8)
+}
+
+fn dotted_mask(prefix: u8) -> Ipv4Addr {
+    Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0))
+}
+
+fn parse_address(address: Token<'_>, mask: Token<'_>) -> Result<HostIpv4, Error> {
+    HostIpv4::new(parse_ipv4(address)?, parse_mask(mask)?)
+        .map_err(|_| Error::new(ErrorKind::InvalidIpv4, address.column))
 }
 
 fn config_text(project: &Project, device: NodeId, profile: Profile, startup: bool) -> String {
@@ -342,14 +455,11 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
         let end = Endpoint { node: device, port };
         let _ = writeln!(output, "interface {prefix}0/{index}");
         if let Some(ip) = project.interface_ipv4(end, startup) {
-            let bits = u32::MAX
-                .checked_shl(32 - u32::from(ip.prefix()))
-                .unwrap_or(0);
             let _ = writeln!(
                 output,
                 " ip address {} {}",
                 ip.address(),
-                Ipv4Addr::from(bits)
+                dotted_mask(ip.prefix())
             );
         }
         let status = if project.enabled(end, startup) == Some(true) {
@@ -359,10 +469,14 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
         };
         let _ = writeln!(output, " {status}\n exit");
     }
+    if let Some(model) = project.router_dhcp(device, startup) {
+        dhcp::write_config(&mut output, model);
+    }
     output
 }
 
 mod config;
+mod dhcp;
 
 pub use config::{ConfigError, ConfigPlan, export_config, preflight_config};
 
@@ -379,6 +493,7 @@ impl Session {
             Mode::Privileged => "#",
             Mode::Global => "(config)#",
             Mode::Interface(_) => "(config-if)#",
+            Mode::Dhcp => "(dhcp-config)#",
         };
         Some(format!("{name}{suffix}"))
     }
@@ -408,7 +523,7 @@ impl Session {
         };
         let mut specs: Vec<_> = REGISTRY
             .iter()
-            .filter(|spec| spec.modes & self.mode.flag() != 0)
+            .filter(|spec| spec.available(self.mode, node.profile))
             .collect();
         let depth = input.len();
         let mut matches = Vec::new();
@@ -454,8 +569,30 @@ impl Session {
                         }
                     }
                     (Op::Hostname, 0) if partial.is_none() => matches.push("<hostname>".into()),
+                    (Op::DhcpEnter | Op::DhcpRemove, 0) => {
+                        if let Some(model) = project.router_dhcp(device, false) {
+                            matches.extend(model.pools().map(|(name, _)| name.to_owned()));
+                        }
+                        if partial.is_none() && spec.op == Op::DhcpEnter {
+                            matches.push("<pool name>".into());
+                        }
+                    }
+                    (Op::DhcpExclude | Op::DhcpUnexclude | Op::DhcpRouter | Op::DhcpDns, 0)
+                        if partial.is_none() =>
+                    {
+                        matches.push("<IPv4 address>".into())
+                    }
+                    (Op::DhcpExclude | Op::DhcpUnexclude, 1)
+                        if partial.is_none()
+                            && input.last().is_some_and(|arg| parse_ipv4(*arg).is_ok()) =>
+                    {
+                        matches.push("<end IPv4 address (optional)>".into())
+                    }
+                    (Op::DhcpNetwork, 0) if partial.is_none() => {
+                        matches.push("<network IPv4>".into())
+                    }
                     (Op::Address, 0) if partial.is_none() => matches.push("<IPv4 address>".into()),
-                    (Op::Address, 1)
+                    (Op::Address | Op::DhcpNetwork, 1)
                         if partial.is_none()
                             && input
                                 .last()
@@ -514,9 +651,24 @@ impl Session {
         if input.is_empty() {
             return Ok(Reply::default());
         }
-        let (op, argument) = parse(self.mode, &input, line.len() + 1)?;
+        let (op, argument) = parse(self.mode, profile, &input, line.len() + 1)?;
         let mut reply = Reply::default();
+        if self.mode == Mode::Dhcp && matches!(op, Op::Exit | Op::End) {
+            self.commit_dhcp(project, device, input[0].column)?;
+        }
         match op {
+            Op::DhcpEnter
+            | Op::DhcpRemove
+            | Op::DhcpExclude
+            | Op::DhcpUnexclude
+            | Op::DhcpNetwork
+            | Op::DhcpRouter
+            | Op::DhcpDns
+            | Op::ShowDhcpPools => self.execute_dhcp(project, device, op, argument, &mut reply)?,
+            Op::DhcpAbort => {
+                self.dhcp = None;
+                self.mode = Mode::Global;
+            }
             Op::Enable | Op::End => self.mode = Mode::Privileged,
             Op::Disable => self.mode = Mode::User,
             Op::Configure => self.mode = Mode::Global,
@@ -524,7 +676,7 @@ impl Session {
                 self.mode = match self.mode {
                     Mode::User | Mode::Privileged => Mode::User,
                     Mode::Global => Mode::Privileged,
-                    Mode::Interface(_) => Mode::Global,
+                    Mode::Interface(_) | Mode::Dhcp => Mode::Global,
                 }
             }
             Op::Interface => {
@@ -636,7 +788,7 @@ mod tests {
         assert!(session.complete(&project, device, "co").is_none());
         assert_eq!(
             session.suggestions(&project, device, "sh "),
-            ["interfaces", "running-config", "startup-config"]
+            ["interfaces", "ip", "running-config", "startup-config"]
         );
         session.execute(&mut project, device, "conf t").unwrap();
         assert_eq!(

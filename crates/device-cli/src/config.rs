@@ -3,7 +3,8 @@ use super::{Error, ErrorKind, Mode, Op, Session, config_text, interfaces, parse,
 use netlab_topology::{Endpoint, NodeId, Profile, Project};
 
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
-const MAX_CONFIG_LINES: usize = 256;
+// Canonical output can contain 256 exclusions, 16 five-line pools and interfaces.
+const MAX_CONFIG_LINES: usize = 384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -110,7 +111,14 @@ fn stage(
                 .map_err(rejected)?;
         }
     }
-    let mut session = Session { mode: Mode::Global };
+    if kind == Profile::Router {
+        next.set_running_router_dhcp(device, Default::default())
+            .map_err(rejected)?;
+    }
+    let mut session = Session {
+        mode: Mode::Global,
+        ..Session::default()
+    };
     let mut configured = false;
     for (offset, line) in source.lines().enumerate() {
         let number = offset + 1;
@@ -122,12 +130,19 @@ fn stage(
         if args.is_empty() {
             continue;
         }
-        // A bare exit inside an interface returns to global config. Never
+        // A submode exit returns to global config. Never
         // accept operational, persistence or session-changing commands here.
-        let (op, _) = parse(session.mode, &args, line.len() + 1).map_err(err)?;
+        let (op, _) = parse(session.mode, kind, &args, line.len() + 1).map_err(err)?;
         match op {
-            Op::Exit if matches!(session.mode, Mode::Interface(_)) => {}
-            Op::Interface
+            Op::Exit if matches!(session.mode, Mode::Interface(_) | Mode::Dhcp) => {}
+            Op::DhcpEnter
+            | Op::DhcpRemove
+            | Op::DhcpExclude
+            | Op::DhcpUnexclude
+            | Op::DhcpNetwork
+            | Op::DhcpRouter
+            | Op::DhcpDns
+            | Op::Interface
             | Op::Hostname
             | Op::Address
             | Op::ClearAddress
@@ -141,6 +156,12 @@ fn stage(
             }
         }
         session.execute(&mut next, device, line).map_err(err)?;
+    }
+    if session.mode == Mode::Dhcp {
+        return Err(ConfigError::Line {
+            number: source.lines().count() + 1,
+            error: Error::new(ErrorKind::IncompleteCommand, 1),
+        });
     }
     if !configured {
         return Err(ConfigError::Empty);

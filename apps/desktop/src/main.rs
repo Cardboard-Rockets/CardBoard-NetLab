@@ -1108,8 +1108,8 @@ fn config_diagnostic(error: netlab_device_cli::ConfigError, locale: Locale) -> S
             "Размер конфигурации больше 32 КиБ",
         ),
         ConfigError::TooManyLines => (
-            "Configuration exceeds 256 lines",
-            "В конфигурации больше 256 строк",
+            "Configuration exceeds 384 lines",
+            "В конфигурации больше 384 строк",
         ),
         ConfigError::Empty => ("No configuration commands found", "Нет команд конфигурации"),
         ConfigError::StalePreview => (

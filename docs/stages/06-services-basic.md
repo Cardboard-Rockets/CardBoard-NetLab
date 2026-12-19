@@ -197,3 +197,18 @@ the switch; ACK advertised /24, gateway .1 and DNS .2, and PC-to-PC ping
 replied. This fixture uses typed settings, not the Router CLI, so LAB-04
 is not accepted yet. Full local gate: 100 tests, Clippy, release build
 and 202 reviewed dependency licenses.
+
+## Router DHCP: virtual console configuration
+
+The shared router terminal accepts the exact LAB-04 command sequence.
+Named pools are edited as a draft in (dhcp-config)#; exit/end validates
+and commits atomically, and abort discards the draft. A second console's
+changed pool is not overwritten. The CLI accepts one or two excluded
+addresses, and can remove a pool or exact exclusion. Completion and
+parsing expose the same router-only command set. Running/startup text
+shows named pools and exclusions, and replacing running configuration
+through preview validates them without changing startup or legacy pools.
+An end-to-end CLI + packet test acquired five addresses and pinged in
+both directions; malformed input and overlapping pools did not change
+the running configuration. Show ip dhcp pool reports declarations only.
+Runtime bindings, native Router QA and completion of LAB-04 remain open.
