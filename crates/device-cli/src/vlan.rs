@@ -34,6 +34,19 @@ fn parse_id(text: &str, column: usize) -> Result<Id, Error> {
         .ok_or(Error::new(ErrorKind::InvalidVlan, column))
 }
 
+/// Parse the same VLAN list grammar used in the virtual switch CLI.
+pub fn parse_vlan_list(text: &str) -> Result<Vec<Id>, Error> {
+    if text.len() > super::MAX_LINE {
+        return Err(Error::new(ErrorKind::InputTooLong, super::MAX_LINE + 1));
+    }
+    parse_list(Token { text, column: 1 })
+}
+
+/// Format sorted VLAN IDs as comma-separated individual IDs or inclusive ranges.
+pub fn vlan_list_text(ids: &std::collections::BTreeSet<Id>) -> String {
+    spans(ids.iter().copied()).join(",")
+}
+
 /// Iterator over tested, bounded individual IDs or inclusive ranges.
 fn parse_list(token: Token<'_>) -> Result<Vec<Id>, Error> {
     let mut ids = [false; Id::MAX as usize + 1];

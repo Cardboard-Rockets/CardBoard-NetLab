@@ -47,3 +47,12 @@ implied. FastEthernet aliases for switch lab scripts resolve to the existing
 virtual copper ports. Export and preflight round-trip both allow-list forms
 and preserve startup configuration. Text import/export retains the existing
 bounded document limit; CNL holds the whole supported model.
+
+Desktop checkpoint: Switch device windows have a Russian/English VLAN tab
+for directory edits, copper-port access/trunk mode, access/native VID,
+and allow-lists (all/only/except). There is an inactive VID reminder and
+warning for differing configured native VLANs across a trunk. The panel
+uses the same project config and list grammar as the virtual CLI, honours
+virtual device power, records undo/redo and does not change startup.
+The workspace-level test exercises the GUI draft, CLI view and undo/redo.
+Human interaction in the native window and LAB-08 A/B remain to verify.

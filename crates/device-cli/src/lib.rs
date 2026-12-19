@@ -480,6 +480,7 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
 
 mod config;
 mod vlan;
+pub use vlan::{parse_vlan_list, vlan_list_text};
 
 pub use config::{ConfigError, ConfigPlan, export_config, preflight_config};
 
