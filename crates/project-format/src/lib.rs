@@ -25,6 +25,7 @@ const IPV4_ROUTING: &str = "ipv4-routing";
 const RIPV2_CONFIG: &str = "ripv2-config";
 const ROUTER_DHCP: &str = "router-dhcp";
 const SWITCH_VLAN: &str = "switch-vlan-config";
+const IPV4_ACL: &str = "ipv4-acl";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -97,6 +98,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_routing_settings(), IPV4_ROUTING),
         (project.has_rip_settings(), RIPV2_CONFIG),
         (project.has_switch_vlan(), SWITCH_VLAN),
+        (project.has_acl(), IPV4_ACL),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -215,6 +217,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | IPV4_ROUTING
                     | RIPV2_CONFIG
                     | SWITCH_VLAN
+                    | IPV4_ACL
             )
         })
     {
@@ -358,6 +361,70 @@ mod tests {
         reopened.restore_startup(router).unwrap();
         assert_eq!(reopened.device_hostname(router, false), Some("Saved"));
         assert_eq!(reopened.interface_ipv4(port, false), Some(ipv4));
+    }
+
+    #[test]
+    fn router_acl_persists_running_and_startup_without_affecting_other_devices() {
+        use netlab_topology::acl::{Config, Direction, Kind, List};
+        let mut project = Project::from_topology(fixture());
+        let [pc, switch] = project.links().next().unwrap().1.ends;
+        let Applied::NodeAdded(router) = project
+            .apply(Command::Add {
+                profile: Profile::Router,
+                name: "R0".into(),
+                position: Position { x: 0, y: 0 },
+            })
+            .unwrap()
+        else {
+            panic!("expected router")
+        };
+        let mut saved = Config::default();
+        saved
+            .set_list("OUTSIDE_IN".into(), List::new(Kind::Extended))
+            .unwrap();
+        saved.assign(1, Direction::In, Some("OUTSIDE_IN")).unwrap();
+        assert!(project.set_running_acl(pc.node, saved.clone()).is_err());
+        assert!(project.set_running_acl(switch.node, saved.clone()).is_err());
+        let mut invalid = saved.clone();
+        invalid
+            .assign(u16::MAX, Direction::Out, Some("OUTSIDE_IN"))
+            .unwrap();
+        assert!(project.set_running_acl(router, invalid).is_err());
+        assert!(!project.has_acl());
+        project.set_running_acl(router, saved.clone()).unwrap();
+        project.copy_running_to_startup(router).unwrap();
+        let mut running = saved.clone();
+        running.assign(1, Direction::In, None).unwrap();
+        project.set_running_acl(router, running.clone()).unwrap();
+        assert_eq!(required_features(&project), vec![IPV4_ACL]);
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert_eq!(reopened.acl(router, false), Some(&running));
+        assert_eq!(reopened.acl(router, true), Some(&saved));
+        reopened.restore_startup(router).unwrap();
+        assert_eq!(reopened.acl(router, false), Some(&saved));
+        reopened.set_running_acl(router, Config::default()).unwrap();
+        reopened.copy_running_to_startup(router).unwrap();
+        assert!(required_features(&reopened).is_empty());
+    }
+
+    #[test]
+    fn serialized_acl_rejects_missing_binding_and_invalid_standard_rule() {
+        use netlab_topology::acl::Config;
+        let nonexistent = serde_json::json!({
+            "lists": {}, "interfaces": {"0": {"inbound": "MISSING"}}
+        });
+        assert!(serde_json::from_value::<Config>(nonexistent).is_err());
+        let invalid = serde_json::json!({
+            "lists": {"bad": {"kind":"Standard", "rules":[{
+                "verdict":"Permit", "protocol":"Tcp",
+                "source":{"address":"0.0.0.0", "wildcard":"255.255.255.255"},
+                "destination":{"address":"0.0.0.0", "wildcard":"255.255.255.255"},
+                "source_port":"Any", "destination_port":"Any"
+            }]}}, "interfaces": {}
+        });
+        assert!(serde_json::from_value::<Config>(invalid).is_err());
     }
 
     #[test]

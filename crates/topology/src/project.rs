@@ -3,7 +3,7 @@ use crate::{
     Applied, Command, CopperWiring, DhcpPool, DnsConfig, Endpoint, Error, Medium, NodeId, Profile,
     RouterDhcp, Topology,
 };
-use crate::{http, rip, routing};
+use crate::{acl, http, rip, routing};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -142,6 +142,8 @@ pub struct PortConfig {
     copper: BTreeMap<u16, CopperSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     switch_vlan: Option<SwitchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acl: Option<acl::Config>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,6 +755,34 @@ impl Project {
         })
     }
 
+    fn accepts_acl(&self, node: NodeId, config: &acl::Config) -> bool {
+        self.node(node)
+            .is_some_and(|device| device.profile == Profile::Router)
+            && config
+                .ports()
+                .all(|port| self.permits_interface_ipv4(Endpoint { node, port }))
+    }
+
+    pub fn acl(&self, node: NodeId, startup: bool) -> Option<&acl::Config> {
+        self.config_for(node, startup)?.acl.as_ref()
+    }
+
+    pub fn set_running_acl(&mut self, node: NodeId, config: acl::Config) -> Result<(), Error> {
+        if !self.accepts_acl(node, &config) {
+            return Err(Error::InvalidAcl);
+        }
+        let override_config = (config != acl::Config::default()).then_some(config);
+        self.configs.entry(node).or_default().running.acl = override_config;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_acl(&self) -> bool {
+        self.configs
+            .values()
+            .any(|config| config.running.acl.is_some() || config.startup.acl.is_some())
+    }
+
     fn accepts_hostname(&self, node: NodeId) -> bool {
         self.node(node)
             .is_some_and(|node| matches!(node.profile, Profile::Router | Profile::Switch))
@@ -1084,6 +1114,9 @@ impl Project {
                         })
                         || ports.switch_vlan.as_ref().is_some_and(|cfg| {
                             *cfg == SwitchConfig::default() || !self.accepts_switch_vlan(node, cfg)
+                        })
+                        || ports.acl.as_ref().is_some_and(|cfg| {
+                            *cfg == acl::Config::default() || !self.accepts_acl(node, cfg)
                         })
                 })
                 || self.configs.insert(node, config).is_some()
