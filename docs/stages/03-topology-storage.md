@@ -21,3 +21,11 @@ Native cable inspector checked: selected the cable by number, saw both endpoints
 Native input and duplication checked: a router accepted the Cyrillic name «Учебный роутер»; duplicate created a separate Router 02 and Undo removed the copy. A regression confirms that duplication copies both configuration snapshots without duplicating pending timers.
 
 Failure and isolation checks: a simulated atomic replacement failure leaves the old archive byte-identical and cleans the temporary file. Independent project workspaces with the same stable device IDs do not share current configuration or timer queues. Disk-full and forced process-kill injection are not certified.
+
+Native File → Quit NetLab now uses the dirty-project gate. Keep editing retained
+the synthetic router; confirmed exit closed only NetLab. The macOS application
+menu's Cmd+Q still uses the platform path; verified draft recovery covers that
+path, but a platform quit intercept is not certified. Physical trackpad,
+additional project panes, and advanced workspace navigation belong to the
+remaining native/editor work; Stage 04 may depend on the verified domain model
+as a stacked branch without treating all G1 criteria as accepted.

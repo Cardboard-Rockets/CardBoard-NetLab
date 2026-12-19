@@ -57,6 +57,8 @@ enum Text {
     AddServer,
     Server,
     File,
+    CloseProject,
+    Quit,
     Undo,
     Redo,
     Open,
@@ -135,6 +137,8 @@ impl Locale {
             AddServer => ("Add server", "Добавить сервер"),
             Server => ("Server", "Сервер"),
             File => ("File", "Файл"),
+            CloseProject => ("Close project", "Закрыть проект"),
+            Quit => ("Quit NetLab", "Выйти из NetLab"),
             Undo => ("Undo", "Отменить"),
             Redo => ("Redo", "Повторить"),
             Open => ("Open…", "Открыть…"),
@@ -1324,6 +1328,15 @@ impl eframe::App for Desktop {
                     if ui.button(self.locale.get(Text::SaveAs)).clicked() {
                         ui.close();
                         self.save(true);
+                    }
+                    ui.separator();
+                    if ui.button(self.locale.get(Text::CloseProject)).clicked() {
+                        ui.close();
+                        self.file_action(FileAction::New);
+                    }
+                    if ui.button(self.locale.get(Text::Quit)).clicked() {
+                        ui.close();
+                        self.file_action(FileAction::Quit);
                     }
                 });
                 for (redo, key, enabled) in [
