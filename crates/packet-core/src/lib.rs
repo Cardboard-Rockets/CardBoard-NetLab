@@ -176,6 +176,8 @@ pub struct PortCounters {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EchoReport {
+    /// Neighbor learned by this probe, not a persistent host ARP table.
+    pub neighbor: Option<(Ipv4Addr, [u8; 6])>,
     pub ports: BTreeMap<Endpoint, PortCounters>,
     pub rtt: Option<Tick>,
     pub trace: Vec<Entry>,
@@ -526,6 +528,10 @@ fn run_probe(
     while lab.step() {}
     Ok(RunReport {
         echo: EchoReport {
+            neighbor: lab
+                .arp_cache
+                .get(&(source, destination))
+                .map(|entry| (destination, entry.value.0)),
             ports: lab.counters,
             rtt: lab.rtt,
             trace: lab.trace,

@@ -92,3 +92,20 @@ verified. G1 is still tracked separately. Nothing is merged or published.
   hostname/IP/admin state in the inspector but left startup enabled. One Undo
   reverted all three settings. 69 tests passed; offline Clippy, release build
   and review of 202 dependency licenses passed.
+
+## Fifth checkpoint — virtual PC desktop
+- A PC has IP Configuration and Command Prompt tabs in its own window.
+  The PC and inspector use the same validated static IPv4 command and undo.
+- `ipconfig` and `ipconfig /all` show live virtual state; `ping <IPv4>` uses
+  the sim's real ARP/ICMP frames. `arp -a` shows only the neighbor learned
+  during the last probe, not a persistent ARP table. Workspace edits invalidate
+  that result. No DNS lookup, real network or host command execution occurs.
+- Native Mac QA: a directly cabled PC pair configured from their device windows
+  had matching inspector values; `ping 10.1.2.4` replied in two virtual ticks,
+  and `arp -a` showed the learned virtual MAC. Powering the peer off cleared
+  the old ARP entry and caused `NoArpReply`. `nslookup` reported unavailable.
+- The second device window once opened behind the main window (reachable via
+  macOS window cycling); bring device windows forward on explicit open.
+  Console-cable access and native two-window/CNL round-trip remain pending.
+  DHCP, DNS and routed traceroute remain deferred to their protocol stages.
+- Offline full gate: 70 tests, Clippy, release build, 202 dependency licenses.

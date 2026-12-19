@@ -1,3 +1,4 @@
+mod pc;
 mod recovery;
 
 use std::{
@@ -601,6 +602,7 @@ struct Workspace {
     runtime: BTreeMap<NodeId, DeviceId>,
     selected: Option<NodeId>,
     dirty: bool,
+    revision: u64,
     undo: VecDeque<Project>,
     redo: VecDeque<Project>,
 }
@@ -615,6 +617,7 @@ impl Workspace {
             runtime: BTreeMap::new(),
             selected: None,
             dirty: false,
+            revision: 0,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
         }
@@ -686,6 +689,7 @@ impl Workspace {
         remember(&mut self.undo, previous);
         self.redo.clear();
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
     }
     fn change(&mut self, command: Change) -> bool {
         let previous = self.topology.clone();
@@ -735,6 +739,7 @@ impl Workspace {
             .selected
             .filter(|&node| self.topology.node(node).is_some());
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
     fn remove(&mut self, id: NodeId) {
@@ -1110,6 +1115,7 @@ struct Desktop {
     inspector_visible: bool,
     device_windows: std::collections::BTreeSet<NodeId>,
     terminals: BTreeMap<NodeId, DeviceTerminal>,
+    computers: BTreeMap<NodeId, pc::ComputerDesktop>,
     hostname_drafts: BTreeMap<NodeId, ConfigDraft>,
     interface_drafts: BTreeMap<Endpoint, ConfigDraft>,
     pending_port: Option<Endpoint>,
@@ -1124,7 +1130,7 @@ struct Desktop {
     pdu_session: Option<netlab_packet_core::EchoSession>,
     pdu_playback: Option<(Instant, Tick)>,
     serial_result: Option<SerialResult>,
-    ipv4_edit: Option<(NodeId, String, bool)>,
+    ipv4_edit: Option<(NodeId, ConfigDraft)>,
     echo_destination: String,
     echo_invalid_destination: bool,
     echo_size: String,
@@ -1152,6 +1158,7 @@ impl Desktop {
             inspector_visible: true,
             device_windows: Default::default(),
             terminals: Default::default(),
+            computers: Default::default(),
             hostname_drafts: Default::default(),
             interface_drafts: Default::default(),
             pending_port: None,
@@ -1798,43 +1805,12 @@ impl Desktop {
                             }
                         }
                         if matches!(profile, Profile::Computer | Profile::Server) {
-                            if !self
-                                .ipv4_edit
-                                .as_ref()
-                                .is_some_and(|(node, _, _)| *node == id)
-                            {
-                                let draft = self.workspace.topology.host_ipv4(id, false);
-                                self.ipv4_edit = Some((id, format_ipv4(draft), false));
+                            if !self.ipv4_edit.as_ref().is_some_and(|(node, _)| *node == id) {
+                                self.ipv4_edit = Some((id, ConfigDraft::default()));
                             }
-                            if let Some((_, draft, invalid)) = &mut self.ipv4_edit {
+                            if let Some((_, draft)) = &mut self.ipv4_edit {
                                 ui.separator();
-                                ui.label(tr(Text::HostAddress));
-                                if ui.text_edit_singleline(draft).changed() {
-                                    *invalid = false;
-                                }
-                                if ui.button(tr(Text::HostApply)).clicked() {
-                                    let previous = self.workspace.topology.clone();
-                                    match parse_ipv4(draft).and_then(|value| {
-                                        self.workspace
-                                            .topology
-                                            .set_running_host_ipv4(id, value)
-                                            .map_err(|_| ())?;
-                                        Ok(value)
-                                    }) {
-                                        Ok(value) => {
-                                            *draft = format_ipv4(value);
-                                            *invalid = false;
-                                            self.workspace.record_if_changed(previous);
-                                        }
-                                        Err(()) => *invalid = true,
-                                    }
-                                }
-                                if *invalid {
-                                    ui.colored_label(
-                                        ui.visuals().error_fg_color,
-                                        tr(Text::HostInvalid),
-                                    );
-                                }
+                                pc::show_ip_config(ui, &mut self.workspace, id, draft, self.locale);
                             }
                         }
                         ui.collapsing(tr(Text::Config), |ui| {
@@ -2151,6 +2127,7 @@ impl Desktop {
         self.migrated_source = migrated_source;
         self.device_windows.clear();
         self.terminals.clear();
+        self.computers.clear();
         self.hostname_drafts.clear();
         self.interface_drafts.clear();
         self.pending_port = None;
@@ -2975,17 +2952,21 @@ impl eframe::App for Desktop {
             .retain(|end, _| self.workspace.topology.node(end.node).is_some());
         let workspace = &mut self.workspace;
         let terminals = &mut self.terminals;
+        self.computers
+            .retain(|id, _| workspace.topology.node(*id).is_some());
+        let computers = &mut self.computers;
         self.device_windows.retain(|&id| {
             let Some(node) = workspace.topology.node(id) else {
                 return false;
             };
             let name = node.name.clone();
             let supports_cli = matches!(node.profile, Profile::Router | Profile::Switch);
+            let is_pc = node.profile == Profile::Computer;
             !ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of(("device", id.get())),
                 egui::ViewportBuilder::default()
                     .with_title(&name)
-                    .with_inner_size(if supports_cli {
+                    .with_inner_size(if supports_cli || is_pc {
                         [550.0, 410.0]
                     } else {
                         [350.0, 220.0]
@@ -2995,6 +2976,13 @@ impl eframe::App for Desktop {
                     let mut content = |ui: &mut egui::Ui| {
                         ui.heading(&name);
                         ui.label(format!("{} #{}", locale.get(Text::Device), id.get()));
+                        if is_pc {
+                            close |= computers
+                                .entry(id)
+                                .or_default()
+                                .show(ui, workspace, id, locale);
+                            return;
+                        }
                         if supports_cli {
                             let terminal = terminals.entry(id).or_default();
                             ui.horizontal_wrapped(|ui| {

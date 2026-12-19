@@ -1,0 +1,343 @@
+use crate::{
+    ConfigDraft, Endpoint, Locale, NodeId, Profile, Text, Workspace, egui, format_ipv4,
+    link_state_label, parse_ipv4,
+};
+use netlab_packet_core::Action;
+use std::{collections::VecDeque, net::Ipv4Addr};
+
+const INPUT_LIMIT: usize = 96;
+const HISTORY: usize = 80;
+
+#[derive(Default)]
+pub(crate) struct ComputerDesktop {
+    prompt: bool,
+    ipv4: ConfigDraft,
+    input: String,
+    history: VecDeque<String>,
+    last_probe: Option<ProbeSnapshot>,
+}
+
+struct ProbeSnapshot {
+    revision: u64,
+    neighbor: Option<(Ipv4Addr, [u8; 6])>,
+}
+
+fn word(locale: Locale, en: &'static str, ru: &'static str) -> &'static str {
+    if matches!(locale, Locale::Ru) { ru } else { en }
+}
+
+pub(crate) fn show_ip_config(
+    ui: &mut egui::Ui,
+    workspace: &mut Workspace,
+    id: NodeId,
+    draft: &mut ConfigDraft,
+    locale: Locale,
+) {
+    draft.update(format_ipv4(workspace.topology.host_ipv4(id, false)));
+    ui.label(locale.get(Text::HostAddress));
+    if ui
+        .horizontal(|ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut draft.input)
+                        .desired_width(140.0)
+                        .char_limit(24),
+                )
+                .changed()
+            {
+                draft.invalid = false;
+            }
+            ui.button(locale.get(Text::HostApply)).clicked()
+        })
+        .inner
+    {
+        draft.invalid = set_ip(workspace, id, &draft.input).is_err();
+        if !draft.invalid {
+            let model = format_ipv4(workspace.topology.host_ipv4(id, false));
+            draft.input.clone_from(&model);
+            draft.model = model;
+        }
+    }
+    if draft.invalid {
+        ui.colored_label(ui.visuals().error_fg_color, locale.get(Text::HostInvalid));
+    }
+}
+
+fn set_ip(workspace: &mut Workspace, id: NodeId, input: &str) -> Result<(), ()> {
+    let value = parse_ipv4(input)?;
+    let previous = workspace.topology.clone();
+    workspace
+        .topology
+        .set_running_host_ipv4(id, value)
+        .map_err(|_| ())?;
+    workspace.record_if_changed(previous);
+    Ok(())
+}
+
+impl ComputerDesktop {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        workspace: &mut Workspace,
+        id: NodeId,
+        locale: Locale,
+    ) -> bool {
+        let tr = |en, ru| word(locale, en, ru);
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(
+                &mut self.prompt,
+                false,
+                tr("IP Configuration", "Настройка IP"),
+            );
+            ui.selectable_value(
+                &mut self.prompt,
+                true,
+                tr("Command Prompt", "Командная строка"),
+            );
+            close = ui.button(locale.get(Text::Close)).clicked();
+        });
+        ui.separator();
+        if !self.prompt {
+            show_ip_config(ui, workspace, id, &mut self.ipv4, locale);
+            if let Some(state) = workspace
+                .topology
+                .link_state(Endpoint { node: id, port: 0 })
+            {
+                ui.label(locale.get(link_state_label(state)));
+            }
+            ui.weak(tr(
+                "Static IPv4 for this virtual computer. DHCP is not available yet.",
+                "Статический IPv4 виртуального ПК. DHCP пока недоступен.",
+            ));
+            return close;
+        }
+        ui.weak(tr(
+            "Virtual network only. Type help for supported commands.",
+            "Только виртуальная сеть. Список команд: help.",
+        ));
+        egui::ScrollArea::vertical()
+            .id_salt(("pc-command-log", id.get()))
+            .max_height((ui.available_height() - 70.0).max(85.0))
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &self.history {
+                    ui.monospace(line);
+                }
+            });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.monospace("PC>");
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.input)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text(locale.get(Text::TerminalInput))
+                    .desired_width(240.0)
+                    .char_limit(INPUT_LIMIT + 1),
+            );
+            let enter =
+                field.lost_focus() && ui.input(|events| events.key_pressed(egui::Key::Enter));
+            if ui.button(locale.get(Text::TerminalRun)).clicked() || enter {
+                let input = std::mem::take(&mut self.input);
+                if !input.trim().is_empty() {
+                    let displayed: String = input.chars().take(INPUT_LIMIT + 1).collect();
+                    self.append(format!("PC> {displayed}"));
+                    for line in self.command(workspace, id, &input, locale) {
+                        self.append(line);
+                    }
+                }
+                field.request_focus();
+            }
+        });
+        close
+    }
+
+    fn append(&mut self, line: String) {
+        if self.history.len() >= HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(line);
+    }
+
+    fn command(
+        &mut self,
+        workspace: &Workspace,
+        id: NodeId,
+        input: &str,
+        locale: Locale,
+    ) -> Vec<String> {
+        let tr = |en, ru| word(locale, en, ru);
+        let one = |text: &'static str| vec![text.into()];
+        if input.len() > INPUT_LIMIT || input.chars().any(|c| c.is_control() && c != '\t') {
+            return one(tr(
+                "Invalid or too long command.",
+                "Команда недопустима или слишком длинная.",
+            ));
+        }
+        let project = &workspace.topology;
+        if !project
+            .node(id)
+            .is_some_and(|node| node.profile == Profile::Computer)
+            || project.powered(id) != Some(true)
+        {
+            return one(tr(
+                "Virtual computer is not powered on.",
+                "Виртуальный ПК выключен.",
+            ));
+        }
+        if self
+            .last_probe
+            .as_ref()
+            .is_some_and(|probe| probe.revision != workspace.revision)
+        {
+            self.last_probe = None;
+        }
+        let lower = input.to_ascii_lowercase();
+        let args: Vec<_> = lower.split_ascii_whitespace().collect();
+        match args.as_slice() {
+            ["help"] => one("ipconfig · ipconfig /all · ping <IPv4> · arp -a"),
+            ["ipconfig"] | ["ipconfig", "/all"] => {
+                let configured = project
+                    .host_ipv4(id, false)
+                    .map(|ip| format!("{}/{}", ip.address(), ip.prefix()))
+                    .unwrap_or_else(|| tr("not configured", "не настроен").into());
+                let mut lines = vec![format!("IPv4: {configured}")];
+                if args.len() == 2 {
+                    let saved = project
+                        .host_ipv4(id, true)
+                        .map(|ip| format!("{}/{}", ip.address(), ip.prefix()))
+                        .unwrap_or_else(|| tr("not configured", "не настроен").into());
+                    lines.push(format!("{}: {saved}", tr("Saved IPv4", "Сохранённый IPv4")));
+                    if let Some(state) = project.link_state(Endpoint { node: id, port: 0 }) {
+                        lines.push(format!("Ethernet: {}", locale.get(link_state_label(state))));
+                    }
+                }
+                lines
+            }
+            ["ping", target] => {
+                let Ok(ip) = target.parse::<Ipv4Addr>() else {
+                    return one(tr(
+                        "Use a literal virtual IPv4 address: ping <IPv4>.",
+                        "Укажите IPv4 виртуального устройства: ping <IPv4>.",
+                    ));
+                };
+                self.last_probe = None;
+                match netlab_packet_core::project_echo(project, id, ip) {
+                    Ok(report) => {
+                        self.last_probe = Some(ProbeSnapshot {
+                            revision: workspace.revision,
+                            neighbor: report.neighbor,
+                        });
+                        if let Some(rtt) = report.rtt {
+                            vec![format!(
+                                "{} {ip}: {} {}",
+                                tr("Reply from", "Ответ от"),
+                                rtt.0,
+                                tr("virtual ticks", "вирт. такта")
+                            )]
+                        } else {
+                            let drop =
+                                report
+                                    .trace
+                                    .iter()
+                                    .rev()
+                                    .find_map(|event| match event.action {
+                                        Action::Dropped { reason, .. } => Some(reason),
+                                        _ => None,
+                                    });
+                            let label = tr("No virtual reply", "Нет ответа в виртуальной сети");
+                            vec![drop.map_or_else(
+                                || label.into(),
+                                |reason| format!("{label}: {reason:?}"),
+                            )]
+                        }
+                    }
+                    Err(error) => vec![format!(
+                        "{}: {error:?}",
+                        tr("Virtual ping unavailable", "Виртуальный ping недоступен")
+                    )],
+                }
+            }
+            ["arp", "-a"] => {
+                if let Some((address, mac)) =
+                    self.last_probe.as_ref().and_then(|probe| probe.neighbor)
+                {
+                    let address_type = tr("Last virtual probe", "Последняя виртуальная проверка");
+                    let [a, b, c, d, e, f] = mac;
+                    vec![format!(
+                        "{address_type}: {address}  {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"
+                    )]
+                } else {
+                    one(tr(
+                        "No ARP entry from the last virtual probe.",
+                        "Нет записи ARP из последней виртуальной проверки.",
+                    ))
+                }
+            }
+            ["tracert" | "nslookup", ..] | ["ipconfig", "/release" | "/renew"] => one(tr(
+                "This command needs a virtual protocol not available yet.",
+                "Протокол для этой команды пока не реализован.",
+            )),
+            _ => one(tr(
+                "Unknown virtual command. Type help.",
+                "Неизвестная виртуальная команда. Введите help.",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netlab_topology::{Command, Medium};
+
+    #[test]
+    fn pc_commands_use_real_virtual_echo_and_invalidate_arp_after_edit() {
+        let mut workspace = Workspace::new();
+        assert!(workspace.add(crate::Kind::Pc));
+        let a = workspace.selected.unwrap();
+        assert!(workspace.add(crate::Kind::Pc));
+        let b = workspace.selected.unwrap();
+        let ends = [Endpoint { node: a, port: 0 }, Endpoint { node: b, port: 0 }];
+        assert!(workspace.change(Command::Connect {
+            a: ends[0],
+            b: ends[1],
+            cable: Some(Medium::Copper)
+        }));
+        set_ip(&mut workspace, a, "10.1.2.3/24").unwrap();
+        set_ip(&mut workspace, b, "10.1.2.4/24").unwrap();
+        let mut pc = ComputerDesktop::default();
+        assert_eq!(
+            pc.command(&workspace, a, "IPCONFIG", Locale::En),
+            ["IPv4: 10.1.2.3/24"]
+        );
+        let history_before = workspace.undo.len();
+        assert!(
+            pc.command(&workspace, a, "ping 10.1.2.4", Locale::En)[0]
+                .starts_with("Reply from 10.1.2.4")
+        );
+        assert!(pc.command(&workspace, a, "arp -a", Locale::En)[0].contains("10.1.2.4"));
+        assert_eq!(workspace.undo.len(), history_before);
+        assert!(
+            pc.command(&workspace, a, "ping example.com", Locale::En)[0]
+                .starts_with("Use a literal")
+        );
+        assert!(
+            pc.command(&workspace, a, "nslookup example.com", Locale::En)[0]
+                .contains("not available")
+        );
+        assert!(pc.command(&workspace, a, "open file", Locale::En)[0].starts_with("Unknown"));
+        let previous = workspace.topology.clone();
+        workspace.topology.set_running_port(ends[1], false).unwrap();
+        workspace.record_if_changed(previous);
+        assert!(pc.command(&workspace, a, "arp -a", Locale::En)[0].starts_with("No ARP"));
+        assert!(
+            pc.command(&workspace, a, "ping 10.1.2.4", Locale::En)[0]
+                .starts_with("No virtual reply")
+        );
+        assert!(workspace.history(false));
+        assert!(pc.command(&workspace, a, "ping 10.1.2.4", Locale::En)[0].starts_with("Reply"));
+        let other = ComputerDesktop::default();
+        assert!(other.last_probe.is_none());
+    }
+}
