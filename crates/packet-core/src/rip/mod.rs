@@ -1,6 +1,9 @@
 //! Offline RIPv2 response messages and per-router distance-vector state.
 //! This module does not open sockets or inspect the host routing table.
+mod runtime;
 mod table;
+pub use runtime::Session;
+pub(super) use runtime::{PERIODIC, Runtime, TRIGGERED};
 pub use table::{Candidate, Learned, Neighbor};
 
 use netlab_topology::{HostIpv4, routing::Network};

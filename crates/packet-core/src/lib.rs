@@ -456,6 +456,8 @@ impl<T: Copy> Timed<T> {
     }
 }
 
+type RipForwarding = BTreeMap<NodeId, Vec<(netlab_topology::routing::Network, rip::Candidate)>>;
+
 struct Lab<'a> {
     project: Cow<'a, Project>,
     engine: Engine,
@@ -469,6 +471,8 @@ struct Lab<'a> {
     arp_cache: BTreeMap<(Endpoint, Ipv4Addr), Timed<Mac>>,
     arp_timer: Option<EventId>,
     routed_arp: routing::NeighborQueue,
+    rip_live: Option<rip::Runtime>,
+    rip_forwarding: std::sync::Arc<RipForwarding>,
     lease_gateways: BTreeMap<Endpoint, Ipv4Addr>,
     first_hop: Ipv4Addr,
     echo_ttl: u8,
@@ -954,6 +958,7 @@ impl<'a> DhcpSession<'a> {
             target,
             max_hops,
             &self.lease_gateways(),
+            &Default::default(),
         )
     }
 
@@ -1391,6 +1396,8 @@ fn empty_lab<'a>(
         arp_cache: BTreeMap::new(),
         arp_timer: None,
         routed_arp: routing::NeighborQueue::default(),
+        rip_live: None,
+        rip_forwarding: Default::default(),
         lease_gateways: BTreeMap::new(),
         first_hop: destination,
         echo_ttl: 64,
@@ -1434,7 +1441,9 @@ impl Lab<'_> {
             return false;
         };
         self.budget -= 1;
-        if timer.tag == RESOLVE_NEIGHBOR && self.arp_timer == Some(timer.id) {
+        if matches!(timer.tag, rip::PERIODIC | rip::TRIGGERED) {
+            self.on_rip_timer(timer);
+        } else if timer.tag == RESOLVE_NEIGHBOR && self.arp_timer == Some(timer.id) {
             self.arp_timer = None;
             if self.arp_attempts < ARP_ATTEMPTS {
                 self.resolve_neighbor();
@@ -1466,6 +1475,10 @@ impl Lab<'_> {
     }
 
     fn settle(&mut self, forced_exhaustion: bool) {
+        if self.rip_live.is_some() {
+            self.complete = forced_exhaustion || self.budget == 0;
+            return;
+        }
         if self.complete || self.finished() {
             self.complete = true;
             return;

@@ -34,7 +34,59 @@ impl Lab<'_> {
         (gateway != host.address && subnet.contains_host(gateway)).then_some(gateway)
     }
 
+    fn route_for(
+        &self,
+        node: NodeId,
+        destination: Ipv4Addr,
+    ) -> Option<netlab_topology::routing::Choice> {
+        use netlab_topology::routing::{Choice, Network};
+        let configured = self.project.select_route(node, destination);
+        let Some(routes) = self.rip_forwarding.get(&node) else {
+            return configured;
+        };
+        let links = self.project.active_routed_links(node);
+        if !HostIpv4::valid_address(destination)
+            || links.iter().any(|(_, ip)| {
+                ip.address() == destination
+                    || Network::containing(ip.address(), ip.prefix())
+                        .is_some_and(|n| n.contains(destination) && !n.contains_host(destination))
+            })
+        {
+            return None;
+        }
+        let learned = routes
+            .iter()
+            .filter(|(network, route)| {
+                network.contains_host(destination)
+                    && route.metric < rip::UNREACHABLE
+                    && links.iter().any(|(endpoint, ip)| {
+                        *endpoint == route.learned_from.via
+                            && ip.address() != route.next_hop
+                            && Network::containing(ip.address(), ip.prefix())
+                                .is_some_and(|n| n.contains_host(route.next_hop))
+                    })
+            })
+            .max_by_key(|(network, _)| network.prefix())
+            .map(|(network, route)| Choice {
+                destination: *network,
+                interface: route.learned_from.via,
+                next_hop: route.next_hop,
+                connected: false,
+            });
+        match (configured, learned) {
+            (Some(base), Some(rip)) if rip.destination.prefix() > base.destination.prefix() => {
+                Some(rip)
+            }
+            (Some(base), _) => Some(base),
+            (None, rip) => rip,
+        }
+    }
+
     pub(super) fn route_input(&mut self, at: Endpoint, mut frame: Frame, headers: FrameHeaders) {
+        if frame.target == rip::GROUP {
+            self.receive_rip(at, &frame);
+            return;
+        }
         let Some(ip) = self.project.interface_ipv4(at, false) else {
             return;
         };
@@ -73,7 +125,7 @@ impl Lab<'_> {
                     }
                     return;
                 }
-                let Some(route) = self.project.select_route(at.node, frame.target) else {
+                let Some(route) = self.route_for(at.node, frame.target) else {
                     self.drop(at, Drop::NoRoute);
                     return;
                 };
@@ -100,7 +152,7 @@ impl Lab<'_> {
         target: Ipv4Addr,
         headers: FrameHeaders,
     ) {
-        let Some(back) = self.project.select_route(node, target) else {
+        let Some(back) = self.route_for(node, target) else {
             return;
         };
         let out = back.interface;
@@ -274,6 +326,7 @@ pub fn project_trace_route(
         destination,
         max_hops,
         &BTreeMap::new(),
+        &Default::default(),
     )
 }
 
@@ -284,6 +337,7 @@ pub(super) fn trace_route(
     destination: Ipv4Addr,
     max_hops: NonZeroU16,
     gateways: &BTreeMap<Endpoint, Ipv4Addr>,
+    rip_forwarding: &std::sync::Arc<RipForwarding>,
 ) -> Result<Vec<TraceHop>, Error> {
     let mut result = Vec::new();
     for ttl in 1..=max_hops.get().min(30) as u8 {
@@ -295,6 +349,7 @@ pub(super) fn trace_route(
             Probe::Echo(32),
             gateways.clone(),
         )?;
+        lab.rip_forwarding = rip_forwarding.clone();
         lab.echo_ttl = ttl; // No Echo is sent before initial ARP resolution.
         while lab.step() {}
         let outcome = if let Some(rtt) = lab.rtt {
@@ -381,6 +436,66 @@ mod tests {
             p.set_running_static_routes(router.node, table).unwrap();
         }
         (p, [client, r0, r0_transit, r1, r1_lan, server])
+    }
+
+    #[test]
+    fn rip_exchanges_virtual_frames_and_forwarding_converges_after_a_port_flap() {
+        let (mut project, [client, r0, transit, r1, lan, server]) = lab05a();
+        for (router, passive) in [(r0, r0.port), (r1, lan.port)] {
+            project
+                .set_running_static_routes(router.node, Table::default())
+                .unwrap();
+            project
+                .set_running_rip_config(
+                    router.node,
+                    netlab_topology::rip::Config::new(
+                        vec![Network::new(Ipv4Addr::UNSPECIFIED, 0).unwrap()],
+                        vec![passive],
+                    ),
+                )
+                .unwrap();
+        }
+        let unchanged = project.clone();
+        let mut session = rip::Session::new(&project).unwrap();
+        let destination_network = Network::containing(SERVER, 24).unwrap();
+        let find_route = |session: &rip::Session| {
+            session
+                .routes(r0.node)
+                .find(|(network, _)| *network == destination_network)
+                .map(|(_, route)| route)
+        };
+        assert!(find_route(&session).is_none());
+        assert!(session.echo(client.node, SERVER).unwrap().rtt.is_none());
+        session.advance(Tick(10)).unwrap();
+        assert_eq!(find_route(&session).unwrap().next_hop, TRANSIT_RIGHT);
+        assert!(session.trace().iter().any(|entry| matches!(entry.action,
+            Action::Sent { from, protocol: Protocol::Udp { source, destination }, headers, .. }
+            if source.get() == 520 && destination.get() == 520 && from == transit && headers.addresses() == (TRANSIT_LEFT, rip::GROUP))));
+        assert!(!session.trace().iter().any(|entry| matches!(entry.action,
+            Action::Sent { from, protocol: Protocol::Udp { destination, .. }, .. } if destination.get() == 520 && (from == r0 || from == lan))));
+        assert!(session.echo(client.node, SERVER).unwrap().rtt.is_some());
+        assert!(session.echo(server.node, CLIENT).unwrap().rtt.is_some());
+        let trace = session
+            .trace_route(client.node, SERVER, NonZeroU16::new(4).unwrap())
+            .unwrap();
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].outcome, TraceOutcome::ExpiredAt(LEFT));
+        assert_eq!(trace[1].outcome, TraceOutcome::ExpiredAt(TRANSIT_RIGHT));
+        assert!(matches!(
+            trace[2].outcome,
+            TraceOutcome::Reached {
+                address: SERVER,
+                ..
+            }
+        ));
+        session.set_port(transit, false).unwrap();
+        assert_eq!(find_route(&session).unwrap().metric, rip::UNREACHABLE);
+        assert!(session.echo(client.node, SERVER).unwrap().rtt.is_none());
+        session.advance(Tick(4 * TICKS_PER_SECOND)).unwrap();
+        session.set_port(transit, true).unwrap();
+        session.advance(Tick(7 * TICKS_PER_SECOND)).unwrap();
+        assert!(session.echo(client.node, SERVER).unwrap().rtt.is_some());
+        assert_eq!(project, unchanged);
     }
 
     #[test]

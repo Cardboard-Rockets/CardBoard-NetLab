@@ -12,3 +12,10 @@ configuration, real virtual UDP delivery, periodic/triggered scheduler,
 learned routes driving forwarding, GUI/CLI and the original lab variants.
 The codec deliberately excludes RIP-1, authentication and address families
 other than IPv4; request messages are not implemented yet.
+
+Runtime checkpoint: UDP multicast lives on NetLab's Copper/Ethernet queue
+with TTL 1, passive send suppression, periodic and coalesced triggered
+advertisements, and session-local ICMP forwarding. A two-router regression
+exercises learned delivery in both directions, actual traceroute hops,
+interface withdrawal/recovery and unchanged saved input. Native UI and
+the broader original lab set are still pending.

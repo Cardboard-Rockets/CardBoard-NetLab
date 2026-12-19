@@ -119,6 +119,18 @@ impl Engine {
         self.queue.first_key_value().map(|(id, _)| id.at)
     }
 
+    /// Advance idle virtual time without skipping an event.
+    pub fn advance_idle(&mut self, to: Tick) -> bool {
+        if to < self.state.now || self.next_due().is_some_and(|at| at <= to) {
+            return false;
+        }
+        if to != self.state.now {
+            self.at_tick = 0;
+            self.state.now = to;
+        }
+        true
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.state
     }
