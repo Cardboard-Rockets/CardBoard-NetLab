@@ -1,6 +1,7 @@
 //! Typed offline IPv4 Echo and UDP through simulated copper links and learning switches.
 //! No host I/O. One bounded lab probe per run; deliberately no routing.
 
+pub mod dhcp;
 pub mod serial;
 mod wire;
 
