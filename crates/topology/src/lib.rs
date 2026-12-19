@@ -122,6 +122,7 @@ pub enum Error {
     InvalidCopperSettings,
     InvalidSerialClock,
     InvalidName,
+    InvalidHostname,
     UnknownNode,
     UnknownPort,
     UnknownLink,

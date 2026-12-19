@@ -40,3 +40,20 @@ verified. G1 is still tracked separately. Nothing is merged or published.
   column positions, bounded input, disabled ports, model parity, isolation of
   sessions and identification of unsupported devices. Format/Clippy, offline
   release build and 202 dependency licenses checked. No native terminal yet.
+
+## Second checkpoint — running/startup configuration
+- Added `ip address <address> <mask>`, `no ip address`, `copy running-config
+  startup-config`, `write memory`, `reload`, `show running-config` and
+  `show startup-config`. Addresses go on virtual router copper/Serial ports
+  only; masks must be contiguous. Switch SVI and routed operation remain
+  deferred; setting an address is not proof of forwarding.
+- The configured hostname is now independent of the canvas label. The CLI
+  prompt uses running hostname with label fallback. Both snapshots store
+  hostname/interface IP separately; the CNL extension flag guards older
+  readers. Reload restores current config and returns the invoking session
+  to user mode. No host configuration or process is touched.
+- Programmatic checks: invalid mask reports the exact column without mutation;
+  CLI restores saved hostname, IP and shutdown; CNL reload independently
+  round-trips both snapshots and keeps the topology name unchanged.
+  Full offline workspace gate: 63 tests, Clippy, release build and 202
+  dependency license passes. Nothing is visible in the native terminal yet.

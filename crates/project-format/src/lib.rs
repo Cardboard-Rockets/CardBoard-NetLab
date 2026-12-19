@@ -17,6 +17,7 @@ const SERIAL_CLOCK: &str = "serial-clock";
 const COPPER_PORT: &str = "copper-port";
 const COPPER_WIRING: &str = "copper-wiring";
 const DEVICE_POWER: &str = "device-power";
+const DEVICE_CLI: &str = "device-cli-config";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -81,6 +82,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_copper_settings(), COPPER_PORT),
         (project.has_copper_wiring(), COPPER_WIRING),
         (project.has_power_overrides(), DEVICE_POWER),
+        (project.has_device_cli_configuration(), DEVICE_CLI),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -186,7 +188,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         || manifest.required_features.iter().any(|feature| {
             !matches!(
                 feature.as_str(),
-                HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT | COPPER_WIRING | DEVICE_POWER
+                HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT | COPPER_WIRING | DEVICE_POWER | DEVICE_CLI
             )
         })
     {
@@ -280,6 +282,56 @@ mod tests {
             })
             .unwrap();
         topology
+    }
+
+    #[test]
+    fn router_cli_fields_survive_cnl_and_keep_running_and_startup_separate() {
+        use netlab_topology::HostIpv4;
+        let mut project = Project::from_topology(fixture());
+        let Applied::NodeAdded(router) = project
+            .apply(Command::Add {
+                profile: Profile::Router,
+                name: "Router".into(),
+                position: Position { x: 20, y: 60 },
+            })
+            .unwrap()
+        else {
+            panic!("router missing")
+        };
+        let port = Endpoint {
+            node: router,
+            port: 0,
+        };
+        let console = Endpoint {
+            node: router,
+            port: 4,
+        };
+        let ipv4 = HostIpv4::new("10.2.4.1".parse().unwrap(), 24).unwrap();
+        assert!(
+            project
+                .set_running_interface_ipv4(console, Some(ipv4))
+                .is_err()
+        );
+        project
+            .set_running_interface_ipv4(port, Some(ipv4))
+            .unwrap();
+        project
+            .set_running_hostname(router, Some("Saved".into()))
+            .unwrap();
+        project.copy_running_to_startup(router).unwrap();
+        project
+            .set_running_hostname(router, Some("Live".into()))
+            .unwrap();
+        project.set_running_interface_ipv4(port, None).unwrap();
+        assert_eq!(required_features(&project), vec![DEVICE_CLI]);
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert_eq!(reopened.device_hostname(router, false), Some("Live"));
+        assert_eq!(reopened.interface_ipv4(port, false), None);
+        reopened.restore_startup(router).unwrap();
+        assert_eq!(reopened.device_hostname(router, false), Some("Saved"));
+        assert_eq!(reopened.interface_ipv4(port, false), Some(ipv4));
     }
 
     #[test]

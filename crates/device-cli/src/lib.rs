@@ -1,6 +1,6 @@
 //! An offline command interpreter. It only reads or changes a virtual project.
-use netlab_topology::{Command, Endpoint, Medium, NodeId, Profile, Project};
-use std::fmt::Write as _;
+use netlab_topology::{Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
+use std::{fmt::Write as _, net::Ipv4Addr};
 
 const MAX_LINE: usize = 512;
 const MAX_TOKENS: usize = 12;
@@ -24,6 +24,9 @@ pub enum ErrorKind {
     IncompleteCommand,
     UnexpectedArgument,
     InvalidHostname,
+    InvalidIpv4,
+    InvalidMask,
+    UnsupportedInterface,
     InvalidInterface,
     DeviceNotSupported,
     DeviceUnpowered,
@@ -63,6 +66,12 @@ enum Op {
     Shutdown,
     EnablePort,
     ShowInterfaces,
+    Address,
+    ClearAddress,
+    Save,
+    Reload,
+    ShowRunning,
+    ShowStartup,
     Exit,
     End,
 }
@@ -71,7 +80,7 @@ enum Op {
 struct Spec {
     words: &'static [&'static str],
     op: Op,
-    arg: bool,
+    args: usize,
     modes: u8,
 }
 
@@ -81,63 +90,105 @@ const G: u8 = 0b0100;
 const I: u8 = 0b1000;
 const REGISTRY: &[Spec] = &[
     Spec {
+        words: &["ip", "address"],
+        op: Op::Address,
+        args: 2,
+        modes: I,
+    },
+    Spec {
+        words: &["no", "ip", "address"],
+        op: Op::ClearAddress,
+        args: 0,
+        modes: I,
+    },
+    Spec {
+        words: &["copy", "running-config", "startup-config"],
+        op: Op::Save,
+        args: 0,
+        modes: P,
+    },
+    Spec {
+        words: &["write", "memory"],
+        op: Op::Save,
+        args: 0,
+        modes: P,
+    },
+    Spec {
+        words: &["reload"],
+        op: Op::Reload,
+        args: 0,
+        modes: P,
+    },
+    Spec {
+        words: &["show", "running-config"],
+        op: Op::ShowRunning,
+        args: 0,
+        modes: P,
+    },
+    Spec {
+        words: &["show", "startup-config"],
+        op: Op::ShowStartup,
+        args: 0,
+        modes: P,
+    },
+    Spec {
         words: &["enable"],
         op: Op::Enable,
-        arg: false,
+        args: 0,
         modes: U,
     },
     Spec {
         words: &["disable"],
         op: Op::Disable,
-        arg: false,
+        args: 0,
         modes: P,
     },
     Spec {
         words: &["configure", "terminal"],
         op: Op::Configure,
-        arg: false,
+        args: 0,
         modes: P,
     },
     Spec {
         words: &["interface"],
         op: Op::Interface,
-        arg: true,
+        args: 1,
         modes: G | I,
     },
     Spec {
         words: &["hostname"],
         op: Op::Hostname,
-        arg: true,
+        args: 1,
         modes: G,
     },
     Spec {
         words: &["shutdown"],
         op: Op::Shutdown,
-        arg: false,
+        args: 0,
         modes: I,
     },
     Spec {
         words: &["no", "shutdown"],
         op: Op::EnablePort,
-        arg: false,
+        args: 0,
         modes: I,
     },
     Spec {
         words: &["show", "interfaces"],
         op: Op::ShowInterfaces,
-        arg: false,
+        args: 0,
         modes: U | P,
     },
     Spec {
         words: &["exit"],
         op: Op::Exit,
-        arg: false,
+        args: 0,
         modes: U | P | G | I,
     },
     Spec {
         words: &["end"],
         op: Op::End,
-        arg: false,
+        args: 0,
         modes: G | I,
     },
 ];
@@ -183,9 +234,9 @@ fn tokens(line: &str) -> Result<Vec<Token<'_>>, Error> {
 
 fn parse<'a>(
     mode: Mode,
-    input: &[Token<'a>],
+    input: &'a [Token<'a>],
     end: usize,
-) -> Result<(Op, Option<Token<'a>>), Error> {
+) -> Result<(Op, &'a [Token<'a>]), Error> {
     let mut specs: Vec<_> = REGISTRY
         .iter()
         .filter(|spec| spec.modes & mode.flag() != 0)
@@ -193,7 +244,7 @@ fn parse<'a>(
     let mut depth = 0;
     loop {
         if let Some(spec) = specs.iter().find(|spec| spec.words.len() == depth) {
-            let count = depth + usize::from(spec.arg);
+            let count = depth + spec.args;
             if input.len() < count {
                 return Err(Error::new(ErrorKind::IncompleteCommand, end));
             }
@@ -203,7 +254,7 @@ fn parse<'a>(
                     input[count].column,
                 ));
             }
-            return Ok((spec.op, spec.arg.then(|| input[depth])));
+            return Ok((spec.op, &input[depth..count]));
         }
         let token = input
             .get(depth)
@@ -270,13 +321,45 @@ fn resolve_interface(profile: Profile, input: &str) -> Option<u16> {
     })
 }
 
-fn valid_hostname(value: &str) -> bool {
-    (1..=63).contains(&value.len())
-        && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value.as_bytes()[value.len() - 1].is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+fn parse_address(address: Token<'_>, mask: Token<'_>) -> Result<HostIpv4, Error> {
+    let ipv4 = || Error::new(ErrorKind::InvalidIpv4, address.column);
+    let ip = address.text.parse::<Ipv4Addr>().map_err(|_| ipv4())?;
+    let invalid_mask = || Error::new(ErrorKind::InvalidMask, mask.column);
+    let bits = u32::from(mask.text.parse::<Ipv4Addr>().map_err(|_| invalid_mask())?);
+    let prefix = bits.leading_ones();
+    if bits.count_ones() != prefix {
+        return Err(invalid_mask());
+    }
+    HostIpv4::new(ip, prefix as u8).map_err(|_| ipv4())
+}
+
+fn config_text(project: &Project, device: NodeId, profile: Profile, startup: bool) -> String {
+    let mut output = String::new();
+    if let Some(name) = project.device_hostname(device, startup) {
+        let _ = writeln!(output, "hostname {name}");
+    }
+    for (port, prefix, _, index) in interfaces(profile) {
+        let end = Endpoint { node: device, port };
+        let _ = writeln!(output, "interface {prefix}0/{index}");
+        if let Some(ip) = project.interface_ipv4(end, startup) {
+            let bits = u32::MAX
+                .checked_shl(32 - u32::from(ip.prefix()))
+                .unwrap_or(0);
+            let _ = writeln!(
+                output,
+                " ip address {} {}",
+                ip.address(),
+                Ipv4Addr::from(bits)
+            );
+        }
+        let status = if project.enabled(end, startup) == Some(true) {
+            "no shutdown"
+        } else {
+            "shutdown"
+        };
+        let _ = writeln!(output, " {status}\n exit");
+    }
+    output
 }
 
 impl Session {
@@ -285,7 +368,8 @@ impl Session {
     }
 
     pub fn prompt(&self, project: &Project, device: NodeId) -> Option<String> {
-        let name = &project.node(device)?.name;
+        let node = project.node(device)?;
+        let name = project.device_hostname(device, false).unwrap_or(&node.name);
         let suffix = match self.mode {
             Mode::User => ">",
             Mode::Privileged => "#",
@@ -329,22 +413,48 @@ impl Session {
                 }
             }
             Op::Interface => {
-                let arg = argument.expect("registry requires interface");
+                let arg = argument[0];
                 let port = resolve_interface(profile, arg.text)
                     .ok_or(Error::new(ErrorKind::InvalidInterface, arg.column))?;
                 self.mode = Mode::Interface(port);
             }
             Op::Hostname => {
-                let arg = argument.expect("registry requires hostname");
-                if !valid_hostname(arg.text) {
+                let arg = argument[0];
+                if !Project::valid_device_hostname(arg.text) {
                     return Err(Error::new(ErrorKind::InvalidHostname, arg.column));
                 }
                 project
-                    .apply(Command::Rename {
-                        node: device,
-                        name: arg.text.into(),
-                    })
+                    .set_running_hostname(device, Some(arg.text.into()))
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, arg.column))?;
+            }
+            Op::Address | Op::ClearAddress => {
+                let Mode::Interface(port) = self.mode else {
+                    return Err(Error::new(ErrorKind::UnknownCommand, input[0].column));
+                };
+                let end = Endpoint { node: device, port };
+                if !project.permits_interface_ipv4(end) {
+                    return Err(Error::new(ErrorKind::UnsupportedInterface, input[0].column));
+                }
+                let value = if op == Op::Address {
+                    Some(parse_address(argument[0], argument[1])?)
+                } else {
+                    None
+                };
+                project
+                    .set_running_interface_ipv4(end, value)
+                    .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
+            }
+            Op::Save => project
+                .copy_running_to_startup(device)
+                .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?,
+            Op::Reload => {
+                project
+                    .restore_startup(device)
+                    .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
+                self.mode = Mode::User;
+            }
+            Op::ShowRunning | Op::ShowStartup => {
+                reply.output = config_text(project, device, profile, op == Op::ShowStartup);
             }
             Op::Shutdown | Op::EnablePort => {
                 let Mode::Interface(port) = self.mode else {
@@ -377,7 +487,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netlab_topology::{Applied, Position};
+    use netlab_topology::{Applied, Command, Position};
 
     fn add(project: &mut Project, profile: Profile) -> NodeId {
         let Applied::NodeAdded(id) = project
@@ -463,6 +573,62 @@ mod tests {
         );
         assert_eq!(session.mode(), Mode::Global);
         assert_eq!(project, snapshot);
+    }
+
+    #[test]
+    fn router_address_hostname_and_port_restore_together_from_startup() {
+        let mut project = Project::default();
+        let router = add(&mut project, Profile::Router);
+        let mut session = Session::default();
+        for line in [
+            "enable",
+            "conf t",
+            "hostname Edge-A",
+            "int g0/0",
+            "ip add 10.1.2.3 255.255.255.0",
+            "shutdown",
+            "end",
+            "copy run start",
+        ] {
+            session.execute(&mut project, router, line).unwrap();
+        }
+        let port = Endpoint {
+            node: router,
+            port: 0,
+        };
+        let startup = session.execute(&mut project, router, "show start").unwrap();
+        assert!(startup.output.contains("hostname Edge-A\n"));
+        assert!(
+            startup
+                .output
+                .contains(" ip address 10.1.2.3 255.255.255.0\n shutdown")
+        );
+        for line in ["conf t", "hostname Edge-B", "int g0/0"] {
+            session.execute(&mut project, router, line).unwrap();
+        }
+        let before = project.clone();
+        let error = session
+            .execute(&mut project, router, "ip address 10.2.3.4 255.0.255.0")
+            .unwrap_err();
+        assert_eq!(
+            error,
+            Error {
+                kind: ErrorKind::InvalidMask,
+                column: 21
+            }
+        );
+        assert_eq!(before, project);
+        for line in ["no ip address", "no shutdown", "end", "reload"] {
+            session.execute(&mut project, router, line).unwrap();
+        }
+        assert_eq!(session.mode(), Mode::User);
+        assert_eq!(session.prompt(&project, router).as_deref(), Some("Edge-A>"));
+        assert_eq!(project.node(router).unwrap().name, "Router");
+        assert_eq!(
+            project.interface_ipv4(port, false),
+            project.interface_ipv4(port, true)
+        );
+        assert_eq!(project.enabled(port, false), Some(false));
     }
 
     #[test]

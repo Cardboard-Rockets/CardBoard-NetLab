@@ -110,6 +110,10 @@ pub struct PortConfig {
     disabled_ports: BTreeSet<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_ipv4: Option<HostIpv4>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    interface_ipv4: BTreeMap<u16, HostIpv4>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     serial_clocks: BTreeMap<u16, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -518,6 +522,100 @@ impl Project {
             .any(|config| config.running.host_ipv4.is_some() || config.startup.host_ipv4.is_some())
     }
 
+    fn config_for(&self, node: NodeId, startup: bool) -> Option<&PortConfig> {
+        self.configs.get(&node).map(|config| {
+            if startup {
+                &config.startup
+            } else {
+                &config.running
+            }
+        })
+    }
+
+    fn accepts_hostname(&self, node: NodeId) -> bool {
+        self.node(node)
+            .is_some_and(|node| matches!(node.profile, Profile::Router | Profile::Switch))
+    }
+
+    pub fn valid_device_hostname(value: &str) -> bool {
+        (1..=63).contains(&value.len())
+            && value.as_bytes()[0].is_ascii_alphanumeric()
+            && value.as_bytes()[value.len() - 1].is_ascii_alphanumeric()
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    }
+
+    pub fn device_hostname(&self, node: NodeId, startup: bool) -> Option<&str> {
+        self.config_for(node, startup)?.device_hostname.as_deref()
+    }
+
+    pub fn set_running_hostname(
+        &mut self,
+        node: NodeId,
+        value: Option<String>,
+    ) -> Result<(), Error> {
+        if !self.accepts_hostname(node)
+            || value
+                .as_deref()
+                .is_some_and(|name| !Self::valid_device_hostname(name))
+        {
+            return Err(Error::InvalidHostname);
+        }
+        self.configs
+            .entry(node)
+            .or_default()
+            .running
+            .device_hostname = value;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn permits_interface_ipv4(&self, end: Endpoint) -> bool {
+        self.node(end.node)
+            .is_some_and(|node| node.profile == Profile::Router)
+            && self.configurable(end)
+    }
+
+    pub fn interface_ipv4(&self, end: Endpoint, startup: bool) -> Option<HostIpv4> {
+        self.config_for(end.node, startup)?
+            .interface_ipv4
+            .get(&end.port)
+            .copied()
+    }
+
+    pub fn set_running_interface_ipv4(
+        &mut self,
+        end: Endpoint,
+        value: Option<HostIpv4>,
+    ) -> Result<(), Error> {
+        if !self.permits_interface_ipv4(end) {
+            return Err(Error::InvalidIpv4);
+        }
+        let addresses = &mut self
+            .configs
+            .entry(end.node)
+            .or_default()
+            .running
+            .interface_ipv4;
+        if let Some(ip) = value {
+            HostIpv4::new(ip.address(), ip.prefix())?;
+            addresses.insert(end.port, ip);
+        } else {
+            addresses.remove(&end.port);
+        }
+        self.prune(end.node);
+        Ok(())
+    }
+
+    pub fn has_device_cli_configuration(&self) -> bool {
+        self.configs.values().any(|config| {
+            [&config.running, &config.startup]
+                .into_iter()
+                .any(|ports| ports.device_hostname.is_some() || !ports.interface_ipv4.is_empty())
+        })
+    }
+
     pub fn copy_running_to_startup(&mut self, node: NodeId) -> Result<(), Error> {
         if self.node(node).is_none() {
             return Err(Error::UnknownNode);
@@ -596,6 +694,14 @@ impl Project {
                             || !settings.valid()
                             || *settings == CopperSettings::default()
                     })
+                || [&config.running, &config.startup].into_iter().any(|ports| {
+                    ports.device_hostname.as_deref().is_some_and(|name| {
+                        !self.accepts_hostname(node) || !Self::valid_device_hostname(name)
+                    }) || ports.interface_ipv4.iter().any(|(&port, ip)| {
+                        !self.permits_interface_ipv4(Endpoint { node, port })
+                            || HostIpv4::new(ip.address(), ip.prefix()).is_err()
+                    })
+                })
                 || self.configs.insert(node, config).is_some()
             {
                 return Err(Error::InvalidSnapshot);
