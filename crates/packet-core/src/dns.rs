@@ -1,68 +1,19 @@
 //! Offline, single-question IN/A exchange. No recursive resolver or host I/O.
 //! Selected uncompressed wire fields: https://www.rfc-editor.org/rfc/rfc1035.html#section-4.1
 use crate::{Error as NetworkError, Host, UdpBinding, UdpReport, UdpSend, run_udp};
-use netlab_topology::Project;
-use std::{collections::BTreeMap, net::Ipv4Addr, num::NonZeroU16};
+pub use netlab_topology::{DnsName as Name, DnsRecord as Record, DnsZone as Zone};
+use netlab_topology::{Profile, Project};
+use std::{net::Ipv4Addr, num::NonZeroU16};
 
 const PORT: NonZeroU16 = NonZeroU16::new(53).unwrap();
 const TYPE_CLASS: [u8; 4] = [0, 1, 0, 1];
-const MAX_RECORDS: usize = 256;
 
-/// ASCII hostname in canonical lower-case form without the root dot.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct Name(String);
-
-impl Name {
-    pub fn parse(name: &str) -> Option<Self> {
-        let name = name.strip_suffix('.').unwrap_or(name);
-        (name.len() <= 253
-            && name.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            }))
-        .then(|| Self(name.to_ascii_lowercase()))
+fn write_name(name: &Name, out: &mut Vec<u8>) {
+    for label in name.as_str().split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
     }
-
-    fn wire(&self, out: &mut Vec<u8>) {
-        for label in self.0.split('.') {
-            out.push(label.len() as u8);
-            out.extend_from_slice(label.as_bytes());
-        }
-        out.push(0);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Record {
-    pub address: Ipv4Addr,
-    pub ttl: u32,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Zone(BTreeMap<Name, Record>);
-
-impl Zone {
-    /// Upsert a record. A full table may still update an existing name.
-    pub fn put(&mut self, name: Name, record: Record) -> bool {
-        if record.address.is_unspecified()
-            || record.address.is_multicast()
-            || record.address.is_broadcast()
-            || (self.0.len() >= MAX_RECORDS && !self.0.contains_key(&name))
-        {
-            return false;
-        }
-        self.0.insert(name, record);
-        true
-    }
-
-    pub fn remove(&mut self, name: &Name) -> Option<Record> {
-        self.0.remove(name)
-    }
+    out.push(0);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,10 +51,10 @@ fn message(id: u16, flags: u16, question: &Name, record: Option<Record>) -> Vec<
     for word in [id, flags, 1, u16::from(record.is_some()), 0, 0] {
         out.extend_from_slice(&word.to_be_bytes());
     }
-    question.wire(&mut out);
+    write_name(question, &mut out);
     out.extend(TYPE_CLASS);
     if let Some(record) = record {
-        question.wire(&mut out);
+        write_name(question, &mut out);
         out.extend(TYPE_CLASS);
         out.extend(record.ttl.to_be_bytes());
         out.extend([0, 4]);
@@ -137,6 +88,32 @@ fn read_reply(data: &[u8], id: u16, name: &Name) -> Option<Outcome> {
         address: Ipv4Addr::from(<[u8; 4]>::try_from(&data[ttl_offset + 6..]).ok()?),
         ttl: u32::from_be_bytes(data[ttl_offset..ttl_offset + 4].try_into().ok()?),
     }))
+}
+
+/// Use only the DNS zone configured on the requested virtual Server.
+pub(crate) fn query_project(
+    project: &Project,
+    hosts: &[Host],
+    client: UdpBinding,
+    destination: Ipv4Addr,
+    name: &Name,
+    id: u16,
+) -> Result<Report, Error> {
+    let server = hosts
+        .iter()
+        .find(|h| {
+            h.address == destination
+                && project
+                    .node(h.port.node)
+                    .is_some_and(|node| node.profile == Profile::Server)
+        })
+        .copied()
+        .ok_or(Error::UnknownDnsServer)?;
+    let zone = project
+        .dns_config(server.port.node, false)
+        .filter(|config| config.enabled)
+        .map(|config| &config.zone);
+    query(project, hosts, client, server, zone, name, id)
 }
 
 /// Query the chosen virtual server. Each leg runs the normal UDP probe;
@@ -194,7 +171,7 @@ pub fn query(
     {
         return Err(Error::InvalidMessage);
     }
-    let record = zone.0.get(name).copied();
+    let record = zone.get(name);
     let body = message(
         id,
         if record.is_some() { 0x8400 } else { 0x8403 },

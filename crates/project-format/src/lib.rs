@@ -19,6 +19,7 @@ const COPPER_WIRING: &str = "copper-wiring";
 const DEVICE_POWER: &str = "device-power";
 const DEVICE_CLI: &str = "device-cli-config";
 const DHCP_SETTINGS: &str = "dhcp-settings";
+const DNS_SETTINGS: &str = "dns-settings";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -85,6 +86,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_power_overrides(), DEVICE_POWER),
         (project.has_device_cli_configuration(), DEVICE_CLI),
         (project.has_dhcp_settings(), DHCP_SETTINGS),
+        (project.has_dns_settings(), DNS_SETTINGS),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -197,6 +199,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | DEVICE_POWER
                     | DEVICE_CLI
                     | DHCP_SETTINGS
+                    | DNS_SETTINGS
             )
         })
     {
@@ -539,6 +542,99 @@ mod tests {
             .set_running_host_ipv4(client, Some(manual))
             .unwrap();
         assert!(!restored.dhcp_client(client, false));
+    }
+
+    #[test]
+    fn dns_preserves_disabled_records_and_independent_startup_config() {
+        use netlab_topology::{DnsConfig, DnsName, DnsRecord};
+        let mut project = Project::from_topology(fixture());
+        let client = project
+            .nodes()
+            .find(|(_, n)| n.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        assert!(
+            project
+                .set_running_dns_config(client, Some(DnsConfig::default()))
+                .is_err()
+        );
+        let Applied::NodeAdded(server) = project
+            .apply(Command::Add {
+                profile: Profile::Server,
+                name: "Server".into(),
+                position: Position { x: 30, y: 30 },
+            })
+            .unwrap()
+        else {
+            panic!("server missing")
+        };
+        let mut config = DnsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let name = DnsName::parse("Lab.EXAMPLE.").unwrap();
+        assert!(config.zone.put(
+            name.clone(),
+            DnsRecord {
+                address: "192.0.2.42".parse().unwrap(),
+                ttl: 60
+            }
+        ));
+        project
+            .set_running_dns_config(server, Some(config.clone()))
+            .unwrap();
+        project.copy_running_to_startup(server).unwrap();
+        config.enabled = false;
+        project
+            .set_running_dns_config(server, Some(config.clone()))
+            .unwrap();
+        assert_eq!(required_features(&project), vec![DNS_SETTINGS]);
+        let encoded = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut restored = read_from(encoded).unwrap().project;
+        assert_eq!(restored, project);
+        assert_eq!(restored.dns_config(server, false), Some(&config));
+        assert!(restored.dns_config(server, true).unwrap().enabled);
+        restored.restore_startup(server).unwrap();
+        assert!(restored.dns_config(server, false).unwrap().enabled);
+        assert!(
+            restored
+                .dns_config(server, false)
+                .unwrap()
+                .zone
+                .get(&name)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn dns_rejects_wrong_profiles_and_malformed_or_unbounded_zones() {
+        let project = Project::from_topology(fixture());
+        let wrong_profile = r#"[[1,{"running":{"disabled_ports":[],"dns":{"enabled":true,"zone":[]}},"startup":{"disabled_ports":[]}}]]"#;
+        let snapshot =
+            serde_json::from_str::<netlab_topology::ConfigurationSnapshot>(wrong_profile).unwrap();
+        assert!(project.with_configuration(snapshot).is_err());
+        let entry =
+            |name: &str, address: &str| serde_json::json!([name, {"address": address, "ttl":10}]);
+        let check = |zone: serde_json::Value| {
+            serde_json::from_value::<netlab_topology::DnsConfig>(
+                serde_json::json!({"enabled":true,"zone":zone}),
+            )
+        };
+        assert!(check(serde_json::json!([entry("a.test", "127.0.0.1")])).is_err());
+        assert!(check(serde_json::json!([entry("bad..test", "192.0.2.1")])).is_err());
+        assert!(
+            check(serde_json::json!([
+                entry("A.test.", "192.0.2.1"),
+                entry("a.TEST", "192.0.2.2")
+            ]))
+            .is_err()
+        );
+        let mut records: Vec<_> = (0..256)
+            .map(|i| entry(&format!("host-{i}.example"), "192.0.2.1"))
+            .collect();
+        assert!(check(serde_json::json!(records)).is_ok());
+        records.push(entry("extra.example", "192.0.2.1"));
+        assert!(check(serde_json::json!(records)).is_err());
     }
 
     #[test]

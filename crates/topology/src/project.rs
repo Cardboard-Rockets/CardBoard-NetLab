@@ -1,5 +1,6 @@
 use crate::{
-    Applied, Command, CopperWiring, DhcpPool, Endpoint, Error, Medium, NodeId, Profile, Topology,
+    Applied, Command, CopperWiring, DhcpPool, DnsConfig, Endpoint, Error, Medium, NodeId, Profile,
+    Topology,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -116,6 +117,8 @@ pub struct PortConfig {
     dhcp_client: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dhcp_pools: BTreeMap<u16, DhcpPool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns: Option<DnsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -586,6 +589,34 @@ impl Project {
         })
     }
 
+    fn permits_dns_service(&self, node: NodeId) -> bool {
+        self.node(node)
+            .is_some_and(|device| device.profile == Profile::Server)
+    }
+
+    pub fn dns_config(&self, node: NodeId, startup: bool) -> Option<&DnsConfig> {
+        self.config_for(node, startup)?.dns.as_ref()
+    }
+
+    pub fn set_running_dns_config(
+        &mut self,
+        node: NodeId,
+        config: Option<DnsConfig>,
+    ) -> Result<(), Error> {
+        if !self.permits_dns_service(node) {
+            return Err(Error::InvalidDnsEndpoint);
+        }
+        self.configs.entry(node).or_default().running.dns = config;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_dns_settings(&self) -> bool {
+        self.configs
+            .values()
+            .any(|config| config.running.dns.is_some() || config.startup.dns.is_some())
+    }
+
     pub fn has_host_ipv4(&self) -> bool {
         self.configs
             .values()
@@ -764,6 +795,8 @@ impl Project {
                             || !settings.valid()
                             || *settings == CopperSettings::default()
                     })
+                || ((config.running.dns.is_some() || config.startup.dns.is_some())
+                    && !self.permits_dns_service(node))
                 || [&config.running, &config.startup].into_iter().any(|ports| {
                     (ports.dhcp_client
                         && (!self.permits_dhcp_client(node) || ports.host_ipv4.is_some()))

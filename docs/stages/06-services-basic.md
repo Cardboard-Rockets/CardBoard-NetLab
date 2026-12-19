@@ -129,3 +129,13 @@ The integration test covers A, disabled service timeout, no DNS option
 and refusal after expiry. This is core wiring; persisted server records,
 PC resolver controls and HTTP are not yet part of the app.
 Full local gate: 92 tests, Clippy, release build and 202 dependency licenses.
+
+## Checkpoint: persisted virtual DNS service
+
+Only a virtual Server owns DNS configuration. The enabled state and up
+to 256 canonical, distinct A records are saved; disabling DNS preserves
+records. Running/startup copies are independent. CNL uses the new
+`dns-settings` required feature, rejects invalid/wrong-profile settings,
+and preserves legacy projects without DNS. The DHCP client now resolves
+against the actual stored server zone, not a zone passed by the caller.
+Full local gate: 94 tests, Clippy, release build and 202 dependency licenses.

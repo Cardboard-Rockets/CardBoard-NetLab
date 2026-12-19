@@ -806,34 +806,19 @@ impl<'a> DhcpSession<'a> {
     }
 
     /// Use the DNS server actually delivered to this client in its ACK.
-    /// The zone must be attached to a virtual server; none means UDP/53 is off.
     pub fn resolve(
         &self,
         client: UdpBinding,
-        zone: Option<&dns::Zone>,
         name: &dns::Name,
         id: u16,
     ) -> Result<dns::Report, dns::Error> {
         let address = self.address(client.host).ok_or(dns::Error::NoLease)?;
         let destination = address.dns.ok_or(dns::Error::NoDnsOption)?;
-        let hosts = self.leased_hosts();
-        let server = hosts
-            .iter()
-            .find(|h| {
-                h.address == destination
-                    && self
-                        .project
-                        .node(h.port.node)
-                        .is_some_and(|node| node.profile == Profile::Server)
-            })
-            .copied()
-            .ok_or(dns::Error::UnknownDnsServer)?;
-        dns::query(
+        dns::query_project(
             self.project.as_ref(),
-            &hosts,
+            &self.leased_hosts(),
             client,
-            server,
-            zone,
+            destination,
             name,
             id,
         )
@@ -2009,7 +1994,6 @@ mod tests {
             &[],
         )
         .unwrap();
-        let mut session = DhcpSession::new(&project, receiver, pool).unwrap();
         let name = dns::Name::parse("lab.example").unwrap();
         let record = dns::Record {
             address: server,
@@ -2017,31 +2001,47 @@ mod tests {
         };
         let mut zone = dns::Zone::default();
         assert!(zone.put(name.clone(), record));
+        project
+            .set_running_dns_config(
+                receiver.node,
+                Some(netlab_topology::DnsConfig {
+                    enabled: false,
+                    zone: zone.clone(),
+                }),
+            )
+            .unwrap();
+        let mut off = DhcpSession::new(&project, receiver, pool.clone()).unwrap();
+        off.acquire(first, 1).unwrap().address.unwrap();
         assert_eq!(
-            session.resolve(client, Some(&zone), &name, 1),
-            Err(dns::Error::NoLease)
-        );
-        let ack = session.acquire(first, 1).unwrap().address.unwrap();
-        assert_eq!(ack.dns, Some(server));
-        let reply = session.resolve(client, Some(&zone), &name, 2).unwrap();
-        assert_eq!(reply.outcome, dns::Outcome::Address(record));
-        assert_eq!(reply.query.received.unwrap().from.0, ack.lease.address);
-        assert_eq!(
-            session.resolve(client, None, &name, 3).unwrap().outcome,
+            off.resolve(client, &name, 2).unwrap().outcome,
             dns::Outcome::Timeout
         );
+
+        project
+            .set_running_dns_config(
+                receiver.node,
+                Some(netlab_topology::DnsConfig {
+                    enabled: true,
+                    zone,
+                }),
+            )
+            .unwrap();
+        let mut session = DhcpSession::new(&project, receiver, pool).unwrap();
+        assert_eq!(session.resolve(client, &name, 1), Err(dns::Error::NoLease));
+        let ack = session.acquire(first, 1).unwrap().address.unwrap();
+        assert_eq!(ack.dns, Some(server));
+        let reply = session.resolve(client, &name, 2).unwrap();
+        assert_eq!(reply.outcome, dns::Outcome::Address(record));
+        assert_eq!(reply.query.received.unwrap().from.0, ack.lease.address);
         session.advance(ack.lease.expires).unwrap();
-        assert_eq!(
-            session.resolve(client, Some(&zone), &name, 4),
-            Err(dns::Error::NoLease)
-        );
+        assert_eq!(session.resolve(client, &name, 4), Err(dns::Error::NoLease));
 
         let pool =
             dhcp::Pool::new(Ipv4Addr::new(192, 168, 10, 10), 24, 2, None, None, &[]).unwrap();
         let mut session = DhcpSession::new(&project, receiver, pool).unwrap();
         session.acquire(first, 1).unwrap().address.unwrap();
         assert_eq!(
-            session.resolve(client, Some(&zone), &name, 1),
+            session.resolve(client, &name, 1),
             Err(dns::Error::NoDnsOption)
         );
     }

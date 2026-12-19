@@ -1,7 +1,9 @@
 //! Offline topology commands. IDs are stable and independent from display names.
 mod dhcp;
+mod dns;
 mod project;
 pub use dhcp::{Pool as DhcpPool, PoolError as DhcpPoolError};
+pub use dns::{Config as DnsConfig, Name as DnsName, Record as DnsRecord, Zone as DnsZone};
 pub use project::{
     COPPER_SPEEDS, ConfigurationSnapshot, CopperSettings, Duplex, HostIpv4, LinkState, Project,
     SERIAL_CLOCK_RATES, SerialRole, SerialStatus,
@@ -122,6 +124,7 @@ pub enum Error {
     IdExhausted,
     InvalidIpv4,
     InvalidDhcpEndpoint,
+    InvalidDnsEndpoint,
     InvalidCopperSettings,
     InvalidSerialClock,
     InvalidName,
