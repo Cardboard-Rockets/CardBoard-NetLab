@@ -49,6 +49,13 @@ and Tab for completion. **Text configuration** copies running/startup settings
 or previews a pasted config before updating the running device. Only the
 supported text fields are replaced; save to startup separately.
 
+On a PC, IP Configuration changes the same IPv4 settings as the inspector.
+Command Prompt supports local IPv4 ping and shows the most recently learned
+neighbor with `arp -a`. To manage a router or switch from the PC, join their
+Console ports and open the PC's Console tab. It uses a separate terminal session
+from the device window. The virtual link and both device configurations survive
+saving and reopening a project; terminal history does not.
+
 To use the same interpreter without the editor, pass commands over stdin:
 
 ```sh

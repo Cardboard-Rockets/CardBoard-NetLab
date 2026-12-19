@@ -1,4 +1,4 @@
-# Stage 05 — Virtual CLI and PC Desktop (in progress)
+# Stage 05 — Virtual CLI and PC Desktop (local scope verified)
 
 Base: stage/04-packet-core at b2e2a00. The local-subnet packet dependency is
 verified. G1 is still tracked separately. Nothing is merged or published.
@@ -109,3 +109,23 @@ verified. G1 is still tracked separately. Nothing is merged or published.
   Console-cable access and native two-window/CNL round-trip remain pending.
   DHCP, DNS and routed traceroute remain deferred to their protocol stages.
 - Offline full gate: 70 tests, Clippy, release build, 202 dependency licenses.
+
+## Sixth checkpoint — console cable and native CNL round-trip
+- PC Console attaches to a powered virtual router or switch via an operational
+  console cable only. It has independent modes and history from the device
+  terminal; both apply the same configuration to the target device. Unlinking,
+  powering off, or replacing the link invalidates the session. Opening a
+  different project clears PC and device sessions.
+- Native macOS QA: opened Router 01 and PC 02 windows, changed the router from
+  its PC Console, and saw the router's own separate user-mode prompt with the
+  updated hostname. Saved the project to CNL; removing the cable disabled the
+  PC console. Reopening the saved file brought back the cable and running
+  hostname with a fresh session. Virtual reload then restored the different
+  startup hostname. The check used an isolated QA app, not Cisco or a user file.
+- Local gate: 71 tests passed, including wrong medium, power, cable removal and
+  independent mode; Clippy, release build and 202 dependency licenses passed.
+  TEST-CLI-01..04 and TEST-UI-04 checked for the local CLI/PC scope. Clipboard
+  preview/apply and headless stdin cover text config; native config-file import
+  was not tested. VLAN, DHCP, routing, SSH/Telnet, and a persistent ARP table
+  are not part of this acceptance. G1 tracking, cross-platform QA and the final
+  native full-project pass remain separate. No push or merge into main.

@@ -1,6 +1,6 @@
 use crate::{
-    ConfigDraft, Endpoint, Locale, NodeId, Profile, Text, Workspace, egui, format_ipv4,
-    link_state_label, parse_ipv4,
+    ConfigDraft, DeviceTerminal, Endpoint, LinkId, Locale, Medium, NodeId, Profile, Text,
+    Workspace, egui, format_ipv4, link_state_label, parse_ipv4,
 };
 use netlab_packet_core::Action;
 use std::{collections::VecDeque, net::Ipv4Addr};
@@ -10,11 +10,73 @@ const HISTORY: usize = 80;
 
 #[derive(Default)]
 pub(crate) struct ComputerDesktop {
-    prompt: bool,
+    tab: Tab,
+    console: Option<ConsoleSession>,
+    console_revision: u64,
     ipv4: ConfigDraft,
     input: String,
     history: VecDeque<String>,
     last_probe: Option<ProbeSnapshot>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Ip,
+    Prompt,
+    Console,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConsoleLink {
+    cable: LinkId,
+    target: NodeId,
+}
+
+struct ConsoleSession {
+    link: ConsoleLink,
+    terminal: DeviceTerminal,
+}
+
+fn console_link(workspace: &Workspace, pc: NodeId) -> Option<ConsoleLink> {
+    let project = &workspace.topology;
+    if project.node(pc)?.profile != Profile::Computer || project.powered(pc) != Some(true) {
+        return None;
+    }
+    let (port, _) = Profile::Computer
+        .ports()
+        .iter()
+        .enumerate()
+        .find(|(_, medium)| **medium == Medium::Console)?;
+    let local = Endpoint {
+        node: pc,
+        port: port as u16,
+    };
+    for (id, link) in project.links() {
+        if link.medium != Medium::Console {
+            continue;
+        }
+        let [a, b] = link.ends;
+        let peer = if a == local {
+            b
+        } else if b == local {
+            a
+        } else {
+            continue;
+        };
+        let node = project.node(peer.node)?;
+        if !matches!(node.profile, Profile::Router | Profile::Switch)
+            || node.profile.ports().get(peer.port as usize) != Some(&Medium::Console)
+            || project.connected_state(link, local) != Some(netlab_topology::LinkState::Up)
+        {
+            return None;
+        }
+        return Some(ConsoleLink {
+            cable: id,
+            target: peer.node,
+        });
+    }
+    None
 }
 
 struct ProbeSnapshot {
@@ -75,6 +137,59 @@ fn set_ip(workspace: &mut Workspace, id: NodeId, input: &str) -> Result<(), ()> 
 }
 
 impl ComputerDesktop {
+    pub(crate) fn sync_console(&mut self, workspace: &Workspace, pc: NodeId) {
+        if self.console_revision == workspace.revision {
+            return;
+        }
+        self.console_revision = workspace.revision;
+        if let Some(session) = &self.console
+            && Some(session.link) != console_link(workspace, pc)
+        {
+            self.console = None;
+        }
+    }
+
+    fn console_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        workspace: &mut Workspace,
+        id: NodeId,
+        locale: Locale,
+    ) {
+        let Some(link) = console_link(workspace, id) else {
+            self.console = None;
+            ui.label(word(locale,
+                "No console connection. Connect this PC to a powered router or switch with a console cable.",
+                "Нет консольного соединения. Подключите ПК консольным кабелем к включённому роутеру или коммутатору.",
+            ));
+            return;
+        };
+        if !self
+            .console
+            .as_ref()
+            .is_some_and(|session| session.link == link)
+        {
+            self.console = Some(ConsoleSession {
+                link,
+                terminal: DeviceTerminal::default(),
+            });
+        }
+        self.console_revision = workspace.revision;
+        if let Some(session) = &mut self.console {
+            let name = workspace
+                .topology
+                .node(link.target)
+                .map_or("", |node| &node.name);
+            ui.label(format!(
+                "{}: {name}",
+                word(locale, "Console cable", "Консольный кабель")
+            ));
+            session
+                .terminal
+                .prompt_ui(ui, workspace, link.target, locale);
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -86,19 +201,24 @@ impl ComputerDesktop {
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
-                &mut self.prompt,
-                false,
+                &mut self.tab,
+                Tab::Ip,
                 tr("IP Configuration", "Настройка IP"),
             );
             ui.selectable_value(
-                &mut self.prompt,
-                true,
+                &mut self.tab,
+                Tab::Prompt,
                 tr("Command Prompt", "Командная строка"),
             );
+            ui.selectable_value(&mut self.tab, Tab::Console, tr("Console", "Консоль"));
             close = ui.button(locale.get(Text::Close)).clicked();
         });
         ui.separator();
-        if !self.prompt {
+        if self.tab == Tab::Console {
+            self.console_ui(ui, workspace, id, locale);
+            return close;
+        }
+        if self.tab == Tab::Ip {
             show_ip_config(ui, workspace, id, &mut self.ipv4, locale);
             if let Some(state) = workspace
                 .topology
@@ -290,6 +410,70 @@ impl ComputerDesktop {
 mod tests {
     use super::*;
     use netlab_topology::{Command, Medium};
+
+    #[test]
+    fn console_requires_cable_and_power_and_owns_its_session() {
+        let mut workspace = Workspace::new();
+        assert!(workspace.add(crate::Kind::Pc));
+        let pc = workspace.selected.unwrap();
+        assert!(workspace.add(crate::Kind::Router));
+        let router = workspace.selected.unwrap();
+        assert!(workspace.change(Command::Connect {
+            a: Endpoint { node: pc, port: 0 },
+            b: Endpoint {
+                node: router,
+                port: 0
+            },
+            cable: Some(Medium::Copper),
+        }));
+        assert_eq!(console_link(&workspace, pc), None);
+        let connect = || Command::Connect {
+            a: Endpoint { node: pc, port: 1 },
+            b: Endpoint {
+                node: router,
+                port: 4,
+            },
+            cable: Some(Medium::Console),
+        };
+        assert!(workspace.change(connect()));
+        let link = console_link(&workspace, pc).unwrap();
+        assert_eq!(link.target, router);
+        assert!(console_link(&workspace, router).is_none());
+        let direct = DeviceTerminal::default();
+        let mut computer = ComputerDesktop {
+            console: Some(ConsoleSession {
+                link,
+                terminal: DeviceTerminal::default(),
+            }),
+            console_revision: workspace.revision,
+            ..ComputerDesktop::default()
+        };
+        let term = &mut computer.console.as_mut().unwrap().terminal;
+        for line in ["enable", "configure terminal", "hostname Console-R"] {
+            term.input = line.into();
+            term.execute(&mut workspace, router, Locale::En);
+        }
+        computer.sync_console(&workspace, pc);
+        assert!(computer.console.is_some());
+        assert_eq!(direct.session.mode(), netlab_device_cli::Mode::User);
+        assert_eq!(
+            workspace.topology.device_hostname(router, false),
+            Some("Console-R")
+        );
+
+        let previous = workspace.topology.clone();
+        workspace.topology.set_power(router, false).unwrap();
+        workspace.record_if_changed(previous);
+        computer.sync_console(&workspace, pc);
+        assert!(computer.console.is_none());
+        assert_eq!(console_link(&workspace, pc), None);
+        assert!(workspace.history(false));
+        assert_eq!(console_link(&workspace, pc), Some(link));
+        assert!(workspace.change(Command::Disconnect(link.cable)));
+        assert_eq!(console_link(&workspace, pc), None);
+        assert!(workspace.change(connect()));
+        assert_ne!(console_link(&workspace, pc), Some(link));
+    }
 
     #[test]
     fn pc_commands_use_real_virtual_echo_and_invalidate_arp_after_edit() {

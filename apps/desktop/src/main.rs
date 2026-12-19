@@ -883,6 +883,74 @@ impl DeviceTerminal {
         self.transcript.push_back(line.chars().take(LINE).collect());
     }
 
+    fn prompt_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        workspace: &mut Workspace,
+        id: NodeId,
+        locale: Locale,
+    ) {
+        ui.weak(locale.get(Text::TerminalOffline));
+        ui.weak(locale.get(Text::TerminalHints));
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt(("terminal-log", id.get()))
+            .stick_to_bottom(true)
+            .max_height((ui.available_height() - 70.0).max(85.0))
+            .show(ui, |ui| {
+                for line in &self.transcript {
+                    ui.monospace(line);
+                }
+            });
+        ui.separator();
+        ui.horizontal(|ui| {
+            let prompt = self
+                .session
+                .prompt(&workspace.topology, id)
+                .unwrap_or_default();
+            ui.monospace(prompt);
+            let field_id = ui.make_persistent_id(("terminal-input", id.get()));
+            let mut tab_handled = false;
+            if ui.memory(|mem| mem.has_focus(field_id))
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab))
+            {
+                tab_handled = true;
+                if let Some(line) = self.session.complete(&workspace.topology, id, &self.input) {
+                    self.input = line;
+                } else {
+                    self.suggest(workspace, id, locale);
+                }
+            }
+            let mut field = egui::TextEdit::singleline(&mut self.input)
+                .id(field_id)
+                .font(egui::TextStyle::Monospace)
+                .hint_text(locale.get(Text::TerminalInput))
+                .desired_width(220.0)
+                .char_limit(513)
+                .show(ui);
+            let hint = field.response.changed() && self.input.ends_with('?');
+            if hint {
+                self.input.pop();
+                self.suggest(workspace, id, locale);
+            }
+            if tab_handled || hint {
+                field.response.request_focus();
+                let end = egui::text::CCursor::new(self.input.chars().count());
+                field
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                field.state.store(ui.ctx(), field_id);
+            }
+            let enter =
+                field.response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            if ui.button(locale.get(Text::TerminalRun)).clicked() || (enter && !hint) {
+                self.execute(workspace, id, locale);
+                field.response.request_focus();
+            }
+        });
+    }
+
     fn configuration_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -1114,6 +1182,7 @@ struct Desktop {
     inspector_left: bool,
     inspector_visible: bool,
     device_windows: std::collections::BTreeSet<NodeId>,
+    focus_device_window: Option<NodeId>,
     terminals: BTreeMap<NodeId, DeviceTerminal>,
     computers: BTreeMap<NodeId, pc::ComputerDesktop>,
     hostname_drafts: BTreeMap<NodeId, ConfigDraft>,
@@ -1157,6 +1226,7 @@ impl Desktop {
             inspector_left: false,
             inspector_visible: true,
             device_windows: Default::default(),
+            focus_device_window: None,
             terminals: Default::default(),
             computers: Default::default(),
             hostname_drafts: Default::default(),
@@ -1742,6 +1812,7 @@ impl Desktop {
                         ui.add_space(6.0);
                         if ui.button(tr(Text::Separate)).clicked() {
                             self.device_windows.insert(id);
+                            self.focus_device_window = Some(id);
                         }
                         if ui.button(tr(Text::RenameDevice)).clicked() {
                             self.rename = Some((id, node_name));
@@ -2126,6 +2197,7 @@ impl Desktop {
         self.path = path;
         self.migrated_source = migrated_source;
         self.device_windows.clear();
+        self.focus_device_window = None;
         self.terminals.clear();
         self.computers.clear();
         self.hostname_drafts.clear();
@@ -2461,6 +2533,7 @@ impl Desktop {
                                 }
                                 if tile.double_clicked() {
                                     self.device_windows.insert(id);
+                                    self.focus_device_window = Some(id);
                                 }
                                 let focused = self.workspace.selected == Some(id);
                                 painter.rect(
@@ -2952,9 +3025,15 @@ impl eframe::App for Desktop {
             .retain(|end, _| self.workspace.topology.node(end.node).is_some());
         let workspace = &mut self.workspace;
         let terminals = &mut self.terminals;
-        self.computers
-            .retain(|id, _| workspace.topology.node(*id).is_some());
+        self.computers.retain(|&id, computer| {
+            if workspace.topology.node(id).is_none() {
+                return false;
+            }
+            computer.sync_console(workspace, id);
+            true
+        });
         let computers = &mut self.computers;
+        let focus = self.focus_device_window.take();
         self.device_windows.retain(|&id| {
             let Some(node) = workspace.topology.node(id) else {
                 return false;
@@ -2973,6 +3052,9 @@ impl eframe::App for Desktop {
                     }),
                 |dialog, class| {
                     let mut close = dialog.input(|i| i.viewport().close_requested());
+                    if focus == Some(id) && !close && class != egui::ViewportClass::Embedded {
+                        dialog.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     let mut content = |ui: &mut egui::Ui| {
                         ui.heading(&name);
                         ui.label(format!("{} #{}", locale.get(Text::Device), id.get()));
@@ -3003,75 +3085,7 @@ impl eframe::App for Desktop {
                                 terminal.configuration_ui(ui, workspace, id, locale);
                                 return;
                             }
-                            ui.weak(locale.get(Text::TerminalOffline));
-                            ui.weak(locale.get(Text::TerminalHints));
-                            ui.separator();
-                            egui::ScrollArea::vertical()
-                                .id_salt(("terminal-log", id.get()))
-                                .stick_to_bottom(true)
-                                .max_height((ui.available_height() - 70.0).max(85.0))
-                                .show(ui, |ui| {
-                                    for line in &terminal.transcript {
-                                        ui.monospace(line);
-                                    }
-                                });
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                let prompt = terminal
-                                    .session
-                                    .prompt(&workspace.topology, id)
-                                    .unwrap_or_default();
-                                ui.monospace(prompt);
-                                let field_id = ui.make_persistent_id(("terminal-input", id.get()));
-                                let mut tab_handled = false;
-                                if ui.memory(|mem| mem.has_focus(field_id))
-                                    && ui.input_mut(|input| {
-                                        input.consume_key(egui::Modifiers::NONE, Key::Tab)
-                                    })
-                                {
-                                    tab_handled = true;
-                                    if let Some(line) = terminal.session.complete(
-                                        &workspace.topology,
-                                        id,
-                                        &terminal.input,
-                                    ) {
-                                        terminal.input = line;
-                                    } else {
-                                        terminal.suggest(workspace, id, locale);
-                                    }
-                                }
-                                let mut field = egui::TextEdit::singleline(&mut terminal.input)
-                                    .id(field_id)
-                                    .font(egui::TextStyle::Monospace)
-                                    .hint_text(locale.get(Text::TerminalInput))
-                                    .desired_width(220.0)
-                                    .char_limit(513)
-                                    .show(ui);
-                                let hint =
-                                    field.response.changed() && terminal.input.ends_with('?');
-                                if hint {
-                                    terminal.input.pop();
-                                    terminal.suggest(workspace, id, locale);
-                                }
-                                if tab_handled || hint {
-                                    field.response.request_focus();
-                                    let end =
-                                        egui::text::CCursor::new(terminal.input.chars().count());
-                                    field
-                                        .state
-                                        .cursor
-                                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                                    field.state.store(ui.ctx(), field_id);
-                                }
-                                let enter = field.response.lost_focus()
-                                    && ui.input(|input| input.key_pressed(Key::Enter));
-                                if ui.button(locale.get(Text::TerminalRun)).clicked()
-                                    || (enter && !hint)
-                                {
-                                    terminal.execute(workspace, id, locale);
-                                    field.response.request_focus();
-                                }
-                            });
+                            terminal.prompt_ui(ui, workspace, id, locale);
                         }
                         if !supports_cli {
                             close |= ui.button(locale.get(Text::Close)).clicked();
