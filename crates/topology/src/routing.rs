@@ -187,6 +187,14 @@ pub fn select(
     {
         return None;
     }
+    if links.iter().any(|(_, ip)| {
+        Network::containing(ip.address(), ip.prefix()).is_some_and(|network| {
+            network.contains(destination) && !network.contains_host(destination)
+        })
+    }) {
+        // Do not leak directed broadcast or network identifiers through a default route.
+        return None;
+    }
     let connected = |address| {
         links
             .iter()
@@ -241,6 +249,62 @@ mod tests {
             Network::new(ip("10.0.0.2"), 31)
                 .unwrap()
                 .contains_host(ip("10.0.0.3"))
+        );
+    }
+
+    #[test]
+    fn operational_link_changes_activate_routes_without_changing_configuration() {
+        let mut project = Project::default();
+        let mut add = |name: &str| {
+            let Applied::NodeAdded(node) = project
+                .apply(Command::Add {
+                    profile: Profile::Router,
+                    name: name.into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!("router not created");
+            };
+            Endpoint { node, port: 0 }
+        };
+        let local = add("R0");
+        let remote = add("R1");
+        let ip = |s: &str| s.parse().unwrap();
+        project
+            .set_running_interface_ipv4(local, Some(HostIpv4::new(ip("10.0.0.1"), 30).unwrap()))
+            .unwrap();
+        let mut table = Table::default();
+        table
+            .put(Static {
+                destination: Network::new(ip("0.0.0.0"), 0).unwrap(),
+                next_hop: ip("10.0.0.2"),
+            })
+            .unwrap();
+        project
+            .set_running_static_routes(local.node, table.clone())
+            .unwrap();
+        let target = ip("192.168.3.8");
+        assert!(project.select_route(local.node, target).is_none());
+        project
+            .apply(Command::Connect {
+                a: local,
+                b: remote,
+                cable: None,
+            })
+            .unwrap();
+        assert_eq!(
+            project.select_route(local.node, target).unwrap().next_hop,
+            ip("10.0.0.2")
+        );
+        assert!(project.select_route(local.node, ip("10.0.0.3")).is_none());
+        project.set_running_port(remote, false).unwrap();
+        assert!(project.select_route(local.node, target).is_none());
+        assert_eq!(project.static_routes(local.node, false), Some(&table));
+        project.set_running_port(remote, true).unwrap();
+        assert_eq!(
+            project.select_route(local.node, target).unwrap().interface,
+            local
         );
     }
 

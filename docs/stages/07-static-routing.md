@@ -27,3 +27,7 @@ TTL zero, and header observations show the transmitted TTL. Forwarding and
 Time Exceeded are still pending. Reference:
 [RFC 1812 §5.3.1](https://www.rfc-editor.org/rfc/rfc1812.html#section-5.3.1).
 Mac full gate: 128 tests and 202 dependency reviews.
+
+Operational route test: disconnected → up → admin-down → restored retains the
+configuration while changing lookup eligibility; directed broadcasts cannot fall
+through to the default route. Full Mac offline gate: 129 tests.
