@@ -397,7 +397,7 @@ struct Lab<'a> {
     pending: BTreeMap<EventId, Delivery>,
     probe: Probe<'a>,
     datagram: Option<Datagram>,
-    dhcp_exchange: Option<DhcpExchange>,
+    dhcp_exchange: Option<DhcpExchange<'a>>,
     udp_rejected: bool,
     budget: usize,
     complete: bool,
@@ -621,22 +621,23 @@ pub struct DhcpReport {
     pub trace_truncated: bool,
 }
 
-struct DhcpExchange {
+struct DhcpExchange<'a> {
     receiver: Endpoint,
     server: Ipv4Addr,
     server_mac: Mac,
     client_mac: Mac,
     transaction: u32,
     expected: dhcp::Message,
-    pool: dhcp::Pool,
-    book: dhcp::LeaseBook,
-    in_use: BTreeSet<Ipv4Addr>,
+    clock_base: Tick,
+    pool: &'a dhcp::Pool,
+    book: &'a mut dhcp::LeaseBook,
+    in_use: &'a BTreeSet<Ipv4Addr>,
     candidate: Option<Ipv4Addr>,
     pending_ack: Option<dhcp::Lease>,
     address: Option<DhcpAddress>,
 }
 
-impl DhcpExchange {
+impl DhcpExchange<'_> {
     fn options(&self, address: Ipv4Addr) -> dhcp::Options {
         dhcp::Options {
             server: self.server,
@@ -677,6 +678,182 @@ impl DhcpExchange {
     }
 }
 
+/// Local DHCP service runtime in one immutable topology snapshot. The
+/// project does not store or share these leases, and the OS is not involved.
+pub struct DhcpSession<'a> {
+    project: &'a Project,
+    receiver: Endpoint,
+    server: Ipv4Addr,
+    pool: dhcp::Pool,
+    book: dhcp::LeaseBook,
+    in_use: BTreeSet<Ipv4Addr>,
+    acknowledged: BTreeSet<Endpoint>,
+    now: Tick,
+}
+
+impl<'a> DhcpSession<'a> {
+    pub fn new(project: &'a Project, receiver: Endpoint, pool: dhcp::Pool) -> Result<Self, Error> {
+        let server_node = project.node(receiver.node).ok_or(Error::InvalidBinding)?;
+        if !matches!(server_node.profile, Profile::Server | Profile::Router)
+            || server_node.profile.ports().get(usize::from(receiver.port)) != Some(&Medium::Copper)
+        {
+            return Err(Error::InvalidBinding);
+        }
+        let server = project
+            .host_ipv4(receiver.node, false)
+            .or_else(|| project.interface_ipv4(receiver, false))
+            .ok_or(Error::InvalidDhcpService)?;
+        if !pool.matches_interface(server.address(), server.prefix()) {
+            return Err(Error::InvalidDhcpService);
+        }
+        let in_use = project
+            .nodes()
+            .flat_map(|(node, profile)| {
+                project.host_ipv4(node, false).into_iter().chain(
+                    (0..profile.profile.ports().len()).filter_map(move |port| {
+                        project.interface_ipv4(
+                            Endpoint {
+                                node,
+                                port: port as u16,
+                            },
+                            false,
+                        )
+                    }),
+                )
+            })
+            .map(HostIpv4::address)
+            .collect();
+        Ok(Self {
+            project,
+            receiver,
+            server: server.address(),
+            book: dhcp::LeaseBook::new(
+                pool.clone(),
+                NonZeroU64::new(4 * TICKS_PER_SECOND).unwrap(),
+                NonZeroU64::new(u64::from(dhcp::LEASE_SECONDS) * TICKS_PER_SECOND).unwrap(),
+            ),
+            pool,
+            in_use,
+            acknowledged: BTreeSet::new(),
+            now: Tick(0),
+        })
+    }
+
+    pub fn time(&self) -> Tick {
+        self.now
+    }
+
+    /// Advance the virtual lease clock explicitly, without using wall time.
+    pub fn advance(&mut self, now: Tick) -> Result<(), dhcp::LeaseError> {
+        self.book.advance(now)?;
+        self.now = now;
+        self.acknowledged.retain(|client| {
+            Mac::for_node(client.node)
+                .ok()
+                .and_then(|mac| self.book.lease(dhcp::ClientId(mac.0)))
+                .is_some()
+        });
+        Ok(())
+    }
+
+    pub fn address(&self, client: Endpoint) -> Option<DhcpAddress> {
+        if !self.acknowledged.contains(&client) {
+            return None;
+        }
+        let mac = Mac::for_node(client.node).ok()?;
+        let lease = self.book.lease(dhcp::ClientId(mac.0))?;
+        Some(DhcpAddress {
+            lease,
+            prefix: self.pool.prefix(),
+            router: self.pool.gateway(),
+            dns: self.pool.dns(),
+        })
+    }
+
+    /// Ping with virtual leases from this runtime and the snapshot's ordinary
+    /// configured host addresses. Does not read the host routing table.
+    pub fn echo(&self, client: Endpoint, destination: Ipv4Addr) -> Result<EchoReport, Error> {
+        let hosts: Vec<_> = self
+            .project
+            .nodes()
+            .filter(|(_, node)| matches!(node.profile, Profile::Computer | Profile::Server))
+            .filter_map(|(node, _)| {
+                let port = Endpoint { node, port: 0 };
+                if let Some(address) = self.address(port) {
+                    return Some(Host {
+                        port,
+                        address: address.lease.address,
+                        prefix: address.prefix,
+                    });
+                }
+                let config = self.project.host_ipv4(node, false)?;
+                Some(Host {
+                    port,
+                    address: config.address(),
+                    prefix: config.prefix(),
+                })
+            })
+            .collect();
+        run_echo(self.project, &hosts, client, destination)
+    }
+
+    /// Schedule one same-segment acquisition and retain only an acknowledged
+    /// address as client state. Traces use a single monotonic virtual timeline.
+    pub fn acquire(&mut self, source: Endpoint, transaction: u32) -> Result<DhcpReport, Error> {
+        let client_mac = dhcp_endpoints(self.project, source, self.receiver)?;
+        let exchange = DhcpExchange {
+            receiver: self.receiver,
+            server: self.server,
+            server_mac: Mac::for_node(self.receiver.node)?,
+            client_mac,
+            transaction,
+            expected: dhcp::Message::Discover,
+            clock_base: self.now,
+            pool: &self.pool,
+            book: &mut self.book,
+            in_use: &self.in_use,
+            candidate: None,
+            pending_ack: None,
+            address: None,
+        };
+        let frame = exchange.frame(dhcp::Message::Discover);
+        let mut lab = empty_lab(
+            Cow::Borrowed(self.project),
+            source,
+            Ipv4Addr::BROADCAST,
+            Probe::DhcpExchange,
+        )?;
+        lab.dhcp_exchange = Some(exchange);
+        lab.emit(source, frame);
+        lab.settle(false);
+        while lab.step() {}
+        let end = offset_tick(self.now, lab.engine.snapshot().now).ok_or(Error::Scheduler)?;
+        let mut trace = std::mem::take(&mut lab.trace);
+        for entry in &mut trace {
+            entry.time = offset_tick(self.now, entry.time).ok_or(Error::Scheduler)?;
+        }
+        let address = lab
+            .dhcp_exchange
+            .take()
+            .and_then(|exchange| exchange.address);
+        let report = DhcpReport {
+            address,
+            ports: lab.counters,
+            trace,
+            trace_truncated: lab.trace_truncated,
+        };
+        self.advance(end).map_err(|_| Error::Scheduler)?;
+        if address.is_some() {
+            self.acknowledged.insert(source);
+        }
+        Ok(report)
+    }
+}
+
+fn offset_tick(base: Tick, elapsed: Tick) -> Option<Tick> {
+    base.0.checked_add(elapsed.0).map(Tick)
+}
+
 /// One local DHCP acquisition with one explicitly selected virtual server.
 /// Keeps service and client state in this run only. Does not edit the project,
 /// create host sockets or ask the operating system to assign an address.
@@ -687,66 +864,7 @@ pub fn acquire_dhcp(
     pool: dhcp::Pool,
     transaction: u32,
 ) -> Result<DhcpReport, Error> {
-    let client_mac = dhcp_endpoints(project, source, receiver)?;
-    let server = project
-        .host_ipv4(receiver.node, false)
-        .or_else(|| project.interface_ipv4(receiver, false))
-        .ok_or(Error::InvalidDhcpService)?;
-    if !pool.matches_interface(server.address(), server.prefix()) {
-        return Err(Error::InvalidDhcpService);
-    }
-    let in_use = project
-        .nodes()
-        .flat_map(|(node, profile)| {
-            project.host_ipv4(node, false).into_iter().chain(
-                (0..profile.profile.ports().len()).filter_map(move |port| {
-                    project.interface_ipv4(
-                        Endpoint {
-                            node,
-                            port: port as u16,
-                        },
-                        false,
-                    )
-                }),
-            )
-        })
-        .map(HostIpv4::address)
-        .collect();
-    let exchange = DhcpExchange {
-        receiver,
-        server: server.address(),
-        server_mac: Mac::for_node(receiver.node)?,
-        client_mac,
-        transaction,
-        expected: dhcp::Message::Discover,
-        book: dhcp::LeaseBook::new(
-            pool.clone(),
-            NonZeroU64::new(4 * TICKS_PER_SECOND).unwrap(),
-            NonZeroU64::new(u64::from(dhcp::LEASE_SECONDS) * TICKS_PER_SECOND).unwrap(),
-        ),
-        pool,
-        in_use,
-        candidate: None,
-        pending_ack: None,
-        address: None,
-    };
-    let frame = exchange.frame(dhcp::Message::Discover);
-    let mut lab = empty_lab(
-        Cow::Borrowed(project),
-        source,
-        Ipv4Addr::BROADCAST,
-        Probe::DhcpExchange,
-    )?;
-    lab.dhcp_exchange = Some(exchange);
-    lab.emit(source, frame);
-    lab.settle(false);
-    while lab.step() {}
-    Ok(DhcpReport {
-        address: lab.dhcp_exchange.and_then(|exchange| exchange.address),
-        ports: lab.counters,
-        trace: lab.trace,
-        trace_truncated: lab.trace_truncated,
-    })
+    DhcpSession::new(project, receiver, pool)?.acquire(source, transaction)
 }
 
 fn run_probe(
@@ -1239,14 +1357,19 @@ impl Lab<'_> {
             self.dhcp_exchange = Some(exchange);
             return false;
         }
-        let now = self.engine.snapshot().now;
+        let Some(now) = offset_tick(exchange.clock_base, self.engine.snapshot().now) else {
+            self.complete = true;
+            self.drop(at, Drop::NoDhcpDelivery);
+            self.dhcp_exchange = Some(exchange);
+            return true;
+        };
         let client = dhcp::ClientId(exchange.client_mac.0);
         let msg = exchange.expected;
         self.log(Action::DhcpMessage { at, message: msg });
         let result = match msg {
             Discover => exchange
                 .book
-                .offer(client, exchange.transaction, now, &exchange.in_use)
+                .offer(client, exchange.transaction, now, exchange.in_use)
                 .map(|offer| {
                     exchange.candidate = Some(offer.address);
                     Some(Offer)
@@ -1256,7 +1379,7 @@ impl Lab<'_> {
                 let address = exchange.candidate.unwrap_or(Ipv4Addr::UNSPECIFIED);
                 exchange
                     .book
-                    .accept(client, exchange.transaction, address, now, &exchange.in_use)
+                    .accept(client, exchange.transaction, address, now, exchange.in_use)
                     .map(|lease| {
                         exchange.pending_ack = Some(lease);
                         Some(Ack)
@@ -1730,6 +1853,60 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(entry.action, Action::DhcpMessage { .. }))
         );
+    }
+
+    #[test]
+    fn both_virtual_clients_get_distinct_leases_and_ping_using_them() {
+        let (mut project, first, receiver) = discovery_fixture(Profile::Server);
+        configure_dhcp_server(&mut project, receiver, Profile::Server);
+        let second = Endpoint {
+            node: project
+                .nodes()
+                .find(|&(id, node)| id != first.node && node.profile == Profile::Computer)
+                .unwrap()
+                .0,
+            port: 0,
+        };
+        let start = Ipv4Addr::new(192, 168, 10, 10);
+        let pool = dhcp::Pool::new(start, 24, 2, None, None, &[]).unwrap();
+        let mut session = DhcpSession::new(&project, receiver, pool.clone()).unwrap();
+        let a = session.acquire(first, 1).unwrap().address.unwrap();
+        assert_eq!(a.lease.address, start);
+        assert_eq!(session.time(), Tick(8));
+        let b = session.acquire(second, 2).unwrap();
+        let b_addr = b.address.unwrap();
+        assert_eq!(b_addr.lease.address, Ipv4Addr::new(192, 168, 10, 11));
+        assert_eq!(b.trace.first().unwrap().time, Tick(8));
+        assert_eq!(session.time(), Tick(16));
+        assert!(
+            session
+                .echo(first, b_addr.lease.address)
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        assert!(
+            session
+                .echo(second, Ipv4Addr::new(192, 168, 10, 2))
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        let mut isolated = DhcpSession::new(&project, receiver, pool).unwrap();
+        assert_eq!(
+            isolated
+                .acquire(second, 3)
+                .unwrap()
+                .address
+                .unwrap()
+                .lease
+                .address,
+            start
+        );
+        session.advance(a.lease.expires).unwrap();
+        assert_eq!(session.address(first), None);
+        assert!(session.address(second).is_some());
+        assert_eq!(project.host_ipv4(first.node, false), None);
     }
 
     fn udp_fixture(hosts: &[Host; 2]) -> (UdpSend<'static>, UdpBinding) {

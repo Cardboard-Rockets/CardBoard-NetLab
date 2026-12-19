@@ -58,3 +58,30 @@ fn echo_reports_success_and_disabled_port_as_distinct_exit_codes() {
     assert!(trace.contains("DisabledPort"));
     assert!(!trace.contains("EchoReply"));
 }
+
+#[test]
+fn dhcp_lab_assigns_two_addresses_and_refuses_when_server_is_off() {
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_netlab"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.stderr.is_empty());
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let (status, trace) = run(&["lab-dhcp"]);
+    assert_eq!(status, Some(0));
+    assert_eq!(trace.matches("DHCP Ack").count(), 2);
+    assert!(trace.contains("PC 1 lease 192.168.10.10/24"));
+    assert!(trace.contains("PC 2 lease 192.168.10.11/24"));
+    assert!(trace.contains("PC-to-PC reply: 4 ticks; PC-to-server reply: 4 ticks"));
+    assert_eq!(run(&["lab-dhcp"]), (status, trace));
+    let (status, trace) = run(&["lab-dhcp", "--server-off"]);
+    assert_eq!(status, Some(1));
+    assert!(trace.contains("DeviceUnpowered"));
+    assert!(!trace.contains("DHCP Ack"));
+    assert!(!trace.contains("lease "));
+}

@@ -65,3 +65,16 @@ unconfigured, exhausted and disconnected service cases return no address.
 Full local gate: 82 tests, Clippy, release build and 202 dependency licenses.
 This remains a single lab run: no shared multi-client lease runtime,
 on-wire renewal/release, retry or UI/CNL service wiring yet.
+
+## Checkpoint: shared leases and repeatable headless lab
+
+A snapshot-scoped service keeps leases across sequential acquisitions;
+independent runs may reuse the same address range. The trace uses one
+virtual tick base, explicitly advancing it expires leases, and the headless
+ping uses addresses confirmed by ACK. No lease becomes a saved static address.
+The Mac release binary's `lab-dhcp` issued .10 and .11, and ICMP replied in
+four virtual ticks both PC-to-PC and PC-to-server. `--server-off` exited 1
+with `DeviceUnpowered`, no ACK and no client address. The full local gate
+passed: 84 tests, Clippy, release build and 202 dependency licenses.
+This is not LAB-02 acceptance yet: no native setup, persistence, retry or
+on-wire release/renew, and no dynamic topology changes within one session.

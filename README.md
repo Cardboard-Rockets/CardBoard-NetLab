@@ -67,6 +67,19 @@ printf '%s\n' enable 'configure terminal' 'hostname Edge-A' end 'show running-co
 settings of an ephemeral virtual router without writing to disk. Both commands
 also accept `switch`. Neither command reaches the Mac terminal or the network.
 
+## Offline DHCP lab
+
+```sh
+cargo run --locked --offline -p netlab -- lab-dhcp
+cargo run --locked --offline -p netlab -- lab-dhcp --server-off
+```
+
+This standalone lab gives two virtual PCs distinct addresses via a switch.
+It prints each Discover, Offer, Request and Ack, then runs PC-to-PC and
+PC-to-server ping using the leased addresses. The second command reports a
+powered-off virtual server and exits unsuccessfully. This is a fixed fixture,
+not DHCP configuration in the desktop app. No host interfaces are changed.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
