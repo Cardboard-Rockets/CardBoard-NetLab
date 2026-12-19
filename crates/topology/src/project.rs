@@ -55,6 +55,28 @@ impl Project {
         Ok(result)
     }
 
+    pub fn copy_device(
+        &mut self,
+        source: NodeId,
+        name: String,
+        position: crate::Position,
+    ) -> Result<NodeId, Error> {
+        let profile = self.node(source).ok_or(Error::UnknownNode)?.profile;
+        let config = self.configs.get(&source).cloned();
+        let Applied::NodeAdded(id) = self.apply(Command::Add {
+            profile,
+            name,
+            position,
+        })?
+        else {
+            return Err(Error::InvalidSnapshot);
+        };
+        if let Some(config) = config {
+            self.configs.insert(id, config);
+        }
+        Ok(id)
+    }
+
     pub fn historical(mut self, current: &Self) -> Self {
         self.topology = self.topology.historical(&current.topology);
         self

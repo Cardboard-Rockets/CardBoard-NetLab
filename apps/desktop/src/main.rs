@@ -84,6 +84,11 @@ enum Text {
     PickPort,
     CancelLink,
     RemoveDevice,
+    DuplicateDevice,
+    RenameDevice,
+    LabelField,
+    LabelInvalid,
+    CancelEdit,
     Disconnect,
     Cable,
     AdminDown,
@@ -180,6 +185,14 @@ impl Locale {
                 "Выберите другое устройство и его порт",
             ),
             CancelLink => ("Cancel cable", "Отменить соединение"),
+            DuplicateDevice => ("Duplicate device", "Дублировать устройство"),
+            RenameDevice => ("Rename device", "Переименовать устройство"),
+            LabelField => ("Device name", "Имя устройства"),
+            LabelInvalid => (
+                "Enter a non-empty name of at most 64 characters without control characters.",
+                "Введите имя не длиннее 64 символов, без управляющих символов.",
+            ),
+            CancelEdit => ("Cancel", "Отмена"),
             RemoveDevice => ("Remove device", "Удалить устройство"),
             Cable => ("Cable", "Кабель"),
             AdminDown => (
@@ -357,6 +370,36 @@ impl Workspace {
         self.record(previous);
         true
     }
+    fn duplicate(&mut self, source: NodeId) -> bool {
+        let Some(node) = self.topology.node(source) else {
+            return false;
+        };
+        let position = Position {
+            x: node.position.x.saturating_add(32),
+            y: node.position.y.saturating_add(32),
+        };
+        let previous = self.topology.clone();
+        let Ok(Applied::Device(runtime)) = self.engine.apply(Command::AddDevice) else {
+            return false;
+        };
+        let Ok(id) = self.topology.copy_device(
+            source,
+            format!(
+                "{} {:02}",
+                kind_token(Kind::from(node.profile)),
+                runtime.get()
+            ),
+            position,
+        ) else {
+            let _ = self.engine.apply(Command::RemoveDevice(runtime));
+            return false;
+        };
+        self.runtime.insert(id, runtime);
+        self.selected = Some(id);
+        self.record(previous);
+        true
+    }
+
     fn record(&mut self, previous: Project) {
         remember(&mut self.undo, previous);
         self.redo.clear();
@@ -485,6 +528,7 @@ struct Desktop {
     device_windows: std::collections::BTreeSet<NodeId>,
     pending_port: Option<Endpoint>,
     selected_cable: Option<LinkId>,
+    rename: Option<(NodeId, String)>,
     path: Option<PathBuf>,
     migrated_source: Option<PathBuf>,
     pending_file: Option<FileAction>,
@@ -508,6 +552,7 @@ impl Desktop {
             device_windows: Default::default(),
             pending_port: None,
             selected_cable: None,
+            rename: None,
             path: None,
             migrated_source: None,
             pending_file: None,
@@ -524,6 +569,7 @@ impl Desktop {
             self.drag = None;
             self.pending_port = None;
             self.selected_cable = None;
+            self.rename = None;
             self.notice = None;
         }
     }
@@ -631,6 +677,13 @@ impl Desktop {
                         ui.add_space(6.0);
                         if ui.button(tr(Text::Separate)).clicked() {
                             self.device_windows.insert(id);
+                        }
+                        if ui.button(tr(Text::RenameDevice)).clicked() {
+                            self.rename = Some((id, node.name.clone()));
+                        }
+                        if ui.button(tr(Text::DuplicateDevice)).clicked() {
+                            self.notice =
+                                (!self.workspace.duplicate(id)).then_some(Text::QueueError);
                         }
                         ui.separator();
                         ui.label(tr(if self.pending_port.is_some() {
@@ -818,6 +871,7 @@ impl Desktop {
         self.device_windows.clear();
         self.pending_port = None;
         self.selected_cable = None;
+        self.rename = None;
         self.notice = if matches!(action, FileAction::Recover) {
             Some(Text::Recovered)
         } else if self.migrated_source.is_some() {
@@ -1374,6 +1428,43 @@ impl eframe::App for Desktop {
                     }
                 });
         }
+        if let Some((id, label)) = &mut self.rename {
+            let id = *id;
+            let mut action = None;
+            if self.pending_file.is_none() && self.workspace.topology.node(id).is_some() {
+                egui::Window::new(locale.get(Text::RenameDevice))
+                    .id(egui::Id::new("rename-device"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(label)
+                                .hint_text(locale.get(Text::LabelField)),
+                        );
+                        if ui.button(locale.get(Text::Save)).clicked() {
+                            action = Some(Some(label.clone()));
+                        }
+                        if ui.button(locale.get(Text::CancelEdit)).clicked() {
+                            action = Some(None);
+                        }
+                    });
+            } else {
+                action = Some(None);
+            }
+            if let Some(action) = action {
+                if let Some(name) = action {
+                    if self.workspace.change(Change::Rename { node: id, name }) {
+                        self.rename = None;
+                        self.notice = None;
+                    } else {
+                        self.notice = Some(Text::LabelInvalid);
+                    }
+                } else {
+                    self.rename = None;
+                    self.notice = None;
+                }
+            }
+        }
         if self.recovery.tick(
             ctx,
             self.workspace.dirty && !self.allow_close,
@@ -1421,6 +1512,37 @@ mod tests {
     fn metal_backend_is_compiled_in() {
         assert!(wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
     }
+    #[test]
+    fn duplicate_keeps_configuration_but_not_runtime_events() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Pc));
+        let source = ws.selected.unwrap();
+        let original = Endpoint {
+            node: source,
+            port: 0,
+        };
+        ws.topology.set_running_port(original, false).unwrap();
+        ws.topology.copy_running_to_startup(source).unwrap();
+        assert!(ws.schedule());
+        assert!(ws.duplicate(source));
+        let duplicate = ws.selected.unwrap();
+        assert_ne!(source, duplicate);
+        assert_eq!(
+            ws.topology.enabled(
+                Endpoint {
+                    node: duplicate,
+                    port: 0
+                },
+                true
+            ),
+            Some(false)
+        );
+        assert_eq!(ws.engine.snapshot().pending, 1);
+        assert!(ws.history(false));
+        assert!(ws.topology.node(duplicate).is_none());
+        assert_eq!(ws.topology.enabled(original, true), Some(false));
+    }
+
     #[test]
     fn moving_at_zoom_uses_world_units() {
         let mut ws = Workspace::new();
