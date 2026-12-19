@@ -61,3 +61,12 @@ reply follows its own routing lookup. LAB-05A reports R0, then R1, then the
 destination; removing R1's return route hides R1 and the destination, not R0.
 This is the engine API, not yet a GUI control. ICMP errors for non-Echo
 transports are not generated in this subset.
+
+## Router console checkpoint
+
+Virtual router commands: `ip route <network> <mask> <next-hop>`,
+`no ip route <network> <mask> <next-hop>`, and `show ip route`. Removal
+matches the exact next hop; a mistyped hop does not remove another route.
+`show ip route` displays connected operational networks and marks unresolved
+static entries with `S!`. These settings participate in running/startup copy,
+reload and transactional device configuration previews.

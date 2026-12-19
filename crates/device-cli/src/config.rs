@@ -3,8 +3,9 @@ use super::{Error, ErrorKind, Mode, Op, Session, config_text, interfaces, parse,
 use netlab_topology::{Endpoint, NodeId, Profile, Project};
 
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
-// Canonical output can contain 256 exclusions, 16 five-line pools and interfaces.
-const MAX_CONFIG_LINES: usize = 384;
+// Canonical output can include 256 static routes in addition to
+// 256 DHCP exclusions, 16 five-line pools, and interface configuration.
+const MAX_CONFIG_LINES: usize = 640;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -112,6 +113,8 @@ fn stage(
         }
     }
     if kind == Profile::Router {
+        next.set_running_static_routes(device, Default::default())
+            .map_err(rejected)?;
         next.set_running_router_dhcp(device, Default::default())
             .map_err(rejected)?;
     }
@@ -146,6 +149,8 @@ fn stage(
             | Op::Hostname
             | Op::Address
             | Op::ClearAddress
+            | Op::AddRoute
+            | Op::RemoveRoute
             | Op::Shutdown
             | Op::EnablePort => configured = true,
             _ => {

@@ -82,6 +82,9 @@ enum Op {
     Shutdown,
     EnablePort,
     ShowInterfaces,
+    AddRoute,
+    RemoveRoute,
+    ShowRoutes,
     Address,
     ClearAddress,
     Save,
@@ -140,6 +143,9 @@ impl Op {
                 | Self::ShowDhcpPools
                 | Self::ShowDhcpBindings
                 | Self::DhcpAbort
+                | Self::AddRoute
+                | Self::RemoveRoute
+                | Self::ShowRoutes
         )
     }
 }
@@ -204,6 +210,24 @@ const REGISTRY: &[Spec] = &[
         op: Op::ShowDhcpPools,
         args: 0,
         modes: P,
+    },
+    Spec {
+        words: &["ip", "route"],
+        op: Op::AddRoute,
+        args: 3,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "ip", "route"],
+        op: Op::RemoveRoute,
+        args: 3,
+        modes: G,
+    },
+    Spec {
+        words: &["show", "ip", "route"],
+        op: Op::ShowRoutes,
+        args: 0,
+        modes: U | P,
     },
     Spec {
         words: &["ip", "address"],
@@ -486,6 +510,17 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
         };
         let _ = writeln!(output, " {status}\n exit");
     }
+    if let Some(routes) = project.static_routes(device, startup) {
+        for route in routes.iter() {
+            let _ = writeln!(
+                output,
+                "ip route {} {} {}",
+                route.destination.address(),
+                dotted_mask(route.destination.prefix()),
+                route.next_hop
+            );
+        }
+    }
     if let Some(model) = project.router_dhcp(device, startup) {
         dhcp::write_config(&mut output, model);
     }
@@ -607,6 +642,11 @@ impl Session {
                     }
                     (Op::DhcpNetwork, 0) if partial.is_none() => {
                         matches.push("<network IPv4>".into())
+                    }
+                    (Op::AddRoute | Op::RemoveRoute, field @ 0..=2) if partial.is_none() => {
+                        matches.push(
+                            ["<network IPv4>", "<subnet mask>", "<next-hop IPv4>"][field].into(),
+                        );
                     }
                     (Op::Address, 0) if partial.is_none() => matches.push("<IPv4 address>".into()),
                     (Op::Address | Op::DhcpNetwork, 1)
@@ -757,6 +797,69 @@ impl Session {
                 project
                     .set_running_interface_ipv4(end, value)
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
+            }
+            Op::AddRoute | Op::RemoveRoute => {
+                use netlab_topology::routing::{Network, Static};
+                let destination = Network::new(parse_ipv4(argument[0])?, parse_mask(argument[1])?)
+                    .ok_or(Error::new(ErrorKind::InvalidIpv4, argument[0].column))?;
+                let next_hop = parse_ipv4(argument[2])?;
+                if !HostIpv4::valid_address(next_hop) {
+                    return Err(Error::new(ErrorKind::InvalidIpv4, argument[2].column));
+                }
+                let mut table = project
+                    .static_routes(device, false)
+                    .cloned()
+                    .unwrap_or_default();
+                let route = Static {
+                    destination,
+                    next_hop,
+                };
+                let rejected = |_| Error::new(ErrorKind::ConfigurationRejected, input[0].column);
+                if op == Op::AddRoute {
+                    table.put(route).map_err(rejected)?;
+                } else if table.iter().any(|&r| r == route) {
+                    table.remove(destination);
+                }
+                project
+                    .set_running_static_routes(device, table)
+                    .map_err(rejected)?;
+            }
+            Op::ShowRoutes => {
+                use netlab_topology::routing::{Network, resolve_next_hop};
+                let links = project.active_routed_links(device);
+                reply
+                    .output
+                    .push_str("C = connected, S = static, ! = unresolved\n");
+                for &(endpoint, ip) in &links {
+                    let Some(net) = Network::containing(ip.address(), ip.prefix()) else {
+                        continue;
+                    };
+                    let intf = interface_name(profile, endpoint.port).unwrap_or_default();
+                    let _ = writeln!(
+                        reply.output,
+                        "C  {}/{} via {intf}",
+                        net.address(),
+                        net.prefix()
+                    );
+                }
+                if let Some(routes) = project.static_routes(device, false) {
+                    for route in routes.iter() {
+                        let intf = resolve_next_hop(&links, route.next_hop)
+                            .and_then(|endpoint| interface_name(profile, endpoint.port));
+                        let mark = if intf.is_some() { "S " } else { "S!" };
+                        let _ = write!(
+                            reply.output,
+                            "{mark} {}/{} via {}",
+                            route.destination.address(),
+                            route.destination.prefix(),
+                            route.next_hop
+                        );
+                        if let Some(intf) = intf {
+                            let _ = write!(reply.output, ", {intf}");
+                        }
+                        reply.output.push('\n');
+                    }
+                }
             }
             Op::Save => project
                 .copy_running_to_startup(device)
@@ -1043,5 +1146,87 @@ mod tests {
             ErrorKind::UnexpectedArgument
         );
         assert_eq!(project, snapshot);
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use netlab_topology::Command;
+
+    #[test]
+    fn router_cli_persists_routes_and_reports_operational_next_hop() {
+        let mut p = Project::default();
+        let r = tests::add(&mut p, Profile::Router);
+        let peer = tests::add(&mut p, Profile::Router);
+        let e = Endpoint { node: r, port: 0 };
+        p.apply(Command::Connect {
+            a: e,
+            b: Endpoint {
+                node: peer,
+                port: 0,
+            },
+            cable: None,
+        })
+        .unwrap();
+        let mut s = Session::default();
+        let cmd = "ip route 192.168.2.0 255.255.255.0 10.0.0.2";
+        for line in [
+            "enable",
+            "conf t",
+            "interface g0/0",
+            "ip address 10.0.0.1 255.255.255.252",
+            "exit",
+            cmd,
+            "end",
+        ] {
+            s.execute(&mut p, r, line).unwrap();
+        }
+        let show =
+            |s: &mut Session, p: &mut Project| s.execute(p, r, "show ip route").unwrap().output;
+        let output = show(&mut s, &mut p);
+        assert!(
+            output.contains("C  10.0.0.0/30 via GigabitEthernet0/0"),
+            "{output}"
+        );
+        assert!(
+            output.contains("S  192.168.2.0/24 via 10.0.0.2, GigabitEthernet0/0"),
+            "{output}"
+        );
+        p.set_running_port(e, false).unwrap();
+        assert!(show(&mut s, &mut p).contains("S! 192.168.2.0/24"));
+        p.set_running_port(e, true).unwrap();
+        s.execute(&mut p, r, "write memory").unwrap();
+        s.execute(&mut p, r, "conf t").unwrap();
+        assert!(
+            s.execute(&mut p, r, "ip route 192.168.2.1 255.255.255.0 10.0.0.2")
+                .is_err()
+        );
+        s.execute(&mut p, r, "no ip route 192.168.2.0 255.255.255.0 10.0.0.3")
+            .unwrap();
+        assert!(p.static_routes(r, false).is_some());
+        s.execute(&mut p, r, &format!("no {cmd}")).unwrap();
+        assert!(p.static_routes(r, false).is_none());
+        s.execute(&mut p, r, "end").unwrap();
+        s.execute(&mut p, r, "reload").unwrap();
+        assert!(show(&mut s, &mut p).contains("S  192.168.2.0/24"));
+        let saved = export_config(&p, r, false).unwrap();
+        assert!(saved.lines().any(|line| line == cmd));
+        preflight_config(&p, peer, &saved)
+            .unwrap()
+            .apply(&mut p)
+            .unwrap();
+        assert_eq!(p.static_routes(peer, false), p.static_routes(r, false));
+        preflight_config(&p, peer, "hostname Clean")
+            .unwrap()
+            .apply(&mut p)
+            .unwrap();
+        assert!(p.static_routes(peer, false).is_none());
+        let switch = tests::add(&mut p, Profile::Switch);
+        assert!(
+            Session::default()
+                .execute(&mut p, switch, "show ip route")
+                .is_err()
+        );
     }
 }

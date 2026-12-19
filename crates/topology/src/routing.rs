@@ -195,28 +195,17 @@ pub fn select(
         // Do not leak directed broadcast or network identifiers through a default route.
         return None;
     }
-    let connected = |address| {
-        links
-            .iter()
-            .filter(|(_, ip)| valid_gateway(*ip, address))
-            .filter_map(|(endpoint, ip)| {
-                Some((Network::containing(ip.address(), ip.prefix())?, *endpoint))
-            })
-            .max_by_key(|(network, endpoint)| (network.prefix(), std::cmp::Reverse(*endpoint)))
-    };
-    let direct = connected(destination).map(|(network, interface)| Choice {
+    let direct = connected(links, destination).map(|(network, interface)| Choice {
         destination: network,
         interface,
         next_hop: destination,
         connected: true,
     });
     let static_routing = table.into_iter().flat_map(Table::iter).filter_map(|route| {
-        if !route.destination.contains(destination)
-            || links.iter().any(|(_, ip)| ip.address() == route.next_hop)
-        {
+        if !route.destination.contains(destination) {
             return None;
         }
-        let (_, interface) = connected(route.next_hop)?;
+        let interface = resolve_next_hop(links, route.next_hop)?;
         Some(Choice {
             destination: route.destination,
             interface,
@@ -228,6 +217,24 @@ pub fn select(
         .into_iter()
         .chain(static_routing)
         .max_by_key(|choice| (choice.destination.prefix(), choice.connected))
+}
+
+fn connected(links: &[(Endpoint, HostIpv4)], address: Ipv4Addr) -> Option<(Network, Endpoint)> {
+    links
+        .iter()
+        .filter(|(_, ip)| valid_gateway(*ip, address))
+        .filter_map(|(endpoint, ip)| {
+            Some((Network::containing(ip.address(), ip.prefix())?, *endpoint))
+        })
+        .max_by_key(|(network, endpoint)| (network.prefix(), std::cmp::Reverse(*endpoint)))
+}
+
+/// Resolve a configured next hop without treating a local address as its peer.
+pub fn resolve_next_hop(links: &[(Endpoint, HostIpv4)], next_hop: Ipv4Addr) -> Option<Endpoint> {
+    if links.iter().any(|(_, ip)| ip.address() == next_hop) {
+        return None;
+    }
+    connected(links, next_hop).map(|(_, endpoint)| endpoint)
 }
 
 #[cfg(test)]
