@@ -48,3 +48,15 @@ matched. CLI `shutdown` on G0/1 kept the session and showed [120/16]
 withdrawn; `no shutdown` and +30 s recovered [120/2]. Switching to Russian
 preserved the learned table and translated the clock and update controls.
 The fixture stayed unchanged on disk. B/C so far passed automated checks.
+
+Follow-up: the original practical report No. 6 was located in the planning
+conversation. Its pages 11–12 associate D and E with figures 26/27 and
+28/29 respectively. The text confirms the addressing follows the annotations
+on those figures, but it does not transcribe those annotations. Do not treat
+synthetic fixtures as a reproduction of these two cases until the topology
+and interface labels in the figures have been inspected.
+
+Added a synthetic asymmetric-RIP regression: a passive transit interface
+receives peer updates without transmitting them, installs the expected
+/24 with metric 2, and an echo still fails because the peer lacks a return
+route. No static fallback is configured.

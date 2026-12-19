@@ -499,6 +499,43 @@ mod tests {
     }
 
     #[test]
+    fn passive_transit_learns_without_advertising_or_using_static_fallback() {
+        let (mut project, [client, r0, transit, r1, lan, _]) = lab05a();
+        for (router, passive) in [(r0, vec![r0.port, transit.port]), (r1, vec![lan.port])] {
+            project
+                .set_running_static_routes(router.node, Table::default())
+                .unwrap();
+            project
+                .set_running_rip_config(
+                    router.node,
+                    netlab_topology::rip::Config::new(
+                        vec![Network::new(Ipv4Addr::UNSPECIFIED, 0).unwrap()],
+                        passive,
+                    ),
+                )
+                .unwrap();
+        }
+        let mut session = rip::Session::new(&project).unwrap();
+        session.advance(Tick(70 * TICKS_PER_SECOND)).unwrap();
+        let server_lan = Network::containing(SERVER, 24).unwrap();
+        let client_lan = Network::containing(CLIENT, 24).unwrap();
+        assert!(session.routes(r0.node).any(|(prefix, route)| {
+            prefix == server_lan && route.next_hop == TRANSIT_RIGHT && route.metric == 2
+        }));
+        assert!(
+            !session
+                .routes(r1.node)
+                .any(|(prefix, _)| prefix == client_lan)
+        );
+        assert!(session.trace().iter().any(|entry| matches!(entry.action,
+            Action::DatagramDelivered { at, port, .. } if at == transit && port.get() == 520)));
+        assert!(!session.trace().iter().any(|entry| matches!(entry.action,
+            Action::Sent { from, protocol: Protocol::Udp { destination, .. }, .. }
+            if from == transit && destination.get() == 520)));
+        assert!(session.echo(client.node, SERVER).unwrap().rtt.is_none());
+    }
+
+    #[test]
     fn rip_probe_combines_dhcp_gateway_and_port_changes_without_resetting_clock() {
         let (mut project, [pc, r0, transit, r1, _, _]) = lab05a();
         for router in [r0, r1] {
