@@ -3,7 +3,7 @@ use crate::{
     Applied, Command, CopperWiring, DhcpPool, DnsConfig, Endpoint, Error, Medium, NodeId, Profile,
     RouterDhcp, Topology,
 };
-use crate::{acl, http, rip, routing};
+use crate::{acl, http, inspect, rip, routing};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -144,6 +144,8 @@ pub struct PortConfig {
     switch_vlan: Option<SwitchConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acl: Option<acl::Config>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inspect: Option<inspect::Config>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -783,6 +785,38 @@ impl Project {
             .any(|config| config.running.acl.is_some() || config.startup.acl.is_some())
     }
 
+    fn accepts_inspection(&self, node: NodeId, config: &inspect::Config) -> bool {
+        self.node(node)
+            .is_some_and(|device| device.profile == Profile::Router)
+            && config
+                .ports()
+                .all(|port| self.permits_interface_ipv4(Endpoint { node, port }))
+    }
+
+    pub fn inspection(&self, node: NodeId, startup: bool) -> Option<&inspect::Config> {
+        self.config_for(node, startup)?.inspect.as_ref()
+    }
+
+    pub fn set_running_inspection(
+        &mut self,
+        node: NodeId,
+        config: inspect::Config,
+    ) -> Result<(), Error> {
+        if !self.accepts_inspection(node, &config) {
+            return Err(Error::InvalidInspection);
+        }
+        self.configs.entry(node).or_default().running.inspect =
+            (config != inspect::Config::default()).then_some(config);
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_inspection(&self) -> bool {
+        self.configs
+            .values()
+            .any(|config| config.running.inspect.is_some() || config.startup.inspect.is_some())
+    }
+
     fn accepts_hostname(&self, node: NodeId) -> bool {
         self.node(node)
             .is_some_and(|node| matches!(node.profile, Profile::Router | Profile::Switch))
@@ -1117,6 +1151,10 @@ impl Project {
                         })
                         || ports.acl.as_ref().is_some_and(|cfg| {
                             *cfg == acl::Config::default() || !self.accepts_acl(node, cfg)
+                        })
+                        || ports.inspect.as_ref().is_some_and(|cfg| {
+                            *cfg == inspect::Config::default()
+                                || !self.accepts_inspection(node, cfg)
                         })
                 })
                 || self.configs.insert(node, config).is_some()

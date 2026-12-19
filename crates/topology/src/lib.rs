@@ -4,6 +4,7 @@ mod dhcp;
 mod dhcp_router;
 mod dns;
 pub mod http;
+pub mod inspect;
 mod project;
 pub mod rip;
 pub mod routing;
@@ -137,6 +138,7 @@ pub enum Error {
     InvalidCopperSettings,
     InvalidSwitchVlan,
     InvalidAcl,
+    InvalidInspection,
 
     InvalidSerialClock,
     InvalidName,

@@ -26,6 +26,7 @@ const RIPV2_CONFIG: &str = "ripv2-config";
 const ROUTER_DHCP: &str = "router-dhcp";
 const SWITCH_VLAN: &str = "switch-vlan-config";
 const IPV4_ACL: &str = "ipv4-acl";
+const IPV4_INSPECTION: &str = "ipv4-inspection";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -99,6 +100,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_rip_settings(), RIPV2_CONFIG),
         (project.has_switch_vlan(), SWITCH_VLAN),
         (project.has_acl(), IPV4_ACL),
+        (project.has_inspection(), IPV4_INSPECTION),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -218,6 +220,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | RIPV2_CONFIG
                     | SWITCH_VLAN
                     | IPV4_ACL
+                    | IPV4_INSPECTION
             )
         })
     {
@@ -361,6 +364,51 @@ mod tests {
         reopened.restore_startup(router).unwrap();
         assert_eq!(reopened.device_hostname(router, false), Some("Saved"));
         assert_eq!(reopened.interface_ipv4(port, false), Some(ipv4));
+    }
+
+    #[test]
+    fn inspection_persists_policy_and_bindings_without_runtime_state() {
+        use netlab_topology::{
+            acl::Direction,
+            inspect::{Config, Protocols},
+        };
+        let mut project = Project::from_topology(fixture());
+        let Applied::NodeAdded(router) = project
+            .apply(Command::Add {
+                profile: Profile::Router,
+                name: "R0".into(),
+                position: Position { x: 0, y: 0 },
+            })
+            .unwrap()
+        else {
+            panic!("expected router")
+        };
+        let mut policy = Config::default();
+        policy
+            .set_policy(
+                "traffic".into(),
+                Protocols {
+                    icmp: true,
+                    tcp: true,
+                },
+            )
+            .unwrap();
+        policy.bind(0, Direction::In, Some("traffic")).unwrap();
+        project
+            .set_running_inspection(router, policy.clone())
+            .unwrap();
+        project.copy_running_to_startup(router).unwrap();
+        project
+            .set_running_inspection(router, Config::default())
+            .unwrap();
+        assert_eq!(required_features(&project), vec![IPV4_INSPECTION]);
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert!(reopened.inspection(router, false).is_none());
+        assert_eq!(reopened.inspection(router, true), Some(&policy));
+        reopened.restore_startup(router).unwrap();
+        assert_eq!(reopened.inspection(router, false), Some(&policy));
     }
 
     #[test]
