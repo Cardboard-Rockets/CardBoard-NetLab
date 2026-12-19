@@ -151,3 +151,16 @@ Server+PC, inbound option, A/NXDOMAIN, invalid hostname, no project edit
 from lookup and timeout when the service is disabled. Local gate: 95
 tests, Clippy, release build and 202 dependency licenses. Native visual
 and save/reopen checks remain pending, as do Router DHCP CLI and TCP/HTTP.
+
+## Mac native smoke: DHCP, DNS and CNL
+
+In the signed isolated QA app, configured Server IPv4 .2/24, a DHCP pool
+starting at .10 and DNS pointing to that server; enabled DNS and saved the
+A record lab.example. A directly connected PC got .10/24 in Automatic mode
+and showed DNS .2. In the native Command Prompt the A lookup returned .2
+with TTL 60, ping replied in two virtual ticks, and an unknown name
+returned NXDOMAIN. Saved and re-opened a new synthetic CNL in the temp
+directory; Automatic mode survived, no lease survived, and after
+requesting it again the A lookup returned the saved record. Disabled DNS
+timeout remains covered by the automated desktop test. No Cisco state was
+changed. This is native smoke, not LAB-03 completion (HTTP still pending).

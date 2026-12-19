@@ -390,7 +390,7 @@ impl ServerDesktop {
         for (name, record) in config.zone.iter() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "{} → {} · TTL {}",
+                    "{} · A · {} · TTL {}",
                     name.as_str(),
                     record.address,
                     record.ttl
