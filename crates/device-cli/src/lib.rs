@@ -13,6 +13,7 @@ pub enum Mode {
     Global,
     Interface(u16),
     Dhcp,
+    Rip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,14 @@ enum Op {
     ShowDhcpPools,
     ShowDhcpBindings,
     DhcpAbort,
+    RipEnter,
+    RipRemove,
+    RipVersion,
+    RipClassless,
+    RipNetwork,
+    RipUnnetwork,
+    RipPassive,
+    RipUnpassive,
     Exit,
     End,
 }
@@ -118,6 +127,7 @@ const P: u8 = 0b0010;
 const G: u8 = 0b0100;
 const I: u8 = 0b1000;
 const D: u8 = 0b10000;
+const R: u8 = 0b100000;
 
 impl Spec {
     fn available(self, mode: Mode, profile: Profile) -> bool {
@@ -146,11 +156,67 @@ impl Op {
                 | Self::AddRoute
                 | Self::RemoveRoute
                 | Self::ShowRoutes
+                | Self::RipEnter
+                | Self::RipRemove
+                | Self::RipVersion
+                | Self::RipClassless
+                | Self::RipNetwork
+                | Self::RipUnnetwork
+                | Self::RipPassive
+                | Self::RipUnpassive
         )
     }
 }
 
 const REGISTRY: &[Spec] = &[
+    Spec {
+        words: &["router", "rip"],
+        op: Op::RipEnter,
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "router", "rip"],
+        op: Op::RipRemove,
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["version"],
+        op: Op::RipVersion,
+        args: 1,
+        modes: R,
+    },
+    Spec {
+        words: &["no", "auto-summary"],
+        op: Op::RipClassless,
+        args: 0,
+        modes: R,
+    },
+    Spec {
+        words: &["network"],
+        op: Op::RipNetwork,
+        args: 1,
+        modes: R,
+    },
+    Spec {
+        words: &["no", "network"],
+        op: Op::RipUnnetwork,
+        args: 1,
+        modes: R,
+    },
+    Spec {
+        words: &["passive-interface"],
+        op: Op::RipPassive,
+        args: 1,
+        modes: R,
+    },
+    Spec {
+        words: &["no", "passive-interface"],
+        op: Op::RipUnpassive,
+        args: 1,
+        modes: R,
+    },
     Spec {
         words: &["abort"],
         op: Op::DhcpAbort,
@@ -323,13 +389,13 @@ const REGISTRY: &[Spec] = &[
         words: &["exit"],
         op: Op::Exit,
         args: 0,
-        modes: U | P | G | I | D,
+        modes: U | P | G | I | D | R,
     },
     Spec {
         words: &["end"],
         op: Op::End,
         args: 0,
-        modes: G | I | D,
+        modes: G | I | D | R,
     },
 ];
 
@@ -341,6 +407,7 @@ impl Mode {
             Self::Global => G,
             Self::Interface(_) => I,
             Self::Dhcp => D,
+            Self::Rip => R,
         }
     }
 }
@@ -521,6 +588,9 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
             );
         }
     }
+    if let Some(model) = project.rip_config(device, startup) {
+        rip::write_config(&mut output, profile, model);
+    }
     if let Some(model) = project.router_dhcp(device, startup) {
         dhcp::write_config(&mut output, model);
     }
@@ -529,6 +599,7 @@ fn config_text(project: &Project, device: NodeId, profile: Profile, startup: boo
 
 mod config;
 mod dhcp;
+mod rip;
 
 pub use config::{ConfigError, ConfigPlan, export_config, preflight_config};
 
@@ -546,6 +617,7 @@ impl Session {
             Mode::Global => "(config)#",
             Mode::Interface(_) => "(config-if)#",
             Mode::Dhcp => "(dhcp-config)#",
+            Mode::Rip => "(config-router)#",
         };
         Some(format!("{name}{suffix}"))
     }
@@ -609,7 +681,7 @@ impl Session {
                 matches.push((*word).to_owned());
             } else {
                 match (spec.op, depth - spec.words.len()) {
-                    (Op::Interface, 0) => {
+                    (Op::Interface | Op::RipPassive | Op::RipUnpassive, 0) => {
                         for (port, _, short, number) in interfaces(node.profile) {
                             let name = interface_name(node.profile, port).unwrap_or_default();
                             let alias = format!("{short}0/{number}");
@@ -639,6 +711,10 @@ impl Session {
                             && input.last().is_some_and(|arg| parse_ipv4(*arg).is_ok()) =>
                     {
                         matches.push("<end IPv4 address (optional)>".into())
+                    }
+                    (Op::RipVersion, 0) => matches.push("2".into()),
+                    (Op::RipNetwork | Op::RipUnnetwork, 0) if partial.is_none() => {
+                        matches.push("<network IPv4 or CIDR>".into());
                     }
                     (Op::DhcpNetwork, 0) if partial.is_none() => {
                         matches.push("<network IPv4>".into())
@@ -726,6 +802,16 @@ impl Session {
             self.commit_dhcp(project, device, input[0].column)?;
         }
         match op {
+            Op::RipEnter
+            | Op::RipRemove
+            | Op::RipVersion
+            | Op::RipClassless
+            | Op::RipNetwork
+            | Op::RipUnnetwork
+            | Op::RipPassive
+            | Op::RipUnpassive => {
+                self.execute_rip(project, device, op, argument, input[0].column)?;
+            }
             Op::DhcpEnter
             | Op::DhcpRemove
             | Op::DhcpExclude
@@ -763,7 +849,7 @@ impl Session {
                 self.mode = match self.mode {
                     Mode::User | Mode::Privileged => Mode::User,
                     Mode::Global => Mode::Privileged,
-                    Mode::Interface(_) | Mode::Dhcp => Mode::Global,
+                    Mode::Interface(_) | Mode::Dhcp | Mode::Rip => Mode::Global,
                 }
             }
             Op::Interface => {

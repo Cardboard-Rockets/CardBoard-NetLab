@@ -1142,8 +1142,8 @@ fn config_diagnostic(error: netlab_device_cli::ConfigError, locale: Locale) -> S
     use netlab_device_cli::ConfigError;
     let (en, ru) = match error {
         ConfigError::TooLarge => (
-            "Configuration exceeds 32 KiB",
-            "Размер конфигурации больше 32 КиБ",
+            "Configuration exceeds 48 KiB",
+            "Размер конфигурации больше 48 КиБ",
         ),
         ConfigError::TooManyLines => (
             "Configuration exceeds 384 lines",

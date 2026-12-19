@@ -19,3 +19,9 @@ advertisements, and session-local ICMP forwarding. A two-router regression
 exercises learned delivery in both directions, actual traceroute hops,
 interface withdrawal/recovery and unchanged saved input. Native UI and
 the broader original lab set are still pending.
+
+The virtual router CLI now accepts `router rip`, `version 2`,
+`no auto-summary`, `network`, and `passive-interface` with removals.
+A bare IPv4 selector is IOS-style classful; explicit canonical CIDR is a
+NetLab extension. Updates always preserve the actual subnet masks. Tested
+configuration export, preflight import, and independent startup state.
