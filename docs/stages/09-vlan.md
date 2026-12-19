@@ -37,3 +37,13 @@ same-VLAN data succeeds, cross-VLAN ARP never reaches the other host,
 pruning VLAN 3 leaves VLAN 2 operational, and restored membership works.
 Identical virtual source MACs are independently learned per VLAN. These
 are packet-level tests, not the original full LAB-08A/B walkthroughs.
+
+CLI checkpoint: switch-only VLAN creation, name and removal, config-vlan
+prompt, access/trunk mode, access/native VID and all/none/add/remove trunk
+allow-list operations. Comma lists and inclusive ranges are validated
+before any mutation. Show commands distinguish VLAN membership from
+configured trunk allow-lists; no router-on-a-stick or trunk negotiation is
+implied. FastEthernet aliases for switch lab scripts resolve to the existing
+virtual copper ports. Export and preflight round-trip both allow-list forms
+and preserve startup configuration. Text import/export retains the existing
+bounded document limit; CNL holds the whole supported model.
