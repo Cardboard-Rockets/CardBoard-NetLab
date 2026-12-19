@@ -176,3 +176,22 @@ Gate review at this checkpoint:
 - TEST-SIM-01: time/pause/step/filter checked natively for a single snapshot
   probe. Persistent multi-traffic/project simulation is not claimed.
 - Full Stage 04 acceptance stays open pending link/UI scope and evidence.
+
+### Copper pinout and native CNL round trip
+- Cable inspector offers Auto, Straight-through and Crossover. Ethernet ports
+  have an independent, on-by-default Auto-MDI/MDIX setting. In this simplified
+  wiring model, switches use MDIX and the other profiles use MDI when fixed.
+  With both ends fixed, like pinouts require crossover and unlike pinouts
+  require straight-through; an adaptive end accepts either. Auto cable selects
+  compatible wiring. This is not a PHY waveform or a vendor-specific speed/duplex
+  profile. Reference: [Cisco Auto-MDIX link-state table](https://www.cisco.com/c/en/us/td/docs/routers/connectedgrid/switch_module_swcg/cgr-esm-configuration/config_interfaces.html).
+- Wrong wiring stops frame transmission before ARP, shows a distinct cable/port
+  operational state and produces WiringMismatch events. Explicit wiring or fixed
+  ports require the copper-wiring CNL feature; legacy defaults are omitted.
+- Native macOS: disabled Auto-MDI/MDIX on both connected PCs; straight cable
+  showed a pinout mismatch and no ARP reply after the retry budget. Switched to
+  crossover, got an echo reply in 2 ticks, saved to a throwaway CNL, closed,
+  reopened, confirmed Crossover + Link up and got the same 2-tick reply again.
+- 53 automated tests passed; offline Clippy, release build, dev app and 201
+  dependency license checks passed. Device power and final Stage 04 gate review
+  are still open.

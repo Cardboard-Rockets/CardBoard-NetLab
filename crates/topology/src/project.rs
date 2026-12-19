@@ -1,4 +1,4 @@
-use crate::{Applied, Command, Endpoint, Error, Medium, NodeId, Profile, Topology};
+use crate::{Applied, Command, CopperWiring, Endpoint, Error, Medium, NodeId, Profile, Topology};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,6 +15,7 @@ pub enum LinkState {
     SerialNeedsClock,
     SpeedMismatch,
     DuplexMismatch,
+    WiringMismatch,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +50,9 @@ pub struct CopperSettings {
     pub speed_mbps: u16,
     pub duplex: Duplex,
     pub mtu: u16,
+    /// When true, use the fixed pinout of the device profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_mdi: bool,
 }
 
 impl Default for CopperSettings {
@@ -57,6 +61,7 @@ impl Default for CopperSettings {
             speed_mbps: 0,
             duplex: Duplex::Auto,
             mtu: 1500,
+            fixed_mdi: false,
         }
     }
 }
@@ -254,12 +259,42 @@ impl Project {
                 LinkState::SerialNeedsClock
             }
             Medium::Copper => self
-                .copper_settings(endpoint, false)?
-                .negotiate(self.copper_settings(other, false)?)
+                .negotiate_copper(endpoint, other, cable.copper_wiring)?
                 .err()
                 .unwrap_or(LinkState::Up),
             _ => LinkState::Up,
         })
+    }
+
+    /// Deliberately simplified pinout: switch ports are MDIX, other ports MDI.
+    /// Auto wiring selects the equivalent matching cable; a port with Auto-MDIX
+    /// enabled can adapt to either explicit cable. This is not a PHY waveform model.
+    pub fn negotiate_copper(
+        &self,
+        from: Endpoint,
+        to: Endpoint,
+        wiring: CopperWiring,
+    ) -> Option<Result<(u16, Duplex), LinkState>> {
+        let a = self.copper_settings(from, false)?;
+        let b = self.copper_settings(to, false)?;
+        if a.fixed_mdi && b.fixed_mdi && wiring != CopperWiring::Auto {
+            let from_mdix = self.node(from.node)?.profile == Profile::Switch;
+            let to_mdix = self.node(to.node)?.profile == Profile::Switch;
+            if (from_mdix == to_mdix) != (wiring == CopperWiring::Crossover) {
+                return Some(Err(LinkState::WiringMismatch));
+            }
+        }
+        Some(a.negotiate(b))
+    }
+
+    pub fn has_copper_wiring(&self) -> bool {
+        self.links()
+            .any(|(_, link)| link.copper_wiring != CopperWiring::Auto)
+            || self.configs.values().any(|config| {
+                [&config.running, &config.startup]
+                    .into_iter()
+                    .any(|ports| ports.copper.values().any(|value| value.fixed_mdi))
+            })
     }
 
     fn copper_port(&self, endpoint: Endpoint) -> bool {

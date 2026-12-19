@@ -113,6 +113,11 @@ enum Text {
     OperSerialClock,
     OperSpeedMismatch,
     OperDuplexMismatch,
+    OperWiringMismatch,
+    CopperWiring,
+    CopperStraight,
+    CopperCrossover,
+    AutoMdix,
     Ethernet,
     EthernetAuto,
     EthernetSpeed,
@@ -316,6 +321,14 @@ impl Locale {
                 "Serial link needs clock",
                 "Для Serial нужна тактовая частота",
             ),
+            OperWiringMismatch => (
+                "Copper pinout does not match",
+                "Распайка медного кабеля не подходит",
+            ),
+            CopperWiring => ("Copper wiring", "Распайка кабеля"),
+            CopperStraight => ("Straight-through", "Прямой"),
+            CopperCrossover => ("Crossover", "Перекрёстный"),
+            AutoMdix => ("Auto-MDI/MDIX", "Авто MDI/MDIX"),
             OperSpeedMismatch => ("Port speeds do not match", "Скорости портов не совпадают"),
             OperDuplexMismatch => (
                 "Port duplex settings do not match",
@@ -1360,6 +1373,36 @@ impl Desktop {
                     {
                         ui.label(tr(Text::AdminDown));
                     }
+                    if cable.medium == Medium::Copper {
+                        use netlab_topology::CopperWiring;
+                        let mut wiring = cable.copper_wiring;
+                        let label = |wiring| {
+                            tr(match wiring {
+                                CopperWiring::Auto => Text::EthernetAuto,
+                                CopperWiring::StraightThrough => Text::CopperStraight,
+                                CopperWiring::Crossover => Text::CopperCrossover,
+                            })
+                        };
+                        ui.label(tr(Text::CopperWiring));
+                        egui::ComboBox::from_id_salt(("copper-wiring", id.get()))
+                            .selected_text(label(wiring))
+                            .show_ui(ui, |ui| {
+                                for choice in [
+                                    CopperWiring::Auto,
+                                    CopperWiring::StraightThrough,
+                                    CopperWiring::Crossover,
+                                ] {
+                                    ui.selectable_value(&mut wiring, choice, label(choice));
+                                }
+                            });
+                        if wiring != cable.copper_wiring {
+                            self.workspace
+                                .change(Change::SetCopperWiring { link: id, wiring });
+                        }
+                        if let Some(state) = self.workspace.topology.link_state(cable.ends[0]) {
+                            ui.label(tr(link_state_label(state)));
+                        }
+                    }
                     if ui.button(tr(Text::Disconnect)).clicked() {
                         self.workspace.change(Change::Disconnect(id));
                         self.selected_cable = None;
@@ -2144,6 +2187,13 @@ fn copper_settings_editor(
             format!("{speed} Mbps")
         }
     };
+    let mut auto_mdix = !config.fixed_mdi;
+    if ui
+        .checkbox(&mut auto_mdix, locale.get(Text::AutoMdix))
+        .changed()
+    {
+        config.fixed_mdi = !auto_mdix;
+    }
     ui.label(locale.get(Text::EthernetSpeed));
     egui::ComboBox::from_id_salt("speed")
         .selected_text(label_speed(config.speed_mbps))
@@ -2192,6 +2242,7 @@ fn link_state_label(state: netlab_topology::LinkState) -> Text {
         LinkState::SerialNeedsClock => Text::OperSerialClock,
         LinkState::SpeedMismatch => Text::OperSpeedMismatch,
         LinkState::DuplexMismatch => Text::OperDuplexMismatch,
+        LinkState::WiringMismatch => Text::OperWiringMismatch,
     }
 }
 

@@ -7,7 +7,7 @@ mod wire;
 use netlab_simulation_core::{
     Applied, Command, DeviceId, Engine, EventId, Limits, MICROS_PER_TICK, Step, Tick,
 };
-use netlab_topology::{Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
+use netlab_topology::{CopperWiring, Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -72,6 +72,7 @@ pub enum Drop {
     MtuExceeded,
     SpeedMismatch,
     DuplexMismatch,
+    WiringMismatch,
     InvalidFrame,
     BadFrameCheckSequence,
     UdpPortUnbound,
@@ -345,7 +346,7 @@ struct Lab<'a> {
     project: Cow<'a, Project>,
     engine: Engine,
     devices: BTreeMap<NodeId, DeviceId>,
-    neighbors: BTreeMap<Endpoint, Endpoint>,
+    neighbors: BTreeMap<Endpoint, (Endpoint, CopperWiring)>,
     tx_available: BTreeMap<Endpoint, Tick>,
     hosts: BTreeMap<Endpoint, HostState>,
     learned: BTreeMap<(NodeId, Mac), Timed<Endpoint>>,
@@ -598,8 +599,8 @@ fn start_probe<'a>(
         .filter(|(_, link)| link.medium == Medium::Copper)
     {
         let [a, b] = link.ends;
-        neighbors.insert(a, b);
-        neighbors.insert(b, a);
+        neighbors.insert(a, (b, link.copper_wiring));
+        neighbors.insert(b, (a, link.copper_wiring));
     }
     let mut lab = Lab {
         engine,
@@ -806,7 +807,7 @@ impl Lab<'_> {
     }
 
     fn emit(&mut self, from: Endpoint, frame: Frame) {
-        let Some(to) = self.neighbors.get(&from).copied() else {
+        let Some((to, wiring)) = self.neighbors.get(&from).copied() else {
             self.frame_drop(from, Drop::Disconnected);
             return;
         };
@@ -828,14 +829,22 @@ impl Lab<'_> {
             return;
         };
         use netlab_topology::{Duplex, LinkState};
-        let (speed, duplex) = match tx.negotiate(rx) {
-            Ok(valid) => valid,
-            Err(LinkState::SpeedMismatch) => {
+        let (speed, duplex) = match self.project.negotiate_copper(from, to, wiring) {
+            Some(Ok(valid)) => valid,
+            Some(Err(LinkState::WiringMismatch)) => {
+                self.frame_drop(from, Drop::WiringMismatch);
+                return;
+            }
+            Some(Err(LinkState::SpeedMismatch)) => {
                 self.frame_drop(from, Drop::SpeedMismatch);
                 return;
             }
-            Err(_) => {
+            Some(Err(LinkState::DuplexMismatch)) => {
                 self.frame_drop(from, Drop::DuplexMismatch);
+                return;
+            }
+            _ => {
+                self.frame_drop(from, Drop::UnsupportedDevice);
                 return;
             }
         };
@@ -1305,6 +1314,7 @@ mod tests {
             speed_mbps: 10,
             duplex: Duplex::Half,
             mtu: 1500,
+            fixed_mdi: false,
         };
         project.set_running_copper(a.port, slow).unwrap();
         assert_eq!(run(&project).rtt, Some(Tick(28)));
@@ -1360,6 +1370,60 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn incompatible_copper_wiring_blocks_frames_before_arp_and_auto_mdix_recovers() {
+        use netlab_topology::{Command as Edit, CopperSettings, LinkState};
+        let (mut project, hosts) = training_topology().unwrap();
+        let [a, b] = hosts;
+        let (link_id, cable) = project
+            .links()
+            .find(|(_, cable)| cable.ends.contains(&a.port))
+            .map(|(id, cable)| (id, *cable))
+            .unwrap();
+        for end in cable.ends {
+            project
+                .set_running_copper(
+                    end,
+                    CopperSettings {
+                        fixed_mdi: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let run = |project: &Project| run_echo(project, &hosts, a.port, b.address).unwrap();
+        let change = |project: &mut Project, wiring| {
+            project
+                .apply(Edit::SetCopperWiring {
+                    link: link_id,
+                    wiring,
+                })
+                .unwrap()
+        };
+        for wiring in [CopperWiring::Auto, CopperWiring::StraightThrough] {
+            change(&mut project, wiring);
+            assert_eq!(project.link_state(a.port), Some(LinkState::Up));
+            assert!(run(&project).rtt.is_some());
+        }
+        change(&mut project, CopperWiring::Crossover);
+        assert!(
+            cable
+                .ends
+                .iter()
+                .all(|&end| project.link_state(end) == Some(LinkState::WiringMismatch))
+        );
+        let failure = run(&project);
+        assert!(failure.rtt.is_none());
+        assert_eq!(failure.ports[&a.port].frames_sent, 0);
+        assert!(failure.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason: Drop::WiringMismatch } if at == a.port)));
+        project
+            .set_running_copper(a.port, CopperSettings::default())
+            .unwrap();
+        assert_eq!(project.link_state(a.port), Some(LinkState::Up));
+        assert!(run(&project).rtt.is_some());
     }
 
     #[test]

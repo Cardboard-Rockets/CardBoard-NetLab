@@ -15,6 +15,7 @@ const VERSION: u32 = 2;
 const HOST_IPV4: &str = "host-ipv4";
 const SERIAL_CLOCK: &str = "serial-clock";
 const COPPER_PORT: &str = "copper-port";
+const COPPER_WIRING: &str = "copper-wiring";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -77,6 +78,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_host_ipv4(), HOST_IPV4),
         (project.has_serial_clock(), SERIAL_CLOCK),
         (project.has_copper_settings(), COPPER_PORT),
+        (project.has_copper_wiring(), COPPER_WIRING),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -179,10 +181,12 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         || manifest.minimum_reader_version > manifest.schema_version
         || manifest.minimum_reader_version > VERSION
         || (manifest.schema_version == 1 && !manifest.required_features.is_empty())
-        || manifest
-            .required_features
-            .iter()
-            .any(|feature| !matches!(feature.as_str(), HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT))
+        || manifest.required_features.iter().any(|feature| {
+            !matches!(
+                feature.as_str(),
+                HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT | COPPER_WIRING
+            )
+        })
     {
         return Err(Error::Unsupported);
     }
@@ -274,6 +278,46 @@ mod tests {
             })
             .unwrap();
         topology
+    }
+
+    #[test]
+    fn copper_wiring_declares_its_feature_and_preserves_fixed_ports() {
+        use netlab_topology::{CopperSettings, CopperWiring, LinkState};
+        let mut project = Project::from_topology(fixture());
+        let (id, ends) = project
+            .links()
+            .next()
+            .map(|(id, link)| (id, link.ends))
+            .unwrap();
+        assert!(required_features(&project).is_empty());
+        for end in ends {
+            project
+                .set_running_copper(
+                    end,
+                    CopperSettings {
+                        fixed_mdi: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            project.copy_running_to_startup(end.node).unwrap();
+        }
+        project
+            .apply(Command::SetCopperWiring {
+                link: id,
+                wiring: CopperWiring::Crossover,
+            })
+            .unwrap();
+        assert_eq!(
+            required_features(&project),
+            vec![COPPER_PORT, COPPER_WIRING]
+        );
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert!(ends.into_iter().all(|end| reopened.link_state(end)
+            == Some(LinkState::WiringMismatch)
+            && reopened.copper_settings(end, true).unwrap().fixed_mdi));
     }
 
     #[test]
@@ -418,6 +462,7 @@ mod tests {
             speed_mbps: 10,
             duplex: Duplex::Half,
             mtu: 576,
+            fixed_mdi: false,
         };
         assert!(
             project

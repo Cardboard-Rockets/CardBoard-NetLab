@@ -91,10 +91,28 @@ pub struct Node {
     pub position: Position,
 }
 
+/// Pin pairing of a virtual copper Ethernet cable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CopperWiring {
+    #[default]
+    Auto,
+    StraightThrough,
+    Crossover,
+}
+
+impl CopperWiring {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Link {
     pub ends: [Endpoint; 2],
     pub medium: Medium,
+    #[serde(default, skip_serializing_if = "CopperWiring::is_auto")]
+    pub copper_wiring: CopperWiring,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -135,6 +153,10 @@ pub enum Command {
         a: Endpoint,
         b: Endpoint,
         cable: Option<Medium>,
+    },
+    SetCopperWiring {
+        link: LinkId,
+        wiring: CopperWiring,
     },
     Disconnect(LinkId),
 }
@@ -228,6 +250,12 @@ impl Topology {
                 b: link.ends[1],
                 cable: Some(link.medium),
             })?;
+            if !link.copper_wiring.is_auto() {
+                topology.apply(Command::SetCopperWiring {
+                    link: id,
+                    wiring: link.copper_wiring,
+                })?;
+            }
         }
         topology.next_link = snapshot.next_link;
         Ok(topology)
@@ -355,9 +383,24 @@ impl Topology {
                 self.next_link = self.next_link.checked_add(1).ok_or(Error::IdExhausted)?;
                 let mut ends = [a, b];
                 ends.sort_unstable();
-                self.links.insert(id, Link { ends, medium });
+                self.links.insert(
+                    id,
+                    Link {
+                        ends,
+                        medium,
+                        copper_wiring: CopperWiring::Auto,
+                    },
+                );
                 self.occupied.extend(ends);
                 Ok(Applied::LinkAdded(id))
+            }
+            Command::SetCopperWiring { link, wiring } => {
+                let link = self.links.get_mut(&link).ok_or(Error::UnknownLink)?;
+                if link.medium != Medium::Copper {
+                    return Err(Error::WrongCable);
+                }
+                link.copper_wiring = wiring;
+                Ok(Applied::Updated)
             }
             Command::Disconnect(id) => {
                 self.remove_link(id)?;
