@@ -1,3 +1,4 @@
+use crate::http;
 use crate::{
     Applied, Command, CopperWiring, DhcpPool, DnsConfig, Endpoint, Error, Medium, NodeId, Profile,
     RouterDhcp, Topology,
@@ -122,6 +123,8 @@ pub struct PortConfig {
     router_dhcp: Option<RouterDhcp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dns: Option<DnsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http: Option<http::Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -637,7 +640,7 @@ impl Project {
         self.dhcp_pool(end, startup).map(Cow::Borrowed)
     }
 
-    fn permits_dns_service(&self, node: NodeId) -> bool {
+    fn permits_server_services(&self, node: NodeId) -> bool {
         self.node(node)
             .is_some_and(|device| device.profile == Profile::Server)
     }
@@ -651,7 +654,7 @@ impl Project {
         node: NodeId,
         config: Option<DnsConfig>,
     ) -> Result<(), Error> {
-        if !self.permits_dns_service(node) {
+        if !self.permits_server_services(node) {
             return Err(Error::InvalidDnsEndpoint);
         }
         self.configs.entry(node).or_default().running.dns = config;
@@ -663,6 +666,29 @@ impl Project {
         self.configs
             .values()
             .any(|config| config.running.dns.is_some() || config.startup.dns.is_some())
+    }
+
+    pub fn http_config(&self, node: NodeId, startup: bool) -> Option<&http::Config> {
+        self.config_for(node, startup)?.http.as_ref()
+    }
+
+    pub fn set_running_http_config(
+        &mut self,
+        node: NodeId,
+        config: Option<http::Config>,
+    ) -> Result<(), Error> {
+        if !self.permits_server_services(node) {
+            return Err(Error::InvalidHttpEndpoint);
+        }
+        self.configs.entry(node).or_default().running.http = config;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_http_settings(&self) -> bool {
+        self.configs
+            .values()
+            .any(|config| config.running.http.is_some() || config.startup.http.is_some())
     }
 
     pub fn has_host_ipv4(&self) -> bool {
@@ -843,8 +869,11 @@ impl Project {
                             || !settings.valid()
                             || *settings == CopperSettings::default()
                     })
-                || ((config.running.dns.is_some() || config.startup.dns.is_some())
-                    && !self.permits_dns_service(node))
+                || ((config.running.dns.is_some()
+                    || config.startup.dns.is_some()
+                    || config.running.http.is_some()
+                    || config.startup.http.is_some())
+                    && !self.permits_server_services(node))
                 || [&config.running, &config.startup].into_iter().any(|ports| {
                     ports.router_dhcp.as_ref().is_some_and(|model| {
                         model.is_empty()

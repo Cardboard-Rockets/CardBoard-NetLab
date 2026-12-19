@@ -20,6 +20,7 @@ const DEVICE_POWER: &str = "device-power";
 const DEVICE_CLI: &str = "device-cli-config";
 const DHCP_SETTINGS: &str = "dhcp-settings";
 const DNS_SETTINGS: &str = "dns-settings";
+const HTTP_SETTINGS: &str = "http-settings";
 const ROUTER_DHCP: &str = "router-dhcp";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
@@ -89,6 +90,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_dhcp_settings(), DHCP_SETTINGS),
         (project.has_dns_settings(), DNS_SETTINGS),
         (project.has_router_dhcp_settings(), ROUTER_DHCP),
+        (project.has_http_settings(), HTTP_SETTINGS),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -203,6 +205,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | DHCP_SETTINGS
                     | DNS_SETTINGS
                     | ROUTER_DHCP
+                    | HTTP_SETTINGS
             )
         })
     {
@@ -631,6 +634,84 @@ mod tests {
                 .with_configuration(snapshot)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn virtual_http_files_round_trip_and_follow_running_startup_separation() {
+        use netlab_topology::http::{Config, Path as WebPath};
+        let mut project = Project::from_topology(fixture());
+        let client = project
+            .nodes()
+            .find(|(_, n)| n.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        assert!(
+            project
+                .set_running_http_config(client, Some(Config::default()))
+                .is_err()
+        );
+        let Applied::NodeAdded(server) = project
+            .apply(Command::Add {
+                profile: Profile::Server,
+                name: "Web".into(),
+                position: Position { x: 30, y: 30 },
+            })
+            .unwrap()
+        else {
+            panic!("server missing")
+        };
+        let request = WebPath::parse("/").unwrap();
+        let index = WebPath::parse("/index.html").unwrap();
+        let mut config = Config {
+            enabled: true,
+            ..Default::default()
+        };
+        config
+            .files
+            .put(index.clone(), "<h1>Original</h1>".into())
+            .unwrap();
+        project
+            .set_running_http_config(server, Some(config.clone()))
+            .unwrap();
+        project.copy_running_to_startup(server).unwrap();
+        config.enabled = false;
+        config.files.put(index, "<h1>Edited</h1>".into()).unwrap();
+        project
+            .set_running_http_config(server, Some(config))
+            .unwrap();
+        assert_eq!(required_features(&project), vec![HTTP_SETTINGS]);
+        let encoded = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut restored = read_from(encoded).unwrap().project;
+        assert_eq!(restored, project);
+        let running = restored.http_config(server, false).unwrap();
+        assert!(!running.enabled);
+        assert_eq!(running.files.get(&request), Some("<h1>Edited</h1>"));
+        restored.restore_startup(server).unwrap();
+        let running = restored.http_config(server, false).unwrap();
+        assert!(running.enabled);
+        assert_eq!(running.files.get(&request), Some("<h1>Original</h1>"));
+        let wrong_profile = format!(
+            r#"[[{},{{"running":{{"disabled_ports":[],"http":{{"enabled":true,"files":[]}}}},"startup":{{"disabled_ports":[]}}}}]]"#,
+            client.get()
+        );
+        let snapshot =
+            serde_json::from_str::<netlab_topology::ConfigurationSnapshot>(&wrong_profile).unwrap();
+        assert!(project.with_configuration(snapshot).is_err());
+    }
+
+    #[test]
+    fn virtual_http_rejects_malformed_or_duplicate_archive_entries() {
+        use netlab_topology::http::Config;
+        for files in [
+            serde_json::json!([["/../index.html", "a"]]),
+            serde_json::json!([["/index.html", "x".repeat(1201)]]),
+            serde_json::json!([["/index.html", "a"], ["/index.html", "b"]]),
+        ] {
+            assert!(
+                serde_json::from_value::<Config>(serde_json::json!({"enabled":true,"files":files}))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
