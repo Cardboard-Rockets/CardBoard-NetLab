@@ -37,6 +37,7 @@ pub enum ErrorKind {
     InvalidDhcpPool,
     InvalidDhcpExclusion,
     StaleDhcpDraft,
+    DhcpRuntimeUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,14 @@ impl Error {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reply {
     pub output: String,
+}
+
+/// Read-only state provided by the owning virtual runtime, not project configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DhcpBinding {
+    pub address: Ipv4Addr,
+    pub client_mac: [u8; 6],
+    pub expires_at_tick: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,6 +96,7 @@ enum Op {
     DhcpRouter,
     DhcpDns,
     ShowDhcpPools,
+    ShowDhcpBindings,
     DhcpAbort,
     Exit,
     End,
@@ -128,6 +138,7 @@ impl Op {
                 | Self::DhcpRouter
                 | Self::DhcpDns
                 | Self::ShowDhcpPools
+                | Self::ShowDhcpBindings
                 | Self::DhcpAbort
         )
     }
@@ -181,6 +192,12 @@ const REGISTRY: &[Spec] = &[
         op: Op::DhcpDns,
         args: 1,
         modes: D,
+    },
+    Spec {
+        words: &["show", "ip", "dhcp", "binding"],
+        op: Op::ShowDhcpBindings,
+        args: 0,
+        modes: P,
     },
     Spec {
         words: &["show", "ip", "dhcp", "pool"],
@@ -637,6 +654,18 @@ impl Session {
         device: NodeId,
         line: &str,
     ) -> Result<Reply, Error> {
+        self.execute_with_bindings(project, device, line, None)
+    }
+
+    /// The caller supplies authoritative bindings for this device only.
+    /// None means this interpreter is not attached to a simulated runtime.
+    pub fn execute_with_bindings(
+        &mut self,
+        project: &mut Project,
+        device: NodeId,
+        line: &str,
+        bindings: Option<&[DhcpBinding]>,
+    ) -> Result<Reply, Error> {
         let Some(node) = project.node(device) else {
             return Err(Error::new(ErrorKind::DeviceNotSupported, 1));
         };
@@ -665,6 +694,24 @@ impl Session {
             | Op::DhcpRouter
             | Op::DhcpDns
             | Op::ShowDhcpPools => self.execute_dhcp(project, device, op, argument, &mut reply)?,
+            Op::ShowDhcpBindings => {
+                let rows = bindings.ok_or(Error::new(
+                    ErrorKind::DhcpRuntimeUnavailable,
+                    input[0].column,
+                ))?;
+                let _ = writeln!(
+                    reply.output,
+                    "IP address       Client ID           Expiry tick"
+                );
+                for row in rows {
+                    let [a, b, c, d, e, f] = row.client_mac;
+                    let _ = writeln!(
+                        reply.output,
+                        "{:<16} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}   {}",
+                        row.address, row.expires_at_tick
+                    );
+                }
+            }
             Op::DhcpAbort => {
                 self.dhcp = None;
                 self.mode = Mode::Global;

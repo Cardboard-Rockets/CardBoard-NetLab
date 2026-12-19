@@ -763,6 +763,15 @@ impl<'a> DhcpSession<'a> {
         Ok(service)
     }
 
+    pub fn service_endpoint(&self) -> Endpoint {
+        self.receiver
+    }
+
+    /// Active server-side bindings only; pending offers are not leases.
+    pub fn bindings(&self) -> impl Iterator<Item = (dhcp::ClientId, dhcp::Lease)> + '_ {
+        self.book.bindings()
+    }
+
     pub fn time(&self) -> Tick {
         self.now
     }

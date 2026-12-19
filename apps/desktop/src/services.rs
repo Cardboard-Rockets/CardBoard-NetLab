@@ -551,3 +551,72 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod router_binding_tests {
+    use super::*;
+    use crate::{Change, DeviceTerminal, Kind};
+    use netlab_simulation_core::Tick;
+
+    #[test]
+    fn router_console_shows_only_its_active_runtime_bindings() {
+        let mut ws = Workspace::new();
+        ws.add(Kind::Router);
+        let id = ws.selected.unwrap();
+        ws.add(Kind::Router);
+        let unrelated = ws.selected.unwrap();
+        ws.add(Kind::Pc);
+        let client = ws.selected.unwrap();
+        let endpoints = |node| Endpoint { node, port: 0 };
+        assert!(ws.change(Change::Connect {
+            a: endpoints(id),
+            b: endpoints(client),
+            cable: None
+        }));
+        assert!(ws.auto_ipv4(client, true));
+        let mut term = DeviceTerminal::default();
+        for line in [
+            "enable",
+            "configure terminal",
+            "interface g0/0",
+            "ip address 10.10.0.1 255.255.255.0",
+            "exit",
+            "ip dhcp excluded-address 10.10.0.1 10.10.0.9",
+            "ip dhcp pool student",
+            "network 10.10.0.0 255.255.255.0",
+            "default-router 10.10.0.1",
+            "end",
+        ] {
+            term.input = line.into();
+            term.execute(&mut ws, id, Locale::En);
+        }
+
+        let report = ws.acquire_ipv4(client).unwrap();
+        let address = report.address.unwrap().lease;
+        assert_eq!(address.address, Ipv4Addr::new(10, 10, 0, 10));
+        let before = ws.revision;
+        let mut show = |ws: &mut Workspace, node| {
+            term.input = "show ip dhcp binding".into();
+            let start = term.transcript.len();
+            term.execute(ws, node, Locale::En);
+            term.transcript
+                .iter()
+                .skip(start)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let output = show(&mut ws, id);
+        assert!(output.contains("10.10.0.10"));
+        assert!(output.contains(&address.expires.0.to_string()));
+        assert!(!show(&mut ws, unrelated).contains("10.10.0.10"));
+        ws.dhcp
+            .as_mut()
+            .unwrap()
+            .1
+            .advance(Tick(address.expires.0))
+            .unwrap();
+        assert!(!show(&mut ws, id).contains("10.10.0.10"));
+        assert_eq!(ws.revision, before);
+    }
+}

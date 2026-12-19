@@ -1082,7 +1082,26 @@ impl DeviceTerminal {
             .unwrap_or_default();
         self.append(format!("{prompt} {line}"));
         let previous = workspace.topology.clone();
-        match self.session.execute(&mut workspace.topology, id, &line) {
+        let bindings: Vec<_> = workspace
+            .dhcp
+            .as_ref()
+            .filter(|(revision, runtime)| {
+                *revision == workspace.revision && runtime.service_endpoint().node == id
+            })
+            .into_iter()
+            .flat_map(|(_, runtime)| runtime.bindings())
+            .map(|(client, lease)| netlab_device_cli::DhcpBinding {
+                address: lease.address,
+                client_mac: client.0,
+                expires_at_tick: lease.expires.0,
+            })
+            .collect();
+        match self.session.execute_with_bindings(
+            &mut workspace.topology,
+            id,
+            &line,
+            Some(&bindings),
+        ) {
             Ok(reply) => {
                 workspace.record_if_changed(previous);
                 for line in reply.output.lines() {

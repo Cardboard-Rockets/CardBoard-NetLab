@@ -212,3 +212,10 @@ An end-to-end CLI + packet test acquired five addresses and pinged in
 both directions; malformed input and overlapping pools did not change
 the running configuration. Show ip dhcp pool reports declarations only.
 Runtime bindings, native Router QA and completion of LAB-04 remain open.
+
+The router console now also shows live server-side bindings from its
+own virtual workspace revision via `show ip dhcp binding`. No pending,
+expired or other router's leases appear. The standalone config interpreter
+correctly reports that it has no runtime rather than inventing bindings.
+An automated desktop test verifies real allocation and expiry without
+any saved configuration changes. Native router QA is still pending.

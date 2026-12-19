@@ -78,6 +78,12 @@ impl LeaseBook {
         self.active.get(&client).map(|entry| entry.lease)
     }
 
+    pub fn bindings(&self) -> impl Iterator<Item = (ClientId, Lease)> + '_ {
+        self.active
+            .iter()
+            .map(|(&client, active)| (client, active.lease))
+    }
+
     /// The caller reserves addresses already in use by configured virtual
     /// interfaces. This is not a substitute for later conflict detection.
     pub fn offer(
