@@ -85,8 +85,18 @@ pub struct Entry {
     pub action: Action,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PortCounters {
+    pub frames_sent: u32,
+    pub frames_received: u32,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub frame_drops: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EchoReport {
+    pub ports: BTreeMap<Endpoint, PortCounters>,
     pub rtt: Option<Tick>,
     pub trace: Vec<Entry>,
     pub trace_truncated: bool,
@@ -145,6 +155,7 @@ struct Lab<'a> {
     pending: BTreeMap<EventId, Delivery>,
     echo_data_len: usize,
     trace: Vec<Entry>,
+    counters: BTreeMap<Endpoint, PortCounters>,
     trace_truncated: bool,
     source: Endpoint,
     destination: Ipv4Addr,
@@ -295,6 +306,7 @@ pub fn run_echo_with_size(
         pending: BTreeMap::new(),
         echo_data_len,
         trace: Vec::new(),
+        counters: BTreeMap::new(),
         trace_truncated: false,
         source,
         destination,
@@ -303,7 +315,7 @@ pub fn run_echo_with_size(
         rtt: None,
     };
     if echo_data_len > wire::MAX_ECHO_DATA {
-        lab.drop(source, Drop::MtuExceeded);
+        lab.frame_drop(source, Drop::MtuExceeded);
     } else if same_network(eligible.address, destination, eligible.prefix) {
         let mac = lab.hosts.get(&source).ok_or(Error::UnknownSource)?.mac;
         lab.emit(
@@ -324,8 +336,13 @@ pub fn run_echo_with_size(
             budget -= 1;
             if let Some(delivery) = lab.pending.remove(&timer.id) {
                 match wire::decode(&delivery.bytes, delivery.remaining) {
-                    Ok(frame) => lab.receive(delivery.at, frame),
-                    Err(error) => lab.drop(delivery.at, frame_drop(error)),
+                    Ok(frame) => {
+                        let counters = lab.counters.entry(delivery.at).or_default();
+                        counters.frames_received += 1;
+                        counters.bytes_received += delivery.bytes.len() as u64;
+                        lab.receive(delivery.at, frame);
+                    }
+                    Err(error) => lab.frame_drop(delivery.at, frame_drop_reason(error)),
                 }
             }
         }
@@ -345,13 +362,14 @@ pub fn run_echo_with_size(
         lab.drop(source, Drop::OffSubnet);
     }
     Ok(EchoReport {
+        ports: lab.counters,
         rtt: lab.rtt,
         trace: lab.trace,
         trace_truncated: lab.trace_truncated,
     })
 }
 
-fn frame_drop(error: wire::Error) -> Drop {
+fn frame_drop_reason(error: wire::Error) -> Drop {
     if error == wire::Error::Mtu {
         Drop::MtuExceeded
     } else {
@@ -375,30 +393,35 @@ impl Lab<'_> {
         self.log(Action::Dropped { at, reason });
     }
 
+    fn frame_drop(&mut self, at: Endpoint, reason: Drop) {
+        self.counters.entry(at).or_default().frame_drops += 1;
+        self.drop(at, reason);
+    }
+
     fn emit(&mut self, from: Endpoint, frame: Frame) {
         let Some(to) = self.neighbors.get(&from).copied() else {
-            self.drop(from, Drop::Disconnected);
+            self.frame_drop(from, Drop::Disconnected);
             return;
         };
         for end in [from, to] {
             if self.project.enabled(end, false) != Some(true) {
-                self.drop(end, Drop::DisabledPort);
+                self.frame_drop(end, Drop::DisabledPort);
                 return;
             }
         }
         if frame.remaining == 0 {
-            self.drop(from, Drop::HopBudget);
+            self.frame_drop(from, Drop::HopBudget);
             return;
         }
         let bytes = match wire::encode(&frame) {
             Ok(bytes) => bytes,
             Err(error) => {
-                self.drop(from, frame_drop(error));
+                self.frame_drop(from, frame_drop_reason(error));
                 return;
             }
         };
         let Some(target) = self.devices.get(&to.node).copied() else {
-            self.drop(to, Drop::UnsupportedDevice);
+            self.frame_drop(to, Drop::UnsupportedDevice);
             return;
         };
         match self.engine.apply(Command::Schedule {
@@ -407,6 +430,9 @@ impl Lab<'_> {
             tag: 0,
         }) {
             Ok(Applied::Timer(id)) => {
+                let counters = self.counters.entry(from).or_default();
+                counters.frames_sent += 1;
+                counters.bytes_sent += bytes.len() as u64;
                 self.pending.insert(
                     id,
                     Delivery {
@@ -421,7 +447,7 @@ impl Lab<'_> {
                     protocol: frame.kind,
                 });
             }
-            _ => self.drop(from, Drop::QueueBudget),
+            _ => self.frame_drop(from, Drop::QueueBudget),
         }
     }
 
@@ -437,7 +463,7 @@ impl Lab<'_> {
                     self.host(at, host, frame);
                 }
             }
-            _ => self.drop(at, Drop::UnsupportedDevice),
+            _ => self.frame_drop(at, Drop::UnsupportedDevice),
         }
     }
 
@@ -578,6 +604,40 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_counters_account_for_virtual_frames_and_not_timeout_diagnostics() {
+        let (mut project, hosts) = training_topology().unwrap();
+        let [a, b] = hosts;
+        let run =
+            |project: &Project| run_echo_with_size(project, &hosts, a.port, b.address, 32).unwrap();
+        let success = run(&project);
+        assert_eq!(success.ports.len(), 4);
+        for counter in success.ports.values() {
+            assert_eq!(
+                *counter,
+                PortCounters {
+                    frames_sent: 2,
+                    frames_received: 2,
+                    bytes_sent: 134,
+                    bytes_received: 134,
+                    frame_drops: 0
+                }
+            );
+        }
+        project.set_running_port(b.port, false).unwrap();
+        let failed = run(&project);
+        assert_eq!(failed.ports[&b.port].frame_drops, 1);
+        assert_eq!(failed.ports[&b.port].frames_received, 0);
+        assert_eq!(failed.ports[&a.port].frame_drops, 0);
+        assert!(failed.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Dropped {
+                reason: Drop::NoArpReply,
+                ..
+            }
+        )));
+    }
 
     #[test]
     fn virtual_echo_enforces_mtu_before_queuing() {

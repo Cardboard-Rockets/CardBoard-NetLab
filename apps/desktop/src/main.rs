@@ -59,6 +59,10 @@ enum Text {
     EchoSize,
     EchoInvalidSize,
     EchoMtu,
+    EchoCounters,
+    EchoTx,
+    EchoRx,
+    EchoDrops,
     EchoDuplicate,
     HostAddress,
     HostApply,
@@ -173,6 +177,13 @@ impl Locale {
                 "Ethernet MTU exceeded: at most 1472 bytes of ICMP echo data.",
                 "Превышен MTU Ethernet: не более 1472 байт данных ICMP echo.",
             ),
+            EchoCounters => (
+                "Port counters for this run",
+                "Счётчики портов этого запуска",
+            ),
+            EchoTx => ("TX", "Передано"),
+            EchoRx => ("RX", "Получено"),
+            EchoDrops => ("Drops", "Сбросы"),
             EchoTarget => ("Destination IPv4", "IPv4 назначения"),
             EchoInvalidTarget => (
                 "Enter a valid IPv4 address different from the source.",
@@ -820,6 +831,30 @@ impl Desktop {
                         }
                         if report.trace_truncated {
                             ui.label(tr(Text::TraceTruncated));
+                        }
+                        if !report.ports.is_empty() {
+                            ui.collapsing(tr(Text::EchoCounters), |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("ping-ports")
+                                    .max_height(145.0)
+                                    .show(ui, |ui| {
+                                        for (port, c) in &report.ports {
+                                            ui.monospace(format!(
+                                                "{}:{}  {} {} / {} B  {} {} / {} B  {} {}",
+                                                port.node.get(),
+                                                port.port + 1,
+                                                tr(Text::EchoTx),
+                                                c.frames_sent,
+                                                c.bytes_sent,
+                                                tr(Text::EchoRx),
+                                                c.frames_received,
+                                                c.bytes_received,
+                                                tr(Text::EchoDrops),
+                                                c.frame_drops,
+                                            ));
+                                        }
+                                    });
+                            });
                         }
                         egui::ScrollArea::vertical()
                             .max_height(280.0)

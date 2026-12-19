@@ -48,3 +48,11 @@ and non-Echo ICMP are outside this checkpoint. No host network access was
 added. See [RFC 894](https://www.rfc-editor.org/rfc/rfc894) and
 [RFC 791](https://www.rfc-editor.org/rfc/rfc791).
 Full workspace gate: 33 tests passed; release and dev app built.
+
+Fourth checkpoint: the ping report and its expandable port table distinguish
+egress/ingress frames and bytes, and per-port frame drops. Byte counts include
+Ethernet padding, not the physical preamble or FCS; run summaries such as
+NoArpReply aren't counted again as lost frames. On Mac, the switch lab reported
+exactly 2/134 B sent and 2/134 B received on all four ports. With the destination
+port disabled, it showed zero deliveries and one drop on that port. Counters
+are per-run, not persistent interface statistics. Full workspace gate: 34 tests.
