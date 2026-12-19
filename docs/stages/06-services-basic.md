@@ -184,3 +184,16 @@ usable addresses of the connected subnet. A mismatched interface prefix
 does not get a pool. This is still a standalone model: project persistence,
 CLI mode, binding and the five-client packet lab are pending.
 Full local gate: 97 tests, Clippy, release build and 202 dependency licenses.
+
+## Router DHCP: persisted named settings and five-client packet gate
+
+Named pools and global exclusions now round-trip through CNL under
+`router-dhcp`, with independent running/startup; the effective pool binds
+only to a matching Router copper interface and prefix. Existing direct
+pools still load; trying to mix both representations on one running or
+startup config is rejected. Invalid overlap and wrong profiles are
+rejected. The real virtual packet engine gave five PCs .10–.14 through
+the switch; ACK advertised /24, gateway .1 and DNS .2, and PC-to-PC ping
+replied. This fixture uses typed settings, not the Router CLI, so LAB-04
+is not accepted yet. Full local gate: 100 tests, Clippy, release build
+and 202 reviewed dependency licenses.

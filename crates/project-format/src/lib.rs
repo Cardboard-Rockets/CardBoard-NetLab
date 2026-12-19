@@ -20,6 +20,7 @@ const DEVICE_POWER: &str = "device-power";
 const DEVICE_CLI: &str = "device-cli-config";
 const DHCP_SETTINGS: &str = "dhcp-settings";
 const DNS_SETTINGS: &str = "dns-settings";
+const ROUTER_DHCP: &str = "router-dhcp";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -87,6 +88,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_device_cli_configuration(), DEVICE_CLI),
         (project.has_dhcp_settings(), DHCP_SETTINGS),
         (project.has_dns_settings(), DNS_SETTINGS),
+        (project.has_router_dhcp_settings(), ROUTER_DHCP),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -200,6 +202,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | DEVICE_CLI
                     | DHCP_SETTINGS
                     | DNS_SETTINGS
+                    | ROUTER_DHCP
             )
         })
     {
@@ -542,6 +545,92 @@ mod tests {
             .set_running_host_ipv4(client, Some(manual))
             .unwrap();
         assert!(!restored.dhcp_client(client, false));
+    }
+
+    #[test]
+    fn router_dhcp_subnets_bind_to_exact_interfaces_after_reopen() {
+        use netlab_topology::{HostIpv4, RouterDhcp, RouterSubnet};
+        let mut project = Project::from_topology(fixture());
+        let Applied::NodeAdded(router) = project
+            .apply(Command::Add {
+                profile: Profile::Router,
+                name: "Router".into(),
+                position: Position { x: 30, y: 30 },
+            })
+            .unwrap()
+        else {
+            panic!("router missing")
+        };
+        let end = Endpoint {
+            node: router,
+            port: 0,
+        };
+        let ip = |last| std::net::Ipv4Addr::new(10, 10, 0, last);
+        let mut settings = RouterDhcp::default();
+        settings.exclude(ip(1), ip(9)).unwrap();
+        settings
+            .set_pool(
+                "Student",
+                RouterSubnet {
+                    network: ip(0),
+                    prefix: 24,
+                    gateway: Some(ip(1)),
+                    dns: Some(ip(2)),
+                },
+            )
+            .unwrap();
+        project
+            .set_running_router_dhcp(router, settings.clone())
+            .unwrap();
+        assert!(project.effective_dhcp_pool(end, false).is_none());
+        project
+            .set_running_interface_ipv4(end, Some(HostIpv4::new(ip(1), 24).unwrap()))
+            .unwrap();
+        project.copy_running_to_startup(router).unwrap();
+        project
+            .set_running_router_dhcp(router, RouterDhcp::default())
+            .unwrap();
+        assert_eq!(required_features(&project), vec![DEVICE_CLI, ROUTER_DHCP]);
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut restored = read_from(archive).unwrap().project;
+        assert_eq!(restored, project);
+        assert!(restored.effective_dhcp_pool(end, false).is_none());
+        assert_eq!(restored.router_dhcp(router, true), Some(&settings));
+        restored.restore_startup(router).unwrap();
+        let effective = restored.effective_dhcp_pool(end, false).unwrap();
+        assert_eq!(effective.offers().next(), Some(ip(10)));
+        let legacy = netlab_topology::DhcpPool::new(ip(10), 24, 2, None, None, &[]).unwrap();
+        let before = restored.clone();
+        assert!(
+            restored
+                .set_running_dhcp_pool(end, Some(legacy.clone()))
+                .is_err()
+        );
+        assert_eq!(restored, before);
+        restored
+            .set_running_router_dhcp(router, RouterDhcp::default())
+            .unwrap();
+        restored.set_running_dhcp_pool(end, Some(legacy)).unwrap();
+        let before = restored.clone();
+        assert!(restored.set_running_router_dhcp(router, settings).is_err());
+        assert_eq!(restored, before);
+    }
+
+    #[test]
+    fn rejects_overlapping_and_mixed_router_dhcp_storage() {
+        use netlab_topology::{ConfigurationSnapshot, RouterDhcp};
+        let subnet = |network, prefix| serde_json::json!({"network":network,"prefix":prefix,"gateway":null,"dns":null});
+        let overlapping = serde_json::json!({
+            "pools":[["lab",subnet("10.10.0.0",24)],["other",subnet("10.10.0.128",25)]], "exclusions":[]
+        });
+        assert!(serde_json::from_value::<RouterDhcp>(overlapping).is_err());
+        let wrong_device = r#"[[1,{"running":{"disabled_ports":[],"router_dhcp":{"pools":[],"exclusions":[["10.10.0.1","10.10.0.9"]]}},"startup":{"disabled_ports":[]}}]]"#;
+        let snapshot = serde_json::from_str::<ConfigurationSnapshot>(wrong_device).unwrap();
+        assert!(
+            Project::from_topology(fixture())
+                .with_configuration(snapshot)
+                .is_err()
+        );
     }
 
     #[test]

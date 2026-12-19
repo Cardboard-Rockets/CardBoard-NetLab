@@ -755,8 +755,8 @@ impl<'a> DhcpSession<'a> {
     /// Only clients whose running mode is DHCP may acquire addresses.
     pub fn configured(project: &'a Project, receiver: Endpoint) -> Result<Self, Error> {
         let pool = project
-            .dhcp_pool(receiver, false)
-            .cloned()
+            .effective_dhcp_pool(receiver, false)
+            .map(Cow::into_owned)
             .ok_or(Error::InvalidDhcpService)?;
         let mut service = Self::new(project, receiver, pool)?;
         service.require_client_mode = true;
@@ -908,8 +908,8 @@ impl DhcpSession<'static> {
     /// editable workspace. Invalidate this runtime when that revision changes.
     pub fn configured_snapshot(project: Project, receiver: Endpoint) -> Result<Self, Error> {
         let pool = project
-            .dhcp_pool(receiver, false)
-            .cloned()
+            .effective_dhcp_pool(receiver, false)
+            .map(Cow::into_owned)
             .ok_or(Error::InvalidDhcpService)?;
         let mut service = Self::with_project(Cow::Owned(project), receiver, pool)?;
         service.require_client_mode = true;
@@ -2044,6 +2044,89 @@ mod tests {
             session.resolve(client, &name, 1),
             Err(dns::Error::NoDnsOption)
         );
+    }
+
+    #[test]
+    fn five_virtual_pcs_acquire_from_named_router_pool_and_can_ping() {
+        use netlab_topology::{Applied, Command, Position, RouterDhcp, RouterSubnet};
+        let (mut project, first, router) = discovery_fixture(Profile::Router);
+        let switch = project
+            .nodes()
+            .find(|(_, n)| n.profile == Profile::Switch)
+            .unwrap()
+            .0;
+        let second = project
+            .nodes()
+            .find(|(id, n)| *id != first.node && n.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        let mut clients = vec![
+            first,
+            Endpoint {
+                node: second,
+                port: 0,
+            },
+        ];
+        for i in 3..6 {
+            let Applied::NodeAdded(node) = project
+                .apply(Command::Add {
+                    profile: Profile::Computer,
+                    name: format!("Extra PC {i}"),
+                    position: Position {
+                        x: 180 + i32::from(i) * 80,
+                        y: 170,
+                    },
+                })
+                .unwrap()
+            else {
+                panic!("PC missing")
+            };
+            let pc = Endpoint { node, port: 0 };
+            project
+                .apply(Command::Connect {
+                    a: pc,
+                    b: Endpoint {
+                        node: switch,
+                        port: i,
+                    },
+                    cable: None,
+                })
+                .unwrap();
+            clients.push(pc);
+        }
+        let ip = |last| Ipv4Addr::new(10, 10, 0, last);
+        project
+            .set_running_interface_ipv4(router, Some(HostIpv4::new(ip(1), 24).unwrap()))
+            .unwrap();
+        let mut config = RouterDhcp::default();
+        config.exclude(ip(1), ip(9)).unwrap();
+        config
+            .set_pool(
+                "student",
+                RouterSubnet {
+                    network: ip(0),
+                    prefix: 24,
+                    gateway: Some(ip(1)),
+                    dns: Some(ip(2)),
+                },
+            )
+            .unwrap();
+        project
+            .set_running_router_dhcp(router.node, config)
+            .unwrap();
+        for pc in &clients {
+            project.set_running_dhcp_client(pc.node, true).unwrap();
+        }
+        let mut service = DhcpSession::configured(&project, router).unwrap();
+        for (i, pc) in clients.iter().enumerate() {
+            let report = service.acquire(*pc, i as u32 + 1).unwrap();
+            let lease = report.address.unwrap();
+            assert_eq!(lease.lease.address, ip(10 + i as u8));
+            assert_eq!(lease.prefix, 24);
+            assert_eq!(lease.router, Some(ip(1)));
+            assert_eq!(lease.dns, Some(ip(2)));
+        }
+        assert!(service.echo(first, ip(14)).unwrap().rtt.is_some());
     }
 
     #[test]

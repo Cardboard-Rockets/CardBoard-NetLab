@@ -116,7 +116,7 @@ impl Workspace {
                         port: port as u16,
                     })
                 })
-                .filter(|&end| self.topology.dhcp_pool(end, false).is_some());
+                .filter(|&end| self.topology.effective_dhcp_pool(end, false).is_some());
             let end = candidates.next().ok_or(DhcpProblem::NoService)?;
             if candidates.next().is_some() {
                 return Err(DhcpProblem::ManyServices);

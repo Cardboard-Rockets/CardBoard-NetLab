@@ -1,9 +1,10 @@
 use crate::{
     Applied, Command, CopperWiring, DhcpPool, DnsConfig, Endpoint, Error, Medium, NodeId, Profile,
-    Topology,
+    RouterDhcp, Topology,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
 };
@@ -117,6 +118,8 @@ pub struct PortConfig {
     dhcp_client: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dhcp_pools: BTreeMap<u16, DhcpPool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    router_dhcp: Option<RouterDhcp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dns: Option<DnsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -571,7 +574,11 @@ impl Project {
         if !self.permits_dhcp_service(end) {
             return Err(Error::InvalidDhcpEndpoint);
         }
-        let pools = &mut self.configs.entry(end.node).or_default().running.dhcp_pools;
+        let running = &mut self.configs.entry(end.node).or_default().running;
+        if pool.is_some() && running.router_dhcp.is_some() {
+            return Err(Error::InvalidDhcpEndpoint);
+        }
+        let pools = &mut running.dhcp_pools;
         if let Some(pool) = pool {
             pools.insert(end.port, pool);
         } else {
@@ -587,6 +594,47 @@ impl Project {
                 .into_iter()
                 .any(|ports| ports.dhcp_client || !ports.dhcp_pools.is_empty())
         })
+    }
+
+    pub fn router_dhcp(&self, node: NodeId, startup: bool) -> Option<&RouterDhcp> {
+        self.config_for(node, startup)?.router_dhcp.as_ref()
+    }
+
+    pub fn set_running_router_dhcp(
+        &mut self,
+        node: NodeId,
+        model: RouterDhcp,
+    ) -> Result<(), Error> {
+        if !self
+            .node(node)
+            .is_some_and(|device| device.profile == Profile::Router)
+        {
+            return Err(Error::InvalidDhcpEndpoint);
+        }
+        let running = &mut self.configs.entry(node).or_default().running;
+        if !model.is_empty() && !running.dhcp_pools.is_empty() {
+            return Err(Error::InvalidDhcpEndpoint);
+        }
+        running.router_dhcp = (!model.is_empty()).then_some(model);
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_router_dhcp_settings(&self) -> bool {
+        self.configs.values().any(|config| {
+            config.running.router_dhcp.is_some() || config.startup.router_dhcp.is_some()
+        })
+    }
+
+    pub fn effective_dhcp_pool(&self, end: Endpoint, startup: bool) -> Option<Cow<'_, DhcpPool>> {
+        if !self.permits_dhcp_service(end) {
+            return None;
+        }
+        if let Some(router) = self.router_dhcp(end.node, startup) {
+            let ip = self.interface_ipv4(end, startup)?;
+            return router.pool_for(ip).map(Cow::Owned);
+        }
+        self.dhcp_pool(end, startup).map(Cow::Borrowed)
     }
 
     fn permits_dns_service(&self, node: NodeId) -> bool {
@@ -798,7 +846,13 @@ impl Project {
                 || ((config.running.dns.is_some() || config.startup.dns.is_some())
                     && !self.permits_dns_service(node))
                 || [&config.running, &config.startup].into_iter().any(|ports| {
-                    (ports.dhcp_client
+                    ports.router_dhcp.as_ref().is_some_and(|model| {
+                        model.is_empty()
+                            || self
+                                .node(node)
+                                .is_none_or(|device| device.profile != Profile::Router)
+                            || !ports.dhcp_pools.is_empty()
+                    }) || (ports.dhcp_client
                         && (!self.permits_dhcp_client(node) || ports.host_ipv4.is_some()))
                         || ports
                             .dhcp_pools

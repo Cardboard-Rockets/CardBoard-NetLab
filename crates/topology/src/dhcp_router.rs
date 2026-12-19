@@ -37,7 +37,8 @@ impl RouterSubnet {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Settings", into = "Settings")]
 pub struct RouterDhcp {
     pools: BTreeMap<String, RouterSubnet>,
     exclusions: Vec<(Ipv4Addr, Ipv4Addr)>,
@@ -132,6 +133,50 @@ impl RouterDhcp {
             })
             .collect();
         subnet.pool(&exclusions).ok()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    pools: Vec<(String, RouterSubnet)>,
+    exclusions: Vec<(Ipv4Addr, Ipv4Addr)>,
+}
+
+impl TryFrom<Settings> for RouterDhcp {
+    type Error = String;
+
+    fn try_from(value: Settings) -> Result<Self, Self::Error> {
+        if value.pools.len() > MAX_POOLS || value.exclusions.len() > MAX_EXCLUSIONS {
+            return Err("Too many router DHCP entries".into());
+        }
+        let mut router = Self::default();
+        for (name, spec) in value.pools {
+            if router.subnet(&name).is_some() {
+                return Err("Duplicate router DHCP pool".into());
+            }
+            router
+                .set_pool(&name, spec)
+                .map_err(|why| format!("Invalid router DHCP pool: {why:?}"))?;
+        }
+        for (from, to) in value.exclusions {
+            if router.exclusions.binary_search(&(from, to)).is_ok() {
+                return Err("Duplicate router DHCP exclusion".into());
+            }
+            router
+                .exclude(from, to)
+                .map_err(|why| format!("Invalid router DHCP exclusion: {why:?}"))?;
+        }
+        Ok(router)
+    }
+}
+
+impl From<RouterDhcp> for Settings {
+    fn from(router: RouterDhcp) -> Self {
+        Self {
+            pools: router.pools.into_iter().collect(),
+            exclusions: router.exclusions,
+        }
     }
 }
 
