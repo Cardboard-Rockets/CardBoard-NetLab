@@ -1,12 +1,47 @@
-use crate::{Applied, Command, Endpoint, Error, Medium, NodeId, Topology};
+use crate::{Applied, Command, Endpoint, Error, Medium, NodeId, Profile, Topology};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+};
 
 /// Persisted configuration only. No socket, timer, or learning-table state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortConfig {
     disabled_ports: BTreeSet<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_ipv4: Option<HostIpv4>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostIpv4 {
+    address: Ipv4Addr,
+    prefix: u8,
+}
+
+impl HostIpv4 {
+    pub fn new(address: Ipv4Addr, prefix: u8) -> Result<Self, Error> {
+        if prefix > 32 || !Self::valid_address(address) {
+            return Err(Error::InvalidIpv4);
+        }
+        Ok(Self { address, prefix })
+    }
+
+    pub fn valid_address(address: Ipv4Addr) -> bool {
+        !address.is_unspecified()
+            && !address.is_broadcast()
+            && !address.is_multicast()
+            && !address.is_loopback()
+    }
+
+    pub fn address(self) -> Ipv4Addr {
+        self.address
+    }
+    pub fn prefix(self) -> u8 {
+        self.prefix
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +156,42 @@ impl Project {
         Ok(())
     }
 
+    fn accepts_host_ipv4(&self, node: NodeId) -> bool {
+        self.node(node)
+            .is_some_and(|node| matches!(node.profile, Profile::Computer | Profile::Server))
+    }
+
+    pub fn host_ipv4(&self, node: NodeId, startup: bool) -> Option<HostIpv4> {
+        let config = self.configs.get(&node)?;
+        if startup {
+            config.startup.host_ipv4
+        } else {
+            config.running.host_ipv4
+        }
+    }
+
+    pub fn set_running_host_ipv4(
+        &mut self,
+        node: NodeId,
+        value: Option<HostIpv4>,
+    ) -> Result<(), Error> {
+        if !self.accepts_host_ipv4(node) {
+            return Err(Error::InvalidIpv4);
+        }
+        if let Some(value) = value {
+            HostIpv4::new(value.address, value.prefix)?;
+        }
+        self.configs.entry(node).or_default().running.host_ipv4 = value;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_host_ipv4(&self) -> bool {
+        self.configs
+            .values()
+            .any(|config| config.running.host_ipv4.is_some() || config.startup.host_ipv4.is_some())
+    }
+
     pub fn copy_running_to_startup(&mut self, node: NodeId) -> Result<(), Error> {
         if self.node(node).is_none() {
             return Err(Error::UnknownNode);
@@ -173,6 +244,13 @@ impl Project {
                     .iter()
                     .chain(&config.startup.disabled_ports)
                     .any(|&port| !self.configurable(Endpoint { node, port }))
+                || [config.running.host_ipv4, config.startup.host_ipv4]
+                    .into_iter()
+                    .flatten()
+                    .any(|ip| {
+                        !self.accepts_host_ipv4(node)
+                            || HostIpv4::new(ip.address, ip.prefix).is_err()
+                    })
                 || self.configs.insert(node, config).is_some()
             {
                 return Err(Error::InvalidSnapshot);

@@ -12,6 +12,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const FORMAT: &str = "CardBoard NetLab";
 const VERSION: u32 = 2;
+const HOST_IPV4: &str = "host-ipv4";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -74,7 +75,11 @@ pub fn write_to<W: Write + Seek>(writer: W, project: &Project) -> Result<W, Erro
         format: FORMAT.into(),
         schema_version: VERSION,
         minimum_reader_version: VERSION,
-        required_features: vec![],
+        required_features: if project.has_host_ipv4() {
+            vec![HOST_IPV4.into()]
+        } else {
+            vec![]
+        },
     })?;
     let topology = serde_json::to_vec(&project.snapshot())?;
     let configs = serde_json::to_vec(&project.configuration_snapshot())?;
@@ -163,7 +168,8 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         || manifest.minimum_reader_version == 0
         || manifest.minimum_reader_version > manifest.schema_version
         || manifest.minimum_reader_version > VERSION
-        || !manifest.required_features.is_empty()
+        || !(manifest.required_features.is_empty()
+            || (manifest.schema_version == VERSION && manifest.required_features == [HOST_IPV4]))
     {
         return Err(Error::Unsupported);
     }
@@ -178,6 +184,9 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                 .map_err(Error::Topology)?;
         }
         _ => return Err(Error::Invalid("configuration member or checksum mismatch")),
+    }
+    if project.has_host_ipv4() == manifest.required_features.is_empty() {
+        return Err(Error::Invalid("host IPv4 feature mismatch"));
     }
     Ok(Opened { project, migrated })
 }
@@ -300,6 +309,31 @@ mod tests {
         opened.project.restore_startup(pc).unwrap();
         assert_eq!(opened.project.enabled(endpoint, false), Some(false));
         assert_eq!(opened.project.links().count(), 1);
+    }
+
+    #[test]
+    fn host_addresses_survive_save_restore_and_startup_copy() {
+        use netlab_topology::HostIpv4;
+        let mut project = Project::from_topology(fixture());
+        let host = project
+            .nodes()
+            .find(|(_, n)| n.profile == Profile::Computer)
+            .unwrap()
+            .0;
+        let first = HostIpv4::new("192.0.2.10".parse().unwrap(), 24).unwrap();
+        let second = HostIpv4::new("198.51.100.10".parse().unwrap(), 27).unwrap();
+        project.set_running_host_ipv4(host, Some(first)).unwrap();
+        project.copy_running_to_startup(host).unwrap();
+        project.set_running_host_ipv4(host, Some(second)).unwrap();
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut restored = read_from(archive).unwrap().project;
+        assert_eq!(restored, project);
+        assert_eq!(restored.host_ipv4(host, false), Some(second));
+        assert_eq!(restored.host_ipv4(host, true), Some(first));
+        restored.restore_startup(host).unwrap();
+        assert_eq!(restored.host_ipv4(host, false), Some(first));
+        assert!(HostIpv4::new("127.0.0.1".parse().unwrap(), 24).is_err());
+        assert!(HostIpv4::new("192.0.2.1".parse().unwrap(), 33).is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! No host I/O. One bounded lab probe per run; deliberately no routing or wire codec.
 
 use netlab_simulation_core::{Applied, Command, DeviceId, Engine, EventId, Limits, Step, Tick};
-use netlab_topology::{Endpoint, Medium, NodeId, Profile, Project};
+use netlab_topology::{Endpoint, HostIpv4, Medium, NodeId, Profile, Project};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
@@ -146,16 +146,37 @@ struct Lab<'a> {
     rtt: Option<Tick>,
 }
 
-fn valid_address(address: Ipv4Addr) -> bool {
-    !address.is_unspecified()
-        && !address.is_broadcast()
-        && !address.is_multicast()
-        && !address.is_loopback()
-}
-
 fn same_network(a: Ipv4Addr, b: Ipv4Addr, prefix: u8) -> bool {
     let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
     u32::from(a) & mask == u32::from(b) & mask
+}
+
+/// Runs an echo in the user's project without changing configuration or time.
+pub fn project_echo(
+    project: &Project,
+    source: NodeId,
+    destination: Ipv4Addr,
+) -> Result<EchoReport, Error> {
+    let hosts: Vec<_> = project
+        .nodes()
+        .filter_map(|(node, _)| {
+            let ip = project.host_ipv4(node, false)?;
+            Some(Host {
+                port: Endpoint { node, port: 0 },
+                address: ip.address(),
+                prefix: ip.prefix(),
+            })
+        })
+        .collect();
+    run_echo(
+        project,
+        &hosts,
+        Endpoint {
+            node: source,
+            port: 0,
+        },
+        destination,
+    )
 }
 
 /// Runs a single local-subnet echo on a project snapshot. Only PC/server Copper
@@ -173,7 +194,7 @@ pub fn run_echo(
         .iter()
         .find(|host| host.port == source)
         .ok_or(Error::UnknownSource)?;
-    if !valid_address(destination) || destination == eligible.address {
+    if !HostIpv4::valid_address(destination) || destination == eligible.address {
         return Err(Error::InvalidDestination);
     }
     let mut engine = Engine::new(Limits {
@@ -201,7 +222,7 @@ pub fn run_echo(
         if !matches!(node.profile, Profile::Computer | Profile::Server)
             || host.port.port != 0
             || host.prefix > 32
-            || !valid_address(host.address)
+            || !HostIpv4::valid_address(host.address)
         {
             return Err(Error::InvalidHost);
         }
@@ -494,6 +515,36 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_ping_uses_current_saved_hosts_and_preserves_the_project() {
+        let (mut project, [source, target]) = training_topology().unwrap();
+        assert_eq!(
+            project_echo(&project, source.port.node, target.address),
+            Err(Error::UnknownSource)
+        );
+        for host in [source, target] {
+            project
+                .set_running_host_ipv4(
+                    host.port.node,
+                    Some(HostIpv4::new(host.address, host.prefix).unwrap()),
+                )
+                .unwrap();
+        }
+        let snapshot = project.clone();
+        let report = project_echo(&project, source.port.node, target.address).unwrap();
+        assert_eq!(report.rtt, Some(Tick(4)));
+        assert_eq!(project, snapshot);
+        project
+            .set_running_host_ipv4(target.port.node, None)
+            .unwrap();
+        assert_eq!(
+            project_echo(&project, source.port.node, target.address)
+                .unwrap()
+                .rtt,
+            None
+        );
+    }
 
     #[test]
     fn echo_passes_through_all_four_protocols_and_learns_switch_ports() {
