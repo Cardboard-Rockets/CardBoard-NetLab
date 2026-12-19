@@ -237,3 +237,19 @@ there is no reply, with deterministic gaps of four and eight virtual
 seconds. Retries reuse the transaction, have traced attempt numbers and
 do not run for an exhausted pool or after success. No sleep or host
 network is involved. Desktop remains a single-pool, 64-device runtime.
+
+## Mac native smoke: Router CLI, runtime bindings and CNL
+
+In the signed isolated QA app, entered the LAB-04 configuration in the
+Router 01 terminal and directly connected one PC. The PC GUI showed
+10.10.0.10/24 with gateway .1 and DNS .2. The PC prompt renewed the
+address, released it, showed no configured IPv4, then acquired .10 again.
+The router's live binding displayed the same .10 and the PC's virtual
+MAC. `write memory`, removal from running config and `reload` restored
+the pool. Saved a new synthetic CNL and reopened it: Automatic mode
+persisted, the old lease did not, and a fresh request acquired .10.
+The five-PC switch topology and bidirectional PC ping were checked
+through the exact CLI sequence in the automated integration test, not
+through five native windows. The full local gate passed (110 tests,
+Clippy, release build and 202 dependency licenses); no Cisco state changed.
+LAB-02/03 and remaining Stage 06 work are not accepted yet.
