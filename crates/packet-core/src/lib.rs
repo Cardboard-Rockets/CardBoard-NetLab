@@ -15,6 +15,12 @@ const FRAME_HOPS: u8 = 32;
 const MAX_PENDING: NonZeroUsize = NonZeroUsize::new(2048).unwrap();
 const MAX_STEPS: usize = 4096;
 const MAX_TRACE: usize = 8192;
+const ARP_ATTEMPTS: u8 = 3;
+const ARP_RETRY: Tick = Tick(80);
+const MAC_LIFETIME: Tick = Tick(300);
+const ARP_LIFETIME: Tick = Tick(600);
+const DELIVER_FRAME: u32 = 0;
+const RESOLVE_NEIGHBOR: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Host {
@@ -68,6 +74,10 @@ pub enum Action {
     },
     Learned {
         at: Endpoint,
+    },
+    ArpRetry {
+        at: Endpoint,
+        attempt: u8,
     },
     Dropped {
         at: Endpoint,
@@ -145,13 +155,28 @@ struct HostState {
     mac: Mac,
 }
 
+#[derive(Clone, Copy)]
+struct Timed<T> {
+    value: T,
+    seen: Tick,
+}
+
+impl<T: Copy> Timed<T> {
+    fn fresh(&self, now: Tick, lifetime: Tick) -> Option<T> {
+        (now.0.saturating_sub(self.seen.0) < lifetime.0).then_some(self.value)
+    }
+}
+
 struct Lab<'a> {
     project: &'a Project,
     engine: Engine,
     devices: BTreeMap<NodeId, DeviceId>,
     neighbors: BTreeMap<Endpoint, Endpoint>,
     hosts: BTreeMap<Endpoint, HostState>,
-    learned: BTreeMap<(NodeId, Mac), Endpoint>,
+    learned: BTreeMap<(NodeId, Mac), Timed<Endpoint>>,
+    arp_cache: BTreeMap<(Endpoint, Ipv4Addr), Timed<Mac>>,
+    arp_timer: Option<EventId>,
+    arp_attempts: u8,
     pending: BTreeMap<EventId, Delivery>,
     echo_data_len: usize,
     trace: Vec<Entry>,
@@ -303,6 +328,9 @@ pub fn run_echo_with_size(
         neighbors,
         hosts: ports,
         learned: BTreeMap::new(),
+        arp_cache: BTreeMap::new(),
+        arp_timer: None,
+        arp_attempts: 0,
         pending: BTreeMap::new(),
         echo_data_len,
         trace: Vec::new(),
@@ -317,23 +345,20 @@ pub fn run_echo_with_size(
     if echo_data_len > wire::MAX_ECHO_DATA {
         lab.frame_drop(source, Drop::MtuExceeded);
     } else if same_network(eligible.address, destination, eligible.prefix) {
-        let mac = lab.hosts.get(&source).ok_or(Error::UnknownSource)?.mac;
-        lab.emit(
-            source,
-            Frame::new(
-                mac,
-                Mac::BROADCAST,
-                eligible.address,
-                destination,
-                Protocol::ArpRequest,
-            ),
-        );
+        lab.resolve_echo();
         let mut budget = MAX_STEPS;
         while budget > 0 && lab.rtt.is_none() {
             let Step::Event(timer) = lab.engine.step() else {
                 break;
             };
             budget -= 1;
+            if timer.tag == RESOLVE_NEIGHBOR && lab.arp_timer == Some(timer.id) {
+                lab.arp_timer = None;
+                if lab.arp_attempts < ARP_ATTEMPTS {
+                    lab.resolve_echo();
+                }
+                continue;
+            }
             if let Some(delivery) = lab.pending.remove(&timer.id) {
                 match wire::decode(&delivery.bytes, delivery.remaining) {
                     Ok(frame) => {
@@ -378,6 +403,66 @@ fn frame_drop_reason(error: wire::Error) -> Drop {
 }
 
 impl Lab<'_> {
+    fn resolve_echo(&mut self) {
+        let Some(host) = self.hosts.get(&self.source).cloned() else {
+            return;
+        };
+        let key = (self.source, self.destination);
+        let now = self.engine.snapshot().now;
+        if let Some(mac) = self
+            .arp_cache
+            .get(&key)
+            .and_then(|entry| entry.fresh(now, ARP_LIFETIME))
+        {
+            self.send_echo(&host, mac);
+            return;
+        }
+        self.arp_cache.remove(&key);
+        let Some(target) = self.devices.get(&self.source.node).copied() else {
+            return;
+        };
+        let Ok(Applied::Timer(timer)) = self.engine.apply(Command::Schedule {
+            target,
+            delay: ARP_RETRY,
+            tag: RESOLVE_NEIGHBOR,
+        }) else {
+            self.drop(self.source, Drop::QueueBudget);
+            return;
+        };
+        self.arp_timer = Some(timer);
+        self.arp_attempts += 1;
+        if self.arp_attempts > 1 {
+            self.log(Action::ArpRetry {
+                at: self.source,
+                attempt: self.arp_attempts,
+            });
+        }
+        self.emit(
+            self.source,
+            Frame::new(
+                host.mac,
+                Mac::BROADCAST,
+                host.host.address,
+                self.destination,
+                Protocol::ArpRequest,
+            ),
+        );
+    }
+
+    fn send_echo(&mut self, host: &HostState, target_mac: Mac) {
+        self.arp_completed = true;
+        self.echo_sent_at = Some(self.engine.snapshot().now);
+        let mut echo = Frame::new(
+            host.mac,
+            target_mac,
+            host.host.address,
+            self.destination,
+            Protocol::EchoRequest,
+        );
+        echo.data = vec![0xa5; self.echo_data_len];
+        self.emit(self.source, echo);
+    }
+
     fn log(&mut self, action: Action) {
         if self.trace.len() < MAX_TRACE {
             self.trace.push(Entry {
@@ -427,7 +512,7 @@ impl Lab<'_> {
         match self.engine.apply(Command::Schedule {
             target,
             delay: Tick(1),
-            tag: 0,
+            tag: DELIVER_FRAME,
         }) {
             Ok(Applied::Timer(id)) => {
                 let counters = self.counters.entry(from).or_default();
@@ -468,15 +553,30 @@ impl Lab<'_> {
     }
 
     fn switch(&mut self, at: Endpoint, frame: Frame) {
-        if self.learned.insert((at.node, frame.from), at) != Some(at) {
+        let now = self.engine.snapshot().now;
+        let key = (at.node, frame.from);
+        let previous = self.learned.insert(
+            key,
+            Timed {
+                value: at,
+                seen: now,
+            },
+        );
+        if previous.and_then(|entry| entry.fresh(now, MAC_LIFETIME)) != Some(at) {
             self.log(Action::Learned { at });
         }
-        if let Some(port) = self.learned.get(&(at.node, frame.to)).copied() {
+        let destination = (at.node, frame.to);
+        if let Some(port) = self
+            .learned
+            .get(&destination)
+            .and_then(|entry| entry.fresh(now, MAC_LIFETIME))
+        {
             if port != at {
                 self.emit(port, frame);
             }
             return;
         }
+        self.learned.remove(&destination);
         for (port, &medium) in Profile::Switch.ports().iter().enumerate() {
             let port = Endpoint {
                 node: at.node,
@@ -507,17 +607,17 @@ impl Lab<'_> {
             Protocol::ArpReply
                 if at == self.source && frame.source == self.destination && !self.arp_completed =>
             {
-                self.arp_completed = true;
-                self.echo_sent_at = Some(self.engine.snapshot().now);
-                let mut echo = Frame::new(
-                    record.mac,
-                    frame.from,
-                    address,
-                    frame.source,
-                    Protocol::EchoRequest,
+                if let Some(timer) = self.arp_timer.take() {
+                    let _ = self.engine.apply(Command::Cancel(timer));
+                }
+                self.arp_cache.insert(
+                    (at, frame.source),
+                    Timed {
+                        value: frame.from,
+                        seen: self.engine.snapshot().now,
+                    },
                 );
-                echo.data = vec![0xa5; self.echo_data_len];
-                self.emit(at, echo);
+                self.resolve_echo();
             }
             Protocol::EchoRequest if same_network(address, frame.source, record.host.prefix) => {
                 let mut reply = Frame::new(
@@ -606,6 +706,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arp_retries_use_virtual_time_and_stop_after_the_reply_or_budget() {
+        let (project, [source, target]) = training_topology().unwrap();
+        let working = run_echo(&project, &[source, target], source.port, target.address).unwrap();
+        assert!(
+            !working
+                .trace
+                .iter()
+                .any(|entry| matches!(entry.action, Action::ArpRetry { .. }))
+        );
+        let absent = run_echo(&project, &[source], source.port, target.address).unwrap();
+        let attempts: Vec<_> = absent
+            .trace
+            .iter()
+            .filter_map(|entry| match entry.action {
+                Action::ArpRetry { attempt, .. } => Some((entry.time, attempt)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts, [(Tick(80), 2), (Tick(160), 3)]);
+        assert_eq!(
+            absent.trace.last(),
+            Some(&Entry {
+                time: Tick(240),
+                action: Action::Dropped {
+                    at: source.port,
+                    reason: Drop::NoArpReply
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn temporary_entries_expire_exactly_at_their_virtual_lifetime() {
+        let entry = Timed {
+            value: 42,
+            seen: Tick(5),
+        };
+        assert_eq!(entry.fresh(Tick(304), MAC_LIFETIME), Some(42));
+        assert_eq!(entry.fresh(Tick(305), MAC_LIFETIME), None);
+        assert_eq!(entry.fresh(Tick(604), ARP_LIFETIME), Some(42));
+        assert_eq!(entry.fresh(Tick(605), ARP_LIFETIME), None);
+    }
+
+    #[test]
     fn port_counters_account_for_virtual_frames_and_not_timeout_diagnostics() {
         let (mut project, hosts) = training_topology().unwrap();
         let [a, b] = hosts;
@@ -627,7 +771,7 @@ mod tests {
         }
         project.set_running_port(b.port, false).unwrap();
         let failed = run(&project);
-        assert_eq!(failed.ports[&b.port].frame_drops, 1);
+        assert_eq!(failed.ports[&b.port].frame_drops, u32::from(ARP_ATTEMPTS));
         assert_eq!(failed.ports[&b.port].frames_received, 0);
         assert_eq!(failed.ports[&a.port].frame_drops, 0);
         assert!(failed.trace.iter().any(|entry| matches!(

@@ -1,6 +1,6 @@
 //! Offline topology commands. IDs are stable and independent from display names.
 mod project;
-pub use project::{ConfigurationSnapshot, HostIpv4, Project};
+pub use project::{ConfigurationSnapshot, HostIpv4, LinkState, Project};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -380,6 +380,51 @@ mod tests {
     }
     fn end(node: NodeId, port: u16) -> Endpoint {
         Endpoint { node, port }
+    }
+
+    #[test]
+    fn link_state_tracks_both_ends_and_physical_connection() {
+        let mut project = Project::default();
+        let mut add = |profile, name: &str| {
+            let Applied::NodeAdded(id) = project
+                .apply(Command::Add {
+                    profile,
+                    name: name.into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!("expected node")
+            };
+            id
+        };
+        let a = end(add(Profile::Computer, "PC A"), 0);
+        let b = end(add(Profile::Router, "Router B"), 0);
+        let c = end(add(Profile::Router, "Router C"), 2);
+        let b_serial = Endpoint { port: 2, ..b };
+        assert_eq!(project.link_state(a), Some(LinkState::Disconnected));
+        let Applied::LinkAdded(link) = project
+            .apply(Command::Connect { a, b, cable: None })
+            .unwrap()
+        else {
+            panic!("expected link")
+        };
+        assert_eq!(project.link_state(a), Some(LinkState::Up));
+        assert_eq!(project.link_state(b), Some(LinkState::Up));
+        project.set_running_port(b, false).unwrap();
+        assert_eq!(project.link_state(a), Some(LinkState::PeerAdminDown));
+        assert_eq!(project.link_state(b), Some(LinkState::AdminDown));
+        project.apply(Command::Disconnect(link)).unwrap();
+        assert_eq!(project.link_state(a), Some(LinkState::Disconnected));
+        assert_eq!(project.link_state(Endpoint { port: 1, ..a }), None);
+        project
+            .apply(Command::Connect {
+                a: b_serial,
+                b: c,
+                cable: None,
+            })
+            .unwrap();
+        assert_eq!(project.link_state(c), Some(LinkState::SerialNeedsClock));
     }
 
     #[test]

@@ -5,6 +5,16 @@ use std::{
     net::Ipv4Addr,
 };
 
+/// Operational state derived from cabling and running configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkState {
+    Up,
+    Disconnected,
+    AdminDown,
+    PeerAdminDown,
+    SerialNeedsClock,
+}
+
 /// Persisted configuration only. No socket, timer, or learning-table state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +143,31 @@ impl Project {
                 };
                 mode.disabled_ports.contains(&endpoint.port)
             })
+        })
+    }
+
+    pub fn link_state(&self, endpoint: Endpoint) -> Option<LinkState> {
+        if !self.enabled(endpoint, false)? {
+            return Some(LinkState::AdminDown);
+        }
+        let cable = self
+            .links()
+            .find(|(_, cable)| cable.ends.contains(&endpoint));
+        let Some((_, cable)) = cable else {
+            return Some(LinkState::Disconnected);
+        };
+        let other = if cable.ends[0] == endpoint {
+            cable.ends[1]
+        } else {
+            cable.ends[0]
+        };
+        if !self.enabled(other, false)? {
+            return Some(LinkState::PeerAdminDown);
+        }
+        Some(if cable.medium == Medium::Serial {
+            LinkState::SerialNeedsClock
+        } else {
+            LinkState::Up
         })
     }
 

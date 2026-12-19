@@ -77,6 +77,12 @@ enum Text {
     TraceSent,
     TraceReceived,
     TraceLearned,
+    TraceArpRetry,
+    OperUp,
+    OperDisconnected,
+    OperLocalDisabled,
+    OperPeerDisabled,
+    OperSerialClock,
     TraceDropped,
     TraceDone,
     TraceTruncated,
@@ -226,6 +232,15 @@ impl Locale {
             ),
             TraceSent => ("sent", "отправлено"),
             TraceReceived => ("received", "получено"),
+            OperUp => ("Link up", "Линия работает"),
+            OperDisconnected => ("Cable disconnected", "Кабель не подключён"),
+            OperLocalDisabled => ("Port shut down", "Порт отключён"),
+            OperPeerDisabled => ("Peer port shut down", "Порт на другом конце отключён"),
+            OperSerialClock => (
+                "Serial link needs clock",
+                "Для Serial нужна тактовая частота",
+            ),
+            TraceArpRetry => ("ARP retry", "Повтор ARP"),
             TraceLearned => ("switch learned MAC", "коммутатор запомнил MAC"),
             TraceDropped => ("dropped", "отброшено"),
             TraceDone => ("completed", "завершено"),
@@ -1071,6 +1086,9 @@ impl Desktop {
                                         Text::StartupDisabled
                                     }));
                                 });
+                                if let Some(state) = self.workspace.topology.link_state(endpoint) {
+                                    ui.label(tr(link_state_label(state)));
+                                }
                             }
                             if ui.button(tr(Text::SaveStartup)).clicked() {
                                 let previous = self.workspace.topology.clone();
@@ -1567,6 +1585,17 @@ fn save_dialog() -> Option<PathBuf> {
     None
 }
 
+fn link_state_label(state: netlab_topology::LinkState) -> Text {
+    use netlab_topology::LinkState;
+    match state {
+        LinkState::Up => Text::OperUp,
+        LinkState::Disconnected => Text::OperDisconnected,
+        LinkState::AdminDown => Text::OperLocalDisabled,
+        LinkState::PeerAdminDown => Text::OperPeerDisabled,
+        LinkState::SerialNeedsClock => Text::OperSerialClock,
+    }
+}
+
 fn format_ipv4(value: Option<netlab_topology::HostIpv4>) -> String {
     value.map_or_else(String::new, |ip| {
         format!("{}/{}", ip.address(), ip.prefix())
@@ -1603,6 +1632,9 @@ fn lab_trace(locale: Locale, entry: &netlab_packet_core::Entry) -> String {
             tr(Text::TraceReceived),
             location(at)
         ),
+        Action::ArpRetry { at, attempt } => {
+            format!("{} {} · {}", tr(Text::TraceArpRetry), attempt, location(at))
+        }
         Action::Learned { at } => format!("{} · {}", tr(Text::TraceLearned), location(at)),
         Action::Dropped { at, reason } => {
             format!("{} · {reason:?} · {}", tr(Text::TraceDropped), location(at))

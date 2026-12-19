@@ -56,3 +56,15 @@ NoArpReply aren't counted again as lost frames. On Mac, the switch lab reported
 exactly 2/134 B sent and 2/134 B received on all four ports. With the destination
 port disabled, it showed zero deliveries and one drop on that port. Counters
 are per-run, not persistent interface statistics. Full workspace gate: 34 tests.
+
+Fifth checkpoint: if ARP is unanswered, the scheduler retries at virtual
+ticks 80 and 160 and stops at 240; a successful reply cancels the retry
+timer. MAC/ARP lookups apply local lifetimes of 300/600 ticks, respectively;
+those are simulator values and dynamic state is not shared across distinct
+Ping Lab runs. Port configuration now derives link status from local
+shutdown, cable presence, and peer shutdown; an enabled serial pair currently
+reports that it needs a clock. DCE clock settings/transmission remain pending.
+Native Mac verification: disabled destination produced two ARP retries and
+a timeout; successful ping had no retries. A manually connected pair went
+from disconnected to up, then showed both local and peer shutdown correctly.
+Full workspace gate: 37 tests, release build, and macOS dev package passed.
