@@ -12,6 +12,8 @@ pub enum LinkState {
     Disconnected,
     AdminDown,
     PeerAdminDown,
+    PowerOff,
+    PeerPowerOff,
     SerialNeedsClock,
     SpeedMismatch,
     DuplexMismatch,
@@ -149,6 +151,8 @@ impl HostIpv4 {
 struct DeviceConfig {
     running: PortConfig,
     startup: PortConfig,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    power_off: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -236,28 +240,64 @@ impl Project {
         })
     }
 
+    pub fn powered(&self, node: NodeId) -> Option<bool> {
+        self.node(node)?;
+        Some(!self.configs.get(&node).is_some_and(|cfg| cfg.power_off))
+    }
+
+    /// Physical power is independent of running and startup configuration.
+    pub fn set_power(&mut self, node: NodeId, powered: bool) -> Result<(), Error> {
+        self.node(node).ok_or(Error::UnknownNode)?;
+        self.configs.entry(node).or_default().power_off = !powered;
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_power_overrides(&self) -> bool {
+        self.configs.values().any(|config| config.power_off)
+    }
+
     pub fn link_state(&self, endpoint: Endpoint) -> Option<LinkState> {
-        if !self.enabled(endpoint, false)? {
+        let local_enabled = self.enabled(endpoint, false)?;
+        if !self.powered(endpoint.node)? {
+            return Some(LinkState::PowerOff);
+        }
+        if !local_enabled {
             return Some(LinkState::AdminDown);
         }
-        let cable = self
+        let Some((_, cable)) = self
             .links()
-            .find(|(_, cable)| cable.ends.contains(&endpoint));
-        let Some((_, cable)) = cable else {
+            .find(|(_, cable)| cable.ends.contains(&endpoint))
+        else {
             return Some(LinkState::Disconnected);
         };
-        let other = if cable.ends[0] == endpoint {
-            cable.ends[1]
+        self.connected_state(cable, endpoint)
+    }
+
+    // Callers drawing every real cable already have the link and need no scan.
+    pub fn connected_state(&self, cable: &crate::Link, endpoint: Endpoint) -> Option<LinkState> {
+        let [a, b] = cable.ends;
+        let other = if endpoint == a {
+            b
+        } else if endpoint == b {
+            a
         } else {
-            cable.ends[0]
+            return None;
         };
-        if !self.enabled(other, false)? {
+        if !self.powered(endpoint.node)? {
+            return Some(LinkState::PowerOff);
+        }
+        if self.enabled(endpoint, false) == Some(false) {
+            return Some(LinkState::AdminDown);
+        }
+        if !self.powered(other.node)? {
+            return Some(LinkState::PeerPowerOff);
+        }
+        if self.enabled(other, false) == Some(false) {
             return Some(LinkState::PeerAdminDown);
         }
         Some(match cable.medium {
-            Medium::Serial if self.port_clock(cable.ends[0], false).is_none() => {
-                LinkState::SerialNeedsClock
-            }
+            Medium::Serial if self.port_clock(a, false).is_none() => LinkState::SerialNeedsClock,
             Medium::Copper => self
                 .negotiate_copper(endpoint, other, cable.copper_wiring)?
                 .err()

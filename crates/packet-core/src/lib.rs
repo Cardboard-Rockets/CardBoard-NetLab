@@ -62,6 +62,7 @@ pub enum Protocol {
 pub enum Drop {
     Disconnected,
     DisabledPort,
+    DeviceUnpowered,
     OffSubnet,
     ReplyOffSubnet,
     HopBudget,
@@ -807,10 +808,18 @@ impl Lab<'_> {
     }
 
     fn emit(&mut self, from: Endpoint, frame: Frame) {
+        if self.project.powered(from.node) == Some(false) {
+            self.frame_drop(from, Drop::DeviceUnpowered);
+            return;
+        }
         let Some((to, wiring)) = self.neighbors.get(&from).copied() else {
             self.frame_drop(from, Drop::Disconnected);
             return;
         };
+        if self.project.powered(to.node) == Some(false) {
+            self.frame_drop(to, Drop::DeviceUnpowered);
+            return;
+        }
         for end in [from, to] {
             if self.project.enabled(end, false) != Some(true) {
                 self.frame_drop(end, Drop::DisabledPort);
@@ -1370,6 +1379,46 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn unpowered_switch_neither_receives_nor_learns_and_power_on_recovers() {
+        use netlab_topology::LinkState;
+        let (mut project, hosts) = training_topology().unwrap();
+        let [a, b] = hosts;
+        let switch = project
+            .nodes()
+            .find(|(_, device)| device.profile == Profile::Switch)
+            .unwrap()
+            .0;
+        let run = |project: &Project| run_echo(project, &hosts, a.port, b.address).unwrap();
+        project.set_power(switch, false).unwrap();
+        assert_eq!(project.link_state(a.port), Some(LinkState::PeerPowerOff));
+        assert_eq!(
+            project.link_state(Endpoint {
+                node: switch,
+                port: 0
+            }),
+            Some(LinkState::PowerOff)
+        );
+        let failure = run(&project);
+        assert!(failure.rtt.is_none());
+        assert!(failure.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason:Drop::DeviceUnpowered } if at.node == switch)));
+        assert!(!failure.trace.iter().any(|entry| matches!(entry.action,
+            Action::Received { at, .. } | Action::Learned {at} if at.node == switch)));
+        assert_eq!(
+            project.enabled(
+                Endpoint {
+                    node: switch,
+                    port: 0
+                },
+                false
+            ),
+            Some(true)
+        );
+        project.set_power(switch, true).unwrap();
+        assert_eq!(run(&project).rtt, Some(Tick(4)));
     }
 
     #[test]

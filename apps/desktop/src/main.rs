@@ -111,6 +111,9 @@ enum Text {
     OperLocalDisabled,
     OperPeerDisabled,
     OperSerialClock,
+    DevicePowered,
+    OperPowerOff,
+    OperPeerPowerOff,
     OperSpeedMismatch,
     OperDuplexMismatch,
     OperWiringMismatch,
@@ -176,7 +179,6 @@ enum Text {
     CancelEdit,
     Disconnect,
     Cable,
-    AdminDown,
     CableRejected,
     AddSwitch,
     AddRouter,
@@ -317,6 +319,9 @@ impl Locale {
             OperDisconnected => ("Cable disconnected", "Кабель не подключён"),
             OperLocalDisabled => ("Port shut down", "Порт отключён"),
             OperPeerDisabled => ("Peer port shut down", "Порт на другом конце отключён"),
+            DevicePowered => ("Power on", "Питание включено"),
+            OperPowerOff => ("Device has no power", "Устройство обесточено"),
+            OperPeerPowerOff => ("Peer has no power", "На другом конце нет питания"),
             OperSerialClock => (
                 "Serial link needs clock",
                 "Для Serial нужна тактовая частота",
@@ -419,10 +424,6 @@ impl Locale {
             CancelEdit => ("Cancel", "Отмена"),
             RemoveDevice => ("Remove device", "Удалить устройство"),
             Cable => ("Cable", "Кабель"),
-            AdminDown => (
-                "A connected port is disabled",
-                "Один из подключённых портов выключен",
-            ),
             CableRejected => (
                 "Select distinct, compatible free ports.",
                 "Выберите разные совместимые свободные порты.",
@@ -1366,13 +1367,6 @@ impl Desktop {
                             ));
                         }
                     }
-                    if cable
-                        .ends
-                        .iter()
-                        .any(|&port| self.workspace.topology.enabled(port, false) == Some(false))
-                    {
-                        ui.label(tr(Text::AdminDown));
-                    }
                     if cable.medium == Medium::Copper {
                         use netlab_topology::CopperWiring;
                         let mut wiring = cable.copper_wiring;
@@ -1399,9 +1393,13 @@ impl Desktop {
                             self.workspace
                                 .change(Change::SetCopperWiring { link: id, wiring });
                         }
-                        if let Some(state) = self.workspace.topology.link_state(cable.ends[0]) {
-                            ui.label(tr(link_state_label(state)));
-                        }
+                    }
+                    if let Some(state) = self
+                        .workspace
+                        .topology
+                        .connected_state(&cable, cable.ends[0])
+                    {
+                        ui.label(tr(link_state_label(state)));
                     }
                     if ui.button(tr(Text::Disconnect)).clicked() {
                         self.workspace.change(Change::Disconnect(id));
@@ -1418,12 +1416,20 @@ impl Desktop {
                             .strong(),
                         );
                         let profile = node.profile;
+                        let node_name = node.name.clone();
+                        let mut powered = self.workspace.topology.powered(id).unwrap_or_default();
+                        if ui.checkbox(&mut powered, tr(Text::DevicePowered)).changed() {
+                            let previous = self.workspace.topology.clone();
+                            if self.workspace.topology.set_power(id, powered).is_ok() {
+                                self.workspace.record_if_changed(previous);
+                            }
+                        }
                         ui.add_space(6.0);
                         if ui.button(tr(Text::Separate)).clicked() {
                             self.device_windows.insert(id);
                         }
                         if ui.button(tr(Text::RenameDevice)).clicked() {
-                            self.rename = Some((id, node.name.clone()));
+                            self.rename = Some((id, node_name));
                         }
                         if ui.button(tr(Text::DuplicateDevice)).clicked() {
                             self.notice =
@@ -2023,9 +2029,13 @@ impl Desktop {
                                     self.workspace.topology.node(b_end.node),
                                 ) {
                                     let offset = tile_size * 0.5;
-                                    let disabled = link.ends.iter().any(|&end| {
-                                        self.workspace.topology.enabled(end, false) == Some(false)
-                                    });
+                                    let disabled = self
+                                        .workspace
+                                        .topology
+                                        .connected_state(link, a_end)
+                                        .is_some_and(|status| {
+                                            status != netlab_topology::LinkState::Up
+                                        });
                                     let color = if disabled {
                                         ui.visuals().widgets.inactive.fg_stroke.color
                                     } else {
@@ -2240,6 +2250,8 @@ fn link_state_label(state: netlab_topology::LinkState) -> Text {
         LinkState::AdminDown => Text::OperLocalDisabled,
         LinkState::PeerAdminDown => Text::OperPeerDisabled,
         LinkState::SerialNeedsClock => Text::OperSerialClock,
+        LinkState::PowerOff => Text::OperPowerOff,
+        LinkState::PeerPowerOff => Text::OperPeerPowerOff,
         LinkState::SpeedMismatch => Text::OperSpeedMismatch,
         LinkState::DuplexMismatch => Text::OperDuplexMismatch,
         LinkState::WiringMismatch => Text::OperWiringMismatch,

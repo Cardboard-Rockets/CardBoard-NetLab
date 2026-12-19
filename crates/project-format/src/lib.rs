@@ -16,6 +16,7 @@ const HOST_IPV4: &str = "host-ipv4";
 const SERIAL_CLOCK: &str = "serial-clock";
 const COPPER_PORT: &str = "copper-port";
 const COPPER_WIRING: &str = "copper-wiring";
+const DEVICE_POWER: &str = "device-power";
 const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 const MAX_META: u64 = 4096;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
@@ -79,6 +80,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_serial_clock(), SERIAL_CLOCK),
         (project.has_copper_settings(), COPPER_PORT),
         (project.has_copper_wiring(), COPPER_WIRING),
+        (project.has_power_overrides(), DEVICE_POWER),
     ]
     .into_iter()
     .filter(|(present, _)| *present)
@@ -184,7 +186,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         || manifest.required_features.iter().any(|feature| {
             !matches!(
                 feature.as_str(),
-                HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT | COPPER_WIRING
+                HOST_IPV4 | SERIAL_CLOCK | COPPER_PORT | COPPER_WIRING | DEVICE_POWER
             )
         })
     {
@@ -278,6 +280,28 @@ mod tests {
             })
             .unwrap();
         topology
+    }
+
+    #[test]
+    fn power_round_trip_does_not_change_admin_or_startup_state() {
+        let mut project = Project::from_topology(fixture());
+        let port = project.links().next().unwrap().1.ends[0];
+        project.set_running_port(port, false).unwrap();
+        project.copy_running_to_startup(port.node).unwrap();
+        project.set_running_port(port, true).unwrap();
+        project.set_power(port.node, false).unwrap();
+        assert_eq!(required_features(&project), vec![DEVICE_POWER]);
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let mut reopened = read_from(archive).unwrap().project;
+        assert_eq!(reopened, project);
+        assert_eq!(reopened.powered(port.node), Some(false));
+        assert_eq!(reopened.enabled(port, false), Some(true));
+        assert_eq!(reopened.enabled(port, true), Some(false));
+        reopened.restore_startup(port.node).unwrap();
+        assert_eq!(reopened.powered(port.node), Some(false));
+        reopened.set_power(port.node, true).unwrap();
+        assert_eq!(reopened.enabled(port, false), Some(false));
+        assert!(required_features(&reopened).is_empty());
     }
 
     #[test]

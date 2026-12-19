@@ -195,3 +195,22 @@ Gate review at this checkpoint:
 - 53 automated tests passed; offline Clippy, release build, dev app and 201
   dependency license checks passed. Device power and final Stage 04 gate review
   are still open.
+
+### Power and operational status
+- Power is a virtual device property, on by default and independent from both
+  interface administration and running/startup copies. CNL declares
+  device-power only when needed. The canvas dims downed cables while the
+  inspector distinguishes local loss, remote loss and administrative shutdown.
+- Simulator: frames are dropped with DeviceUnpowered before serialization to
+  or reception by an unpowered device. A paused probe still intentionally owns
+  a topology snapshot; use a new probe for edited topology. This is not a
+  boot-delay, PoE or hardware power-cycle simulation.
+- Native macOS PC–Switch–PC: with the switch off, the cable showed Peer has no
+  power; the trace reported DeviceUnpowered on switch port 1, followed by
+  NoArpReply. Switched power on and the same PC pair got an Echo reply in
+  4 virtual ticks. The disposable scheme was discarded.
+- Automated: blocked switch receives and learns nothing; recovery when
+  re-powered; power round trip is independent from interface shutdown and
+  startup restore. All 55 tests, Clippy, release/dev builds and license check
+  passed. The built-in checks do not certify downstream routed gateway/TTL or
+  the eventual persistent multi-traffic simulation.
