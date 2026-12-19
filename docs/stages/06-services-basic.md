@@ -139,3 +139,15 @@ records. Running/startup copies are independent. CNL uses the new
 and preserves legacy projects without DNS. The DHCP client now resolves
 against the actual stored server zone, not a zone passed by the caller.
 Full local gate: 94 tests, Clippy, release build and 202 dependency licenses.
+
+## Checkpoint: DNS in the Mac app
+
+The Server has separate DHCP and DNS tabs. DNS enable/disable and A
+record editing modify persisted project settings; disabling preserves the
+records. The PC Command Prompt runs virtual `nslookup <hostname>` using
+the DNS server learned by DHCP, with localized no-lease/timeout guidance.
+The desktop integration test verifies a real workspace with connected
+Server+PC, inbound option, A/NXDOMAIN, invalid hostname, no project edit
+from lookup and timeout when the service is disabled. Local gate: 95
+tests, Clippy, release build and 202 dependency licenses. Native visual
+and save/reopen checks remain pending, as do Router DHCP CLI and TCP/HTTP.

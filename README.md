@@ -77,8 +77,22 @@ cargo run --locked --offline -p netlab -- lab-dhcp --server-off
 This standalone lab gives two virtual PCs distinct addresses via a switch.
 It prints each Discover, Offer, Request and Ack, then runs PC-to-PC and
 PC-to-server ping using the leased addresses. The second command reports a
-powered-off virtual server and exits unsuccessfully. This is a fixed fixture,
-not DHCP configuration in the desktop app. No host interfaces are changed.
+powered-off virtual server and exits unsuccessfully. No host interfaces are changed.
+
+In the desktop app, connect a Server and at least one PC, directly or
+through a switch. Open the Server, set its IPv4/prefix, then configure a
+DHCP pool on the same subnet. In each PC's IP Configuration select
+Automatic (DHCP), then request an IPv4 address. Configure all PCs before
+requesting addresses: edits to the project clear runtime leases.
+
+For a local DNS lab, set the pool's DNS IPv4 to the Server's address.
+In the Server's DNS tab enable the service and save an A record (for
+example, `lab.example` → `192.168.10.2`). After requesting the DHCP
+address, enter `nslookup lab.example` in the PC Command Prompt. An unknown
+name yields NXDOMAIN; disabling DNS yields timeout after requesting a
+fresh DHCP lease. Settings save with the CNL project; leases do not.
+DNS lookups never use the Mac's DNS or the internet. This does not yet
+include the virtual HTTP browser.
 
 ## License
 

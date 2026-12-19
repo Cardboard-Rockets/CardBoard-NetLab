@@ -1,7 +1,7 @@
 use crate::{ConfigDraft, Endpoint, Locale, NodeId, Profile, Text, Workspace, egui};
-use netlab_packet_core::{Action, DhcpAddress, DhcpReport, DhcpSession, Drop};
-use netlab_topology::DhcpPool;
-use std::net::Ipv4Addr;
+use netlab_packet_core::{Action, DhcpAddress, DhcpReport, DhcpSession, Drop, UdpBinding, dns};
+use netlab_topology::{DhcpPool, DnsConfig, DnsName, DnsRecord};
+use std::{net::Ipv4Addr, num::NonZeroU16};
 
 const MAX_INTERACTIVE_NODES: usize = 64;
 
@@ -52,6 +52,41 @@ impl Workspace {
     pub(crate) fn dhcp_address(&self, id: NodeId) -> Option<DhcpAddress> {
         let (revision, runtime) = self.dhcp.as_ref()?;
         (*revision == self.revision).then(|| runtime.address(Endpoint { node: id, port: 0 }))?
+    }
+
+    pub(crate) fn lookup_dns(
+        &self,
+        id: NodeId,
+        name: &DnsName,
+    ) -> Result<dns::Outcome, dns::Error> {
+        let (_, runtime) = self
+            .dhcp
+            .as_ref()
+            .filter(|(revision, _)| *revision == self.revision)
+            .ok_or(dns::Error::NoLease)?;
+        runtime
+            .resolve(
+                UdpBinding {
+                    host: Endpoint { node: id, port: 0 },
+                    port: NonZeroU16::new(53000).unwrap(),
+                },
+                name,
+                1,
+            )
+            .map(|report| report.outcome)
+    }
+
+    fn set_dns(&mut self, id: NodeId, config: DnsConfig) -> bool {
+        let previous = self.topology.clone();
+        if self
+            .topology
+            .set_running_dns_config(id, Some(config))
+            .is_err()
+        {
+            return false;
+        }
+        self.record_if_changed(previous);
+        true
     }
 
     pub(crate) fn auto_ipv4(&mut self, id: NodeId, enabled: bool) -> bool {
@@ -124,6 +159,11 @@ pub(crate) struct ServerDesktop {
     dns: String,
     exclusions: String,
     invalid: bool,
+    dns_tab: bool,
+    dns_name: String,
+    dns_address: String,
+    dns_ttl: String,
+    dns_error: bool,
 }
 
 impl ServerDesktop {
@@ -147,6 +187,16 @@ impl ServerDesktop {
         });
         crate::pc::show_ip_config(ui, workspace, id, &mut self.ipv4, locale);
         ui.separator();
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.dns_tab, false, "DHCP");
+            ui.selectable_value(&mut self.dns_tab, true, "DNS");
+            close = ui.button(locale.get(Text::Close)).clicked();
+        });
+        if self.dns_tab {
+            self.show_dns(ui, workspace, id, locale);
+            return close;
+        }
         let current = workspace.topology.dhcp_pool(end, false);
         if self.source.as_ref() != current {
             self.load(current.cloned());
@@ -204,7 +254,6 @@ impl ServerDesktop {
             "Separate excluded addresses or IP-IP ranges with commas.",
             "Исключения: отдельные адреса или диапазоны IP-IP через запятую.",
         ));
-        let mut close = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(tr("Enable / apply pool", "Включить / применить пул"))
@@ -238,7 +287,6 @@ impl ServerDesktop {
                     workspace.record_if_changed(previous);
                 }
             }
-            close = ui.button(locale.get(Text::Close)).clicked();
         });
         if self.invalid {
             ui.colored_label(
@@ -250,6 +298,129 @@ impl ServerDesktop {
             );
         }
         close
+    }
+
+    fn show_dns(
+        &mut self,
+        ui: &mut egui::Ui,
+        workspace: &mut Workspace,
+        id: NodeId,
+        locale: Locale,
+    ) {
+        let tr = |en, ru| label(locale, en, ru);
+        let mut config = workspace
+            .topology
+            .dns_config(id, false)
+            .cloned()
+            .unwrap_or_default();
+        let server_configured = workspace.topology.host_ipv4(id, false).is_some();
+        let mut enabled = config.enabled;
+        if ui
+            .add_enabled(
+                server_configured || enabled,
+                egui::Checkbox::new(&mut enabled, tr("Enable DNS", "Включить DNS")),
+            )
+            .changed()
+        {
+            config.enabled = enabled;
+            self.dns_error = !workspace.set_dns(id, config.clone());
+        }
+        if !server_configured {
+            ui.weak(tr(
+                "Set the server IPv4 before enabling DNS.",
+                "Настройте IPv4 сервера перед включением DNS.",
+            ));
+        }
+        ui.heading(tr("A records", "Записи A"));
+        ui.weak(tr(
+            "These names are available only in the virtual network.",
+            "Эти имена доступны только в виртуальной сети.",
+        ));
+        egui::Grid::new(("dns-fields", id.get()))
+            .num_columns(2)
+            .min_col_width(164.0)
+            .show(ui, |ui| {
+                for (name, value, limit) in [
+                    (tr("Hostname", "Имя узла"), &mut self.dns_name, 254),
+                    ("IPv4", &mut self.dns_address, 15),
+                    (
+                        tr(
+                            "TTL in seconds (default: 60)",
+                            "TTL в секундах (по умолчанию: 60)",
+                        ),
+                        &mut self.dns_ttl,
+                        10,
+                    ),
+                ] {
+                    ui.label(name);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(value)
+                                .desired_width(190.0)
+                                .char_limit(limit),
+                        )
+                        .changed()
+                    {
+                        self.dns_error = false;
+                    }
+                    ui.end_row();
+                }
+            });
+        if ui
+            .button(tr("Save A record", "Сохранить запись A"))
+            .clicked()
+        {
+            self.dns_error = !self.dns_input().is_some_and(|(name, record)| {
+                config.zone.put(name, record) && workspace.set_dns(id, config.clone())
+            });
+        }
+        if self.dns_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                tr(
+                    "Record not saved. Check the hostname, IPv4, TTL and 256-record limit.",
+                    "Запись не сохранена. Проверьте имя, IPv4, TTL и предел в 256 записей.",
+                ),
+            );
+        }
+        if config.zone.iter().next().is_none() {
+            ui.weak(tr("No records yet.", "Записей пока нет."));
+        }
+        let mut remove = None;
+        for (name, record) in config.zone.iter() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} → {} · TTL {}",
+                    name.as_str(),
+                    record.address,
+                    record.ttl
+                ));
+                if ui.small_button(tr("Edit", "Изменить")).clicked() {
+                    self.dns_name = name.as_str().into();
+                    self.dns_address = record.address.to_string();
+                    self.dns_ttl = record.ttl.to_string();
+                    self.dns_error = false;
+                }
+                if ui.small_button(tr("Remove", "Удалить")).clicked() {
+                    remove = Some(name.clone());
+                }
+            });
+        }
+        if let Some(name) = remove {
+            config.zone.remove(&name);
+            self.dns_error = !workspace.set_dns(id, config);
+        }
+    }
+
+    fn dns_input(&self) -> Option<(DnsName, DnsRecord)> {
+        let name = DnsName::parse(self.dns_name.trim())?;
+        let address = self.dns_address.trim().parse().ok()?;
+        let ttl = if self.dns_ttl.trim().is_empty() {
+            60
+        } else {
+            self.dns_ttl.trim().parse().ok()?
+        };
+        Some((name, DnsRecord { address, ttl }))
     }
 
     fn load(&mut self, pool: Option<DhcpPool>) {

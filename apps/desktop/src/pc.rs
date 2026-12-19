@@ -5,7 +5,7 @@ use crate::{
 use netlab_packet_core::Action;
 use std::{collections::VecDeque, net::Ipv4Addr};
 
-const INPUT_LIMIT: usize = 96;
+const INPUT_LIMIT: usize = 272;
 const HISTORY: usize = 80;
 
 #[derive(Default)]
@@ -361,7 +361,9 @@ impl ComputerDesktop {
         let lower = input.to_ascii_lowercase();
         let args: Vec<_> = lower.split_ascii_whitespace().collect();
         match args.as_slice() {
-            ["help"] => one("ipconfig · ipconfig /all · ping <IPv4> · arp -a"),
+            ["help"] => {
+                one("ipconfig · ipconfig /all · ping <IPv4> · arp -a · nslookup <hostname>")
+            }
             ["ipconfig"] | ["ipconfig", "/all"] => {
                 let configured = workspace
                     .dhcp_address(id)
@@ -452,7 +454,38 @@ impl ComputerDesktop {
                     ))
                 }
             }
-            ["tracert" | "nslookup", ..] | ["ipconfig", "/release" | "/renew"] => one(tr(
+            ["nslookup", input] => {
+                use netlab_packet_core::dns::{Error, Name, Outcome};
+                let Some(name) = Name::parse(input) else {
+                    return one(tr("Invalid DNS hostname.", "Недопустимое имя для DNS."));
+                };
+                match workspace.lookup_dns(id, &name) {
+                    Ok(Outcome::Address(record)) => vec![format!(
+                        "{}: {} · TTL {}",
+                        name.as_str(),
+                        record.address,
+                        record.ttl,
+                    )],
+                    Ok(Outcome::NxDomain) => vec![format!("NXDOMAIN: {}", name.as_str())],
+                    Ok(Outcome::Timeout) => one(tr(
+                        "Virtual DNS request timed out.",
+                        "Время ожидания виртуального DNS истекло.",
+                    )),
+                    Err(Error::NoLease | Error::NoDnsOption) => one(tr(
+                        "Acquire a DHCP address with a DNS server first.",
+                        "Сначала получите адрес с DNS-сервером через DHCP.",
+                    )),
+                    Err(Error::UnknownDnsServer) => one(tr(
+                        "No virtual server has the DNS IPv4 from DHCP.",
+                        "DNS-адрес из DHCP не принадлежит виртуальному серверу.",
+                    )),
+                    Err(_) => one(tr(
+                        "Virtual DNS is unavailable.",
+                        "Виртуальный DNS недоступен.",
+                    )),
+                }
+            }
+            ["tracert", ..] | ["ipconfig", "/release" | "/renew"] => one(tr(
                 "This command needs a virtual protocol not available yet.",
                 "Протокол для этой команды пока не реализован.",
             )),
@@ -534,6 +567,72 @@ mod tests {
     }
 
     #[test]
+    fn nslookup_uses_only_the_configured_virtual_dns_service() {
+        use netlab_topology::{DhcpPool, DnsConfig, DnsName, DnsRecord};
+        let mut ws = Workspace::new();
+        assert!(ws.add(crate::Kind::Pc));
+        let pc = ws.selected.unwrap();
+        assert!(ws.add(crate::Kind::Server));
+        let server = ws.selected.unwrap();
+        let endpoint = |node| Endpoint { node, port: 0 };
+        assert!(ws.change(Command::Connect {
+            a: endpoint(pc),
+            b: endpoint(server),
+            cable: Some(Medium::Copper),
+        }));
+        set_ip(&mut ws, server, "192.168.10.2/24").unwrap();
+        assert!(ws.auto_ipv4(pc, true));
+        let ip = |last| Ipv4Addr::new(192, 168, 10, last);
+        let before = ws.topology.clone();
+        let pool = DhcpPool::new(ip(10), 24, 2, None, Some(ip(2)), &[]).unwrap();
+        ws.topology
+            .set_running_dhcp_pool(endpoint(server), Some(pool))
+            .unwrap();
+        let mut config = DnsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(config.zone.put(
+            DnsName::parse("lab.example").unwrap(),
+            DnsRecord {
+                address: ip(2),
+                ttl: 30
+            }
+        ));
+        ws.topology
+            .set_running_dns_config(server, Some(config.clone()))
+            .unwrap();
+        ws.record_if_changed(before);
+        let mut view = ComputerDesktop::default();
+        assert!(
+            view.command(&ws, pc, "nslookup lab.example", Locale::En)[0].contains("Acquire a DHCP")
+        );
+        ws.acquire_ipv4(pc).unwrap();
+        let revision = ws.revision;
+        assert_eq!(
+            view.command(&ws, pc, "nslookup LAB.example.", Locale::En),
+            ["lab.example: 192.168.10.2 · TTL 30"]
+        );
+        assert_eq!(
+            view.command(&ws, pc, "nslookup unknown.example", Locale::En),
+            ["NXDOMAIN: unknown.example"]
+        );
+        assert!(
+            view.command(&ws, pc, "nslookup https://lab.example", Locale::En)[0]
+                .contains("Invalid")
+        );
+        assert_eq!(ws.revision, revision);
+        let before = ws.topology.clone();
+        config.enabled = false;
+        ws.topology
+            .set_running_dns_config(server, Some(config))
+            .unwrap();
+        ws.record_if_changed(before);
+        ws.acquire_ipv4(pc).unwrap();
+        assert!(view.command(&ws, pc, "nslookup lab.example", Locale::En)[0].contains("timed out"));
+    }
+
+    #[test]
     fn pc_commands_use_real_virtual_echo_and_invalidate_arp_after_edit() {
         let mut workspace = Workspace::new();
         assert!(workspace.add(crate::Kind::Pc));
@@ -566,7 +665,7 @@ mod tests {
         );
         assert!(
             pc.command(&workspace, a, "nslookup example.com", Locale::En)[0]
-                .contains("not available")
+                .contains("Acquire a DHCP address")
         );
         assert!(pc.command(&workspace, a, "open file", Locale::En)[0].starts_with("Unknown"));
         let previous = workspace.topology.clone();
