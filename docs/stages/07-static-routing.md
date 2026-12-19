@@ -105,3 +105,16 @@ Automated DHCP variant of LAB-05A: PC0 starts with neither a saved IP nor a
 static gateway, acquires its address and gateway from R0's actual virtual DHCP
 ACK, then routes ping both ways and produces the same three-hop trace. Lease
 acquisition and forwarding leave the saved PC configuration unchanged.
+
+Native follow-up: LAB-05B showed five hops in both directions in the PC Command
+Prompt, with each destination replying in 28 virtual ticks. In LAB-05C,
+disabling R1 GigabitEthernet0/1 using Port configuration made PC0 report
+NoEchoReply; re-enabling it restored Link up and a five-hop route to PC1
+(28 ticks). Neither source file was overwritten. Final automatic gate after
+the DHCP variant: 136 tests, release build, 202 dependency reviews.
+
+The Stage 07 Copper scenarios are verified. The Serial DCE/DTE diagnostic from
+Stage 04 is not routed data transfer, and Copper is not a claim about a
+user's exact Packet Tracer topology. Serial IP framing and broader routed
+transport support are still separate work. The native tests above used saved
+static PC settings; the DHCP-gateway variant was verified in the engine.
