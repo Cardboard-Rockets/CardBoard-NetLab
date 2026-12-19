@@ -439,6 +439,76 @@ mod tests {
     }
 
     #[test]
+    fn router_enforces_ingress_and_egress_acl_on_live_virtual_frames() {
+        use netlab_topology::acl::{Address, Config, Direction, Kind, List, Port, Rule, Verdict};
+        let (mut project, [client, r0, transit, _, _, _]) = lab05a();
+        assert!(
+            project_echo(&project, client.node, SERVER)
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        let mut policy = Config::default();
+        let mut outside = List::new(Kind::Extended);
+        outside
+            .append(Rule {
+                verdict: Verdict::Deny,
+                source: Address::host(SERVER),
+                destination: Address::host(CLIENT),
+                protocol: netlab_topology::acl::Protocol::Icmp,
+                source_port: Port::Any,
+                destination_port: Port::Any,
+            })
+            .unwrap();
+        outside
+            .append(Rule {
+                verdict: Verdict::Permit,
+                source: Address::ANY,
+                destination: Address::ANY,
+                protocol: netlab_topology::acl::Protocol::Ip,
+                source_port: Port::Any,
+                destination_port: Port::Any,
+            })
+            .unwrap();
+        policy.set_list("OUTSIDE_IN".into(), outside).unwrap();
+        policy
+            .assign(transit.port, Direction::In, Some("OUTSIDE_IN"))
+            .unwrap();
+        project.set_running_acl(r0.node, policy.clone()).unwrap();
+        let incoming = project_echo(&project, client.node, SERVER).unwrap();
+        assert!(incoming.rtt.is_none());
+        assert!(incoming.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason: Drop::AclDenied { direction: Direction::In, rule: Some(1) } } if at == transit)));
+        assert!(incoming.trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Sent {
+                protocol: Protocol::ArpRequest,
+                ..
+            }
+        )));
+        policy.assign(transit.port, Direction::In, None).unwrap();
+        policy
+            .set_list("NO_OUT".into(), List::new(Kind::Extended))
+            .unwrap();
+        policy
+            .assign(transit.port, Direction::Out, Some("NO_OUT"))
+            .unwrap();
+        project.set_running_acl(r0.node, policy).unwrap();
+        let outgoing = project_echo(&project, client.node, SERVER).unwrap();
+        assert!(outgoing.rtt.is_none());
+        assert!(outgoing.trace.iter().any(|entry| matches!(entry.action,
+            Action::Dropped { at, reason: Drop::AclDenied { direction: Direction::Out, rule: None } } if at == transit)));
+        assert!(!outgoing.trace.iter().any(|entry| matches!(entry.action, Action::Sent { from, protocol: Protocol::EchoRequest, .. } if from == transit)));
+        project.set_running_acl(r0.node, Config::default()).unwrap();
+        assert!(
+            project_echo(&project, client.node, SERVER)
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+    }
+
+    #[test]
     fn rip_exchanges_virtual_frames_and_forwarding_converges_after_a_port_flap() {
         let (mut project, [client, r0, transit, r1, lan, server]) = lab05a();
         for (router, passive) in [(r0, r0.port), (r1, lan.port)] {

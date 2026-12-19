@@ -1,0 +1,20 @@
+# Stage 10: protective IPv4 traffic filtering (in progress)
+
+- Standard and extended named lists are ordered; first match wins and a
+  configured list without a match denies traffic. IPv4 wildcard masks may
+  be non-contiguous. This subset has exact TCP/UDP port matches and any port;
+  only Extended rules may match protocol, destination or transport ports.
+- A virtual router supports one list per interface and direction. An
+  unassigned direction is unchanged; an assigned empty list denies IPv4.
+  ARP is not an IPv4 packet and is outside this filter. Router local service
+  and routed IPv4 packets pass the corresponding input/output rule checks.
+- Decisions run on actual virtual frame delivery/emission; denied packets
+  surface interface, direction and explicit rule number or implicit deny.
+- CNL uses the optional `ipv4-acl` feature, with separate running/startup
+  settings, no runtime state. No system networking or real sockets.
+- Mac gate: 163 workspace tests, two explicit RIPv2/VLAN example tests,
+  strict Clippy, locked offline release build and 202 dependency reviews.
+  Verified ACLs by opening saved configuration and by sending ordinary
+  virtual ICMP through two routers in both ingress and egress scenarios.
+- Remaining: ACL console and GUI management, rule counters, TCP/ICMP
+  stateful inspection, LAB-065, native desktop and complete G2 regression.

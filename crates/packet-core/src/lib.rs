@@ -1,6 +1,7 @@
 //! Typed offline IPv4 Echo and UDP through simulated copper links and learning switches.
 //! No host I/O. One bounded lab probe per run; forwarding is strictly virtual.
 
+mod acl;
 pub mod dhcp;
 pub mod dns;
 pub mod http;
@@ -124,6 +125,10 @@ pub enum Drop {
     OffSubnet,
     ReplyOffSubnet,
     NoRoute,
+    AclDenied {
+        direction: netlab_topology::acl::Direction,
+        rule: Option<usize>,
+    },
     TtlExpired,
     HopBudget,
     QueueBudget,
@@ -1758,6 +1763,9 @@ impl Lab<'_> {
             self.frame_drop(from, Drop::DeviceUnpowered);
             return;
         }
+        if !self.acl_allows(from, netlab_topology::acl::Direction::Out, &frame) {
+            return;
+        }
         let Some((to, wiring)) = self.neighbors.get(&from).copied() else {
             self.frame_drop(from, Drop::Disconnected);
             return;
@@ -2000,7 +2008,18 @@ impl Lab<'_> {
             protocol: frame.kind,
             headers,
         });
-        if self.process_dhcp(at, &frame) {
+        let profile = self.project.node(at.node).map(|node| node.profile);
+        if matches!(
+            profile,
+            Some(Profile::Computer | Profile::Server | Profile::Router)
+        ) && frame.vlan.is_some()
+        {
+            self.frame_drop(at, Drop::VlanFiltered);
+            return;
+        }
+        if !self.acl_allows(at, netlab_topology::acl::Direction::In, &frame)
+            || self.process_dhcp(at, &frame)
+        {
             return;
         }
         if let Probe::DhcpDiscover {
@@ -2032,11 +2051,8 @@ impl Lab<'_> {
             });
             return;
         }
-        match self.project.node(at.node).map(|node| node.profile) {
+        match profile {
             Some(Profile::Switch) => self.switch(at, frame),
-            Some(Profile::Computer | Profile::Server | Profile::Router) if frame.vlan.is_some() => {
-                self.frame_drop(at, Drop::VlanFiltered);
-            }
             Some(Profile::Router) => self.route_input(at, frame, headers),
             Some(Profile::Computer | Profile::Server) => {
                 if let Some(host) = self.hosts.get(&at).cloned() {
