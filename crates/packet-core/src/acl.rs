@@ -41,7 +41,7 @@ impl Lab<'_> {
             return true;
         };
         let decision = list.evaluate(packet);
-        if decision.verdict == Verdict::Deny {
+        if decision.verdict == Verdict::Deny && !self.inspection_permits(at, direction, frame) {
             self.frame_drop(
                 at,
                 Drop::AclDenied {

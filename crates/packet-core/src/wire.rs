@@ -419,6 +419,7 @@ pub(super) fn decode(bytes: &[u8], remaining: u8) -> Result<Frame, Error> {
         ttl,
         vlan,
         echo_id_sequence,
+        router_ingress: None,
         data,
     })
 }

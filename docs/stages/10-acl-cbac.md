@@ -41,3 +41,17 @@ quotes. This is matching within the simulator, not authentication.
 The 74 packet-core tests passed, including tagged frames, routes and a
 wire test that distinguishes otherwise equal request quotes. Inspection
 sessions themselves are not implemented yet in this checkpoint.
+
+## ICMP inspection checkpoint
+
+Named policies and interface/direction bindings persist independently of
+ACLs and session state. The offline router opens an ICMP return path only
+after it has queued an allowed forwarded Echo Request. A reply is matched by
+router, both interfaces, source/destination and the Echo identifier/sequence.
+It consumes the opening after forwarding; openings expire after 10 virtual
+seconds, with at most 256 pending exchanges per simulation. Other packets
+still use their original ACL decision. The two-router test proves the inside
+ping succeeds and an outside-initiated echo is denied on the same topology.
+
+macOS gate: 170 workspace tests, strict Clippy, locked offline release build,
+and 202 dependency reviews. Inspection CLI, live status and TCP remain pending.

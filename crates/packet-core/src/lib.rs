@@ -5,6 +5,7 @@ mod acl;
 pub mod dhcp;
 pub mod dns;
 pub mod http;
+mod inspect;
 pub mod rip;
 mod routing;
 pub use routing::{TraceHop, TraceOutcome, project_trace_route};
@@ -471,6 +472,8 @@ struct Frame {
     ttl: u8,
     vlan: Option<VlanId>,
     echo_id_sequence: [u8; 4],
+    // Metadata of this forwarding hop; never encoded or trusted from the wire.
+    router_ingress: Option<u16>,
     data: Vec<u8>,
 }
 
@@ -486,6 +489,7 @@ impl Frame {
             ttl: 64,
             vlan: None,
             echo_id_sequence: [0; 4],
+            router_ingress: None,
             data: Vec::new(),
         }
     }
@@ -513,6 +517,7 @@ type RipForwarding = BTreeMap<NodeId, Vec<(netlab_topology::routing::Network, ri
 
 struct Lab<'a> {
     project: Cow<'a, Project>,
+    inspection: inspect::Runtime,
     engine: Engine,
     devices: BTreeMap<NodeId, DeviceId>,
     neighbors: BTreeMap<Endpoint, (Endpoint, CopperWiring)>,
@@ -1470,6 +1475,7 @@ fn empty_lab<'a>(
         source,
         destination,
         arp_completed: false,
+        inspection: inspect::Runtime::default(),
         echo_sent_at: None,
         rtt: None,
     })
@@ -1862,6 +1868,7 @@ impl Lab<'_> {
             tag: DELIVER_FRAME,
         }) {
             Ok(Applied::Timer(id)) => {
+                self.inspect_forwarded(from, &frame, now);
                 self.tx_available.insert(from, occupied_until);
                 if duplex == Duplex::Half {
                     self.tx_available.insert(to, occupied_until);

@@ -34,7 +34,7 @@ impl Lab<'_> {
         (gateway != host.address && subnet.contains_host(gateway)).then_some(gateway)
     }
 
-    fn route_for(
+    pub(super) fn route_for(
         &self,
         node: NodeId,
         destination: Ipv4Addr,
@@ -140,6 +140,7 @@ impl Lab<'_> {
                     return;
                 };
                 frame.ttl -= 1;
+                frame.router_ingress = Some(at.port);
                 self.send_via(out, sender.address(), mac, route.next_hop, frame);
             }
         }
@@ -436,6 +437,70 @@ mod tests {
             p.set_running_static_routes(router.node, table).unwrap();
         }
         (p, [client, r0, r0_transit, r1, r1_lan, server])
+    }
+
+    #[test]
+    fn inspection_permits_only_a_response_to_an_admitted_inside_echo() {
+        use netlab_topology::{
+            acl::{Address, Config, Direction, Kind, List, Port, Rule, Verdict},
+            inspect::{Config as Inspection, Protocols},
+        };
+        let (mut project, [client, r0, transit, _, _, server]) = lab05a();
+        let mut acl = Config::default();
+        let mut inbound = List::new(Kind::Extended);
+        inbound
+            .append(Rule {
+                verdict: Verdict::Deny,
+                source: Address::ANY,
+                destination: Address::host(CLIENT),
+                protocol: netlab_topology::acl::Protocol::Ip,
+                source_port: Port::Any,
+                destination_port: Port::Any,
+            })
+            .unwrap();
+        acl.set_list("OUTSIDE_IN".into(), inbound).unwrap();
+        acl.assign(transit.port, Direction::In, Some("OUTSIDE_IN"))
+            .unwrap();
+        project.set_running_acl(r0.node, acl).unwrap();
+        assert!(
+            project_echo(&project, client.node, SERVER)
+                .unwrap()
+                .rtt
+                .is_none()
+        );
+        let mut inspection = Inspection::default();
+        inspection
+            .set_policy(
+                "traffic".into(),
+                Protocols {
+                    icmp: true,
+                    tcp: false,
+                },
+            )
+            .unwrap();
+        inspection
+            .bind(r0.port, Direction::In, Some("traffic"))
+            .unwrap();
+        project.set_running_inspection(r0.node, inspection).unwrap();
+        assert!(
+            project_echo(&project, client.node, SERVER)
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        let incoming = project_echo(&project, server.node, CLIENT).unwrap();
+        assert!(incoming.rtt.is_none());
+        assert!(incoming.trace.iter().any(|e| matches!(e.action,
+            Action::Dropped { at, reason: Drop::AclDenied { direction: Direction::In, rule: Some(1) } } if at == transit)));
+        project
+            .set_running_inspection(r0.node, Inspection::default())
+            .unwrap();
+        assert!(
+            project_echo(&project, client.node, SERVER)
+                .unwrap()
+                .rtt
+                .is_none()
+        );
     }
 
     #[test]
