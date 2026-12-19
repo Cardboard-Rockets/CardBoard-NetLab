@@ -5,8 +5,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 cargo build --release --workspace --locked --offline
-# Foundation uses the standard library only: reject any third-party lock entry.
-if grep -q '^source =' Cargo.lock; then
-    echo 'Review new dependency sources and licenses before extending the gate.' >&2
-    exit 1
-fi
+# Verify provenance and reviewed license expressions for this platform's graph.
+host=$(rustc -vV | sed -n 's/^host: //p')
+cargo metadata --format-version 1 --locked --offline --filter-platform "$host" |
+    python3 scripts/check-dependency-licenses.py

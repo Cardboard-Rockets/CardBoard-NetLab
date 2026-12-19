@@ -1,0 +1,6 @@
+# Stage 02 — Native editor prototype
+
+- Scope: REQ-01–03/06–08/48, prototype portions. eframe 0.33.3, wgpu 27.0.1. Captured a launch failure missing Metal; fixed feature selection and added a regression test for the compiled backend.
+- Actual macOS UI, Apple M3: app launched on Metal; native controls added a PC and a router. Queuing a timer and pressing F6 delivered exactly one. RU/EN switching retained the selected device and live counters. Inspector moved left, a separate device window opened and closed, and light theme/updated label contrast were visible on screen. Cisco remained running. TEST-UI-01/02 and TEST-LOC-01 prototype smoke only; TEST-PLAT-01 current Apple Silicon Mac only.
+- Nine locked offline tests, fmt and Clippy gate passed. Platform graph had 174 packages, checked against reviewed source/license expressions. Upstream block 0.1.6 emits a future-Rust compatibility warning under the pinned compiler; not a current error. Full dependency advisory audit, notices and distribution signing are future release requirements.
+- Native document dialogs/clipboard and actual drag/reconnect remain for the topology stage. Trackpad gestures and minimum-size behavior are not confirmed. No packet simulation or .pkt compatibility claim.
