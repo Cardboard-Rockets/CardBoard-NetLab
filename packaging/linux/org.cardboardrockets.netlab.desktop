@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CardBoard NetLab
+Comment=Offline packet-based network simulator
+Comment[ru]=Автономный симулятор компьютерных сетей
+Exec=netlab-desktop --open %f
+Icon=org.cardboardrockets.netlab
+Terminal=false
+Categories=Education;Development;Network;
+MimeType=application/x-cardboard-netlab;
+StartupNotify=true

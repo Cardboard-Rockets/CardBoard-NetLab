@@ -32,6 +32,7 @@ mod pc;
 mod pdu_playback;
 mod phone_boot;
 mod physical_ui;
+mod platform;
 mod port_security_ui;
 mod presentation;
 mod recovery;
@@ -44,7 +45,7 @@ mod services;
 mod snmp_client_ui;
 mod spanning_tree_ui;
 mod subinterface_ui;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod svg_export;
 mod svi_ui;
 mod syslog_client_ui;
@@ -98,6 +99,12 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             if adapter.backend != wgpu::Backend::Metal {
                 return Err(std::io::Error::other("Metal backend is required on macOS").into());
+            }
+            #[cfg(target_os = "linux")]
+            if !matches!(adapter.backend, wgpu::Backend::Vulkan | wgpu::Backend::Gl) {
+                return Err(
+                    std::io::Error::other("Vulkan or GL backend is required on Linux").into(),
+                );
             }
             let backend = format!("{:?}", adapter.backend);
             eprintln!("NetLab renderer: {backend} ({})", adapter.name);
@@ -484,11 +491,11 @@ enum Text {
     Unsaved,
     UnsavedIdsOnly,
     Saved,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     SvgExported,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     SvgExportFailed,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     SvgExportExists,
     Opened,
     Migrated,
@@ -633,8 +640,8 @@ impl Locale {
             ),
             DeviceTerminal => ("Device terminal", "Терминал устройства"),
             TerminalOffline => (
-                "Virtual commands only. No access to macOS or the Internet.",
-                "Только виртуальные команды. Без доступа к macOS и Интернету.",
+                "Virtual commands only. No access to the host OS or the Internet.",
+                "Только виртуальные команды. Без доступа к основной ОС и Интернету.",
             ),
             TerminalHints => (
                 "? Help   Tab Complete   Up/Down History   Ctrl+C Interrupt",
@@ -856,14 +863,14 @@ impl Locale {
                 "Схема и настройки совпадают с сохранённым файлом. Изменились только внутренние счётчики идентификаторов.",
             ),
             Saved => ("Project saved", "Проект сохранён"),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             SvgExported => ("Topology exported as SVG", "Схема экспортирована в SVG"),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             SvgExportFailed => (
                 "SVG not saved. Choose a writable .svg destination.",
                 "SVG не сохранён. Выберите доступное место и расширение .svg.",
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             SvgExportExists => (
                 "File already exists. Choose a new name.",
                 "Файл уже существует. Выберите другое имя.",
@@ -4670,25 +4677,25 @@ impl Desktop {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("NetLab / Packet Tracer", &["cnl", "pkt", "pka", "pkz"])
         .pick_file()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn open_dialog() -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn save_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("CardBoard NetLab", &["cnl"])
         .set_file_name("project.cnl")
         .save_file()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn save_dialog() -> Option<PathBuf> {
     None
 }
@@ -5166,7 +5173,7 @@ impl eframe::App for Desktop {
                         ui.close();
                         self.save(true);
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     if ui
                         .add_enabled(
                             self.workspace.topology.nodes().next().is_some()
@@ -5857,7 +5864,7 @@ mod tests {
         assert!(page.valid_mode());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn device_pages_reset_on_real_document_open_but_survive_layout_changes() {
         let temp = tempfile::tempdir().unwrap();
@@ -5937,7 +5944,7 @@ mod tests {
         assert!(app.device_pages.is_empty());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn repeated_document_reopen_discards_edits_and_bounds_history() {
         let start = std::time::Instant::now();
@@ -6537,7 +6544,7 @@ mod tests {
         assert!(term.transcript.iter().all(|line| line == "test"));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn host_editor_requires_valid_cidr_but_can_clear_it() {
         let ip = parse_ipv4("192.0.2.9 / 24").unwrap();
@@ -6548,8 +6555,14 @@ mod tests {
     }
 
     #[test]
-    fn metal_backend_is_compiled_in() {
+    fn platform_backend_is_compiled_in() {
+        #[cfg(target_os = "macos")]
         assert!(wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
+        #[cfg(target_os = "linux")]
+        assert!(
+            wgpu::Instance::enabled_backend_features()
+                .contains(wgpu::Backends::VULKAN | wgpu::Backends::GL)
+        );
     }
     #[test]
     fn independent_projects_do_not_share_ports_or_runtime_queues() {

@@ -2,7 +2,7 @@ use crate::{Locale, NodeId, Workspace, egui, services::label};
 use netlab_topology::tftp::MAX_NAME_BYTES;
 use netlab_topology::vfs::{Error, FileName, MAX_FILE_BYTES, Role, Write};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod exchange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,11 +11,11 @@ enum Problem {
     Binary,
     Stale,
     File(Error),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     HostRead,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     HostWrite,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     HostExists,
 }
 
@@ -23,20 +23,20 @@ impl Problem {
     fn text(self, locale: Locale) -> &'static str {
         let tr = |en, ru| label(locale, en, ru);
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::HostRead => tr(
                 "Could not read the selected regular file.",
                 "Не удалось прочитать выбранный обычный файл.",
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::HostWrite => tr(
                 "Could not save to the selected location.",
                 "Не удалось сохранить файл в выбранное место.",
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::HostExists => tr(
-                "That file already exists on the Mac. Choose a new name.",
-                "На Mac уже есть файл с таким именем. Укажите новое имя.",
+                "That file already exists on this computer. Choose a new name.",
+                "На компьютере уже есть файл с таким именем. Укажите новое имя.",
             ),
             Self::InvalidName => tr(
                 "Use Latin letters, digits, dots, hyphens or underscores. Start with a letter or digit.",
@@ -253,12 +253,14 @@ impl Editor {
             self.problem = self.open(workspace, id, &name).err();
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !unsaved && !self.confirm_delete && self.draft_name.is_none() {
             let revision = workspace.revision;
             ui.horizontal_wrapped(|ui| {
                 if role == Role::Editor
-                    && ui.button(tr("Import from Mac…", "Импорт с Mac…")).clicked()
+                    && ui
+                        .button(tr("Import from host…", "Импорт с компьютера…"))
+                        .clicked()
                 {
                     let path = rfd::FileDialog::new()
                         .set_title(tr(
@@ -274,13 +276,15 @@ impl Editor {
                 }
                 if let Some(opened) = &self.open
                     && opened.revision == workspace.revision
-                    && ui.button(tr("Export to Mac…", "Экспорт на Mac…")).clicked()
+                    && ui
+                        .button(tr("Export to host…", "Экспорт на компьютер…"))
+                        .clicked()
                 {
                     let path = rfd::FileDialog::new()
                         .set_file_name(&opened.name)
                         .set_title(tr(
-                            "Save to a new file on your Mac",
-                            "Сохранить на Mac в новый файл",
+                            "Save to a new file on your computer",
+                            "Сохранить на компьютере в новый файл",
                         ))
                         .save_file();
                     match exchange::export(

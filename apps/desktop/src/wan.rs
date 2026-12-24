@@ -382,6 +382,9 @@ fn host_exchange(
         TransportKind::Https { .. } => return Err(Failure::Policy),
     };
     let target = SocketAddr::from((ip, port));
+    #[cfg(target_os = "linux")]
+    let mut stream = linux_route::connect(target, route)?;
+    #[cfg(not(target_os = "linux"))]
     let mut stream =
         TcpStream::connect_timeout(&target, CONNECT_TIMEOUT).map_err(|_| Failure::Connect)?;
     check_cancel(token, deadline)?;
@@ -400,11 +403,11 @@ fn host_exchange(
     Ok(result)
 }
 
-/// Strict application-layer HTTPS proxy. It uses the macOS system TLS stack
+/// Strict application-layer HTTPS proxy. It uses the host system TLS stack
 /// through a fixed system binary; no shell, arbitrary command or host DNS.
 /// The virtual TCP/443 payload is the HTTP request/response of this boundary,
 /// not TLS records. The URL and pinned IP are independently validated.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn https_command(
     ip: Ipv4Addr,
     address: &Address,
@@ -414,7 +417,7 @@ fn https_command(
     use std::process::{Command, Stdio};
     if !wan::public_ipv4(ip)
         || matches!(address, Address::Ip(literal) if *literal != ip)
-        || !allowed_interface(&route.interface)
+        || !platform_interface(&route.interface)
     {
         return Err(Failure::Policy);
     }
@@ -484,7 +487,7 @@ fn https_command(
     Ok(command)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn https_exchange(
     ip: Ipv4Addr,
     address: &Address,
@@ -587,7 +590,7 @@ fn https_exchange(
     result
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn http_header_valid(bytes: &[u8]) -> bool {
     let status = bytes
         .strip_prefix(b"HTTP/1.1 ")
@@ -600,7 +603,7 @@ fn http_header_valid(bytes: &[u8]) -> bool {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn https_exchange(
     _: Ipv4Addr,
     _: &Address,
@@ -723,7 +726,15 @@ fn system_default_route(ip: Ipv4Addr, source: Option<Ipv4Addr>) -> Result<System
     Ok(route)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn system_default_route(ip: Ipv4Addr, source: Option<Ipv4Addr>) -> Result<SystemRoute, Failure> {
+    linux_route::lookup(ip, source)
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod linux_route;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn system_default_route(_: Ipv4Addr, _: Option<Ipv4Addr>) -> Result<SystemRoute, Failure> {
     Err(Failure::NoSystemRoute)
 }
@@ -734,6 +745,19 @@ struct SystemRoute {
     gateway: Option<Ipv4Addr>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn platform_interface(name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_route::valid_interface(name)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        allowed_interface(name)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn allowed_interface(name: &str) -> bool {
     name.len() < 16
         && ["en", "utun", "ppp"].iter().any(|prefix| {
@@ -743,6 +767,7 @@ fn allowed_interface(name: &str) -> bool {
         })
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_route(output: &str) -> Option<SystemRoute> {
     let values = |key| {
         let mut rows = output
@@ -790,6 +815,7 @@ fn parse_route(output: &str) -> Option<SystemRoute> {
 
 // Check every local prefix, including the far endpoint of /32 tunnels.
 // The selected interface must have IPv4 and own the connected socket source.
+#[cfg(any(target_os = "macos", test))]
 fn in_local_prefix(
     output: &str,
     target: Ipv4Addr,
@@ -1306,8 +1332,8 @@ fn gateway_controls(
         return;
     }
     ui.weak(tr(
-        "External requests are sent via this Mac ONLY after you explicitly open a real URL or request DNS. The remote peer sees the Mac's egress IP. HTTPS uses host-verified TLS, not simulated TLS frames. Requests follow the system default route, including VPN if active on that route. LAN, inbound connections and ICMP are blocked. Permission resets on network edits or project close.",
-        "Внешние запросы отправляются через этот Mac ТОЛЬКО при явном открытии реального URL или DNS-запросе. Внешний сервер увидит исходящий IP Mac. HTTPS использует TLS с проверкой на хосте, не симуляцию TLS-кадров. Запросы идут по системному маршруту по умолчанию, в том числе через VPN, если он выбран системой для этого маршрута. LAN, входящие соединения и ICMP запрещены. Разрешение сбрасывается при изменении сети или закрытии проекта."));
+        "External requests are sent via this computer ONLY after you explicitly open a real URL or request DNS. The remote peer sees the computer's egress IP. HTTPS uses host-verified TLS, not simulated TLS frames. Requests follow the system default route, including VPN if active on that route. LAN, inbound connections and ICMP are blocked. Permission resets on network edits or project close.",
+        "Внешние запросы отправляются через этот компьютер ТОЛЬКО при явном открытии реального URL или DNS-запросе. Внешний сервер увидит исходящий IP компьютера. HTTPS использует TLS с проверкой на хосте, не симуляцию TLS-кадров. Запросы идут по системному маршруту по умолчанию, в том числе через VPN, если он выбран системой для этого маршрута. LAN, входящие соединения и ICMP запрещены. Разрешение сбрасывается при изменении сети или закрытии проекта."));
     let candidates: Vec<_> = project
         .nodes()
         .filter_map(|(node, _)| wan::boundary(project, node))
@@ -1448,7 +1474,7 @@ impl Browser {
                     Some(Ok(page))=>{
                         ui.strong(format!("{} · {} · {} {} · NAT {}/{}",tr("REAL RESPONSE","РЕАЛЬНЫЙ ОТВЕТ"),page.ip,page.packets,tr("virtual events","виртуальных событий"),page.nat_out,page.nat_in));
                         ui.label(format!("{} · {}", tr("System route used", "Системный маршрут запроса"), page.interface));
-                        if page.tls_proxy {ui.weak(tr("Host TLS proxy (certificates verified on macOS); virtual TCP/443 only, not wire TLS emulation.","TLS-прокси хоста (сертификаты проверяются в macOS); виртуальный TCP/443, не эмуляция TLS-кадров."));}
+                        if page.tls_proxy {ui.weak(tr("Host TLS proxy (certificates verified by the host); virtual TCP/443 only, not wire TLS emulation.","TLS-прокси хоста (сертификаты проверяются на хосте); виртуальный TCP/443, не эмуляция TLS-кадров."));}
                         if page.partial {ui.weak(tr("Response clipped at one virtual TCP payload; redirects and assets are not followed.","Ответ ограничен одним виртуальным TCP-сегментом; перенаправления и ресурсы не загружаются."));}
                         egui::ScrollArea::both().max_height(140.0).id_salt(("wan-output",client.get())).show(ui,|ui|{ui.monospace(&page.text);});
                     }
@@ -1651,6 +1677,53 @@ mod tests {
         assert_eq!(
             check("1.1.1.1", Some(Ipv4Addr::new(198, 18, 0, 1))),
             Some(false)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tls_requires_pinned_interface_and_validated_public_destination() {
+        let route = SystemRoute {
+            interface: "wg0".into(),
+            gateway: None,
+        };
+        let ip = Ipv4Addr::new(1, 1, 1, 1);
+        let address = Address::parse("example.org").unwrap();
+        let command = https_command(ip, &address, "/", &route).unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(command.get_program(), "/usr/bin/curl");
+        for pair in [
+            ["--interface", "if!wg0"],
+            ["--resolve", "example.org:443:1.1.1.1"],
+            ["--proto", "=https"],
+            ["--proxy", ""],
+            ["--noproxy", "*"],
+            ["--max-redirs", "0"],
+        ] {
+            assert!(args.windows(2).any(|window| window == pair), "{pair:?}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|v| matches!(*v, "--insecure" | "-k" | "-L"))
+        );
+        assert!(https_command(Ipv4Addr::LOCALHOST, &address, "/", &route).is_err());
+        assert!(https_command(ip, &address, "//127.0.0.1/", &route).is_err());
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            host_exchange(
+                ip,
+                TransportKind::Https {
+                    address: &address,
+                    path: "/"
+                },
+                b"",
+                &Flow::new(&cancelled)
+            ),
+            Err(Failure::Cancelled)
         );
     }
 

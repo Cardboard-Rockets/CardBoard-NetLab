@@ -54,6 +54,9 @@ fn save_new(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
             Problem::HostWrite
         }
     })?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| Problem::HostWrite)?;
     Ok(())
 }
 

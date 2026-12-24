@@ -37,9 +37,8 @@ impl Recovery {
         {
             return Self::at(Some(directory));
         }
-        let directory = std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home).join("Library/Application Support/CardBoard NetLab/Recovery")
-        });
+        let directory =
+            crate::platform::data_directory().map(|directory| directory.join("Recovery"));
         Self::at(directory)
     }
 

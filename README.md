@@ -143,3 +143,71 @@ no automatic external traffic or full host-network bridge.
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+## Ubuntu Linux desktop (platform/ubuntu)
+
+Target: **Ubuntu 24.04 LTS** on AMD64/x86-64, with ARM64/aarch64 native CI
+as a secondary target. This branch uses native wgpu Vulkan/GL, X11 and
+Wayland, and XDG Desktop Portal file dialogs. It preserves the same .cnl
+format as macOS. No browser, Wine, VM or emulated IOS is required.
+
+### Install and run
+
+Download the matching architecture's `.deb` from a successful Ubuntu
+workflow artifact or build locally below. Verify the included SHA-256
+manifest (`sha256sum -c cardboard-netlab_*.sha256`, with both archives
+present). Install the package:
+
+```sh
+sudo apt install ./cardboard-netlab_0.1.0_amd64.deb
+netlab-desktop
+# Open a project from the desktop file manager, or:
+netlab-desktop --open /absolute/path/project.cnl
+```
+
+The portable tar.gz contains both binaries, README and license; extract it
+and run `./netlab-desktop`. You must install the runtime dependencies
+listed by the Debian package; the archive does not bundle Mesa, the
+desktop portal, system libraries or CA certificates. Portability to other
+Linux releases is not promised (Ubuntu 24.04 glibc baseline).
+
+### Build from source on Ubuntu
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers libgl1-mesa-dri libdbus-1-dev xdg-desktop-portal xdg-desktop-portal-gtk iproute2 curl ca-certificates
+# Rust toolchain 1.100.1 (rustup); see rust-toolchain.toml.
+cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+sh scripts/verify-foundation.sh
+sh scripts/package-ubuntu.sh
+```
+
+Packages and SHA-256 file are written to `target/ubuntu-packages/` (or
+the configured Cargo target directory). The Ubuntu workflow builds and
+tests both architectures natively, checks licenses and starts the actual
+packaged application on Xvfb with software Vulkan. This is startup smoke,
+not interactive native Wayland or full desktop QA. On a machine without a
+working Vulkan driver, set `WGPU_BACKEND=gl` to choose the compiled GL
+backend. Use a normal logged-in desktop session with working D-Bus and the
+appropriate XDG portal backend for file pickers.
+
+The state directory is `${XDG_STATE_HOME:-$HOME/.local/state}/cardboard-netlab`.
+Preferences and recovery copies live there, separately from user-chosen
+project files. Backups and normal project saves keep the existing atomic
+archive write protections. Device file and SVG export refuse overwrites.
+File shortcuts use Ctrl+S (save), Ctrl+Z / Ctrl+Shift+Z (undo/redo) and
+Ctrl+F (topology search).
+
+The virtual network remains offline by default. **Real WAN** remains an
+explicit, per-project authorization for bounded DNS/HTTP/HTTPS requests.
+It uses the current Linux IPv4 policy-routing default, including
+recognized full-tunnel VPN defaults (and paired /1 VPN defaults), and
+pins the connection to the selected interface. Private, special-use,
+local interface prefixes, gateway/peer targets, unsupported or
+more-specific routes, redirects, proxy environment and unverified TLS
+are rejected. No root permission, TUN/TAP creation, automatic internet
+access or inbound listener is required. Unsupported policy routes,
+multipath, unavailable `ip`, interface-binding or CA trust fail closed;
+the rest of the simulator remains usable. VPN routing and desktop portal
+behavior should be verified on your actual Ubuntu desktop before relying
+on this branch.
