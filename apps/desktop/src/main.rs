@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod aaa_client_ui;
 mod aggregation_monitor;
 mod aggregation_ui;
@@ -32,6 +33,7 @@ mod pc;
 mod pdu_playback;
 mod phone_boot;
 mod physical_ui;
+mod platform;
 mod port_security_ui;
 mod presentation;
 mod recovery;
@@ -44,7 +46,7 @@ mod services;
 mod snmp_client_ui;
 mod spanning_tree_ui;
 mod subinterface_ui;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod svg_export;
 mod svi_ui;
 mod syslog_client_ui;
@@ -99,6 +101,12 @@ fn main() -> eframe::Result {
             if adapter.backend != wgpu::Backend::Metal {
                 return Err(std::io::Error::other("Metal backend is required on macOS").into());
             }
+            #[cfg(target_os = "windows")]
+            if !matches!(adapter.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) {
+                return Err(
+                    std::io::Error::other("Direct3D 12 or Vulkan is required on Windows").into(),
+                );
+            }
             let backend = format!("{:?}", adapter.backend);
             eprintln!("NetLab renderer: {backend} ({})", adapter.name);
             let mut app = Desktop::new(&cc.egui_ctx, backend);
@@ -117,6 +125,14 @@ fn main() -> eframe::Result {
                 && let Some(path) = args.next()
             {
                 app.queue_open(PathBuf::from(path));
+                if args.next().is_some_and(|arg| arg == "--smoke-test") {
+                    if app.path.is_none() {
+                        return Err(
+                            std::io::Error::other("Smoke test project failed to open").into()
+                        );
+                    }
+                    app.smoke_frames = Some(2);
+                }
             }
             Ok(Box::new(app))
         }),
@@ -484,11 +500,11 @@ enum Text {
     Unsaved,
     UnsavedIdsOnly,
     Saved,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     SvgExported,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     SvgExportFailed,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     SvgExportExists,
     Opened,
     Migrated,
@@ -633,8 +649,8 @@ impl Locale {
             ),
             DeviceTerminal => ("Device terminal", "Терминал устройства"),
             TerminalOffline => (
-                "Virtual commands only. No access to macOS or the Internet.",
-                "Только виртуальные команды. Без доступа к macOS и Интернету.",
+                "Virtual commands only. No access to the host OS or the Internet.",
+                "Только виртуальные команды. Без доступа к ОС хоста и Интернету.",
             ),
             TerminalHints => (
                 "? Help   Tab Complete   Up/Down History   Ctrl+C Interrupt",
@@ -856,14 +872,14 @@ impl Locale {
                 "Схема и настройки совпадают с сохранённым файлом. Изменились только внутренние счётчики идентификаторов.",
             ),
             Saved => ("Project saved", "Проект сохранён"),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             SvgExported => ("Topology exported as SVG", "Схема экспортирована в SVG"),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             SvgExportFailed => (
                 "SVG not saved. Choose a writable .svg destination.",
                 "SVG не сохранён. Выберите доступное место и расширение .svg.",
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             SvgExportExists => (
                 "File already exists. Choose a new name.",
                 "Файл уже существует. Выберите другое имя.",
@@ -2424,6 +2440,7 @@ struct Desktop {
     path: Option<PathBuf>,
     migrated_source: Option<PathBuf>,
     pending_file: Option<FileAction>,
+    smoke_frames: Option<u8>,
     pending_open: Option<(Workspace, PathBuf, bool)>,
     file_compatibility: Option<file_compat::Assessment>,
     drag: Option<DeviceDrag>,
@@ -2512,6 +2529,7 @@ impl Desktop {
             path: None,
             migrated_source: None,
             pending_file: None,
+            smoke_frames: None,
             pending_open: None,
             file_compatibility: None,
             drag: None,
@@ -4670,25 +4688,25 @@ impl Desktop {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn open_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("NetLab / Packet Tracer", &["cnl", "pkt", "pka", "pkz"])
         .pick_file()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn open_dialog() -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn save_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("CardBoard NetLab", &["cnl"])
         .set_file_name("project.cnl")
         .save_file()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn save_dialog() -> Option<PathBuf> {
     None
 }
@@ -5079,6 +5097,14 @@ fn archive_completed_pdu(
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if let Some(frames) = &mut self.smoke_frames {
+            if *frames == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                *frames -= 1;
+                ctx.request_repaint();
+            }
+        }
         if self.workspace.dirty
             && !self.allow_close
             && ctx.input(|i| i.viewport().close_requested())
@@ -5166,7 +5192,7 @@ impl eframe::App for Desktop {
                         ui.close();
                         self.save(true);
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
                     if ui
                         .add_enabled(
                             self.workspace.topology.nodes().next().is_some()
@@ -5857,7 +5883,7 @@ mod tests {
         assert!(page.valid_mode());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn device_pages_reset_on_real_document_open_but_survive_layout_changes() {
         let temp = tempfile::tempdir().unwrap();
@@ -5937,7 +5963,7 @@ mod tests {
         assert!(app.device_pages.is_empty());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn repeated_document_reopen_discards_edits_and_bounds_history() {
         let start = std::time::Instant::now();
@@ -6537,7 +6563,7 @@ mod tests {
         assert!(term.transcript.iter().all(|line| line == "test"));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn host_editor_requires_valid_cidr_but_can_clear_it() {
         let ip = parse_ipv4("192.0.2.9 / 24").unwrap();

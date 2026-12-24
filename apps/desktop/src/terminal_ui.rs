@@ -161,7 +161,10 @@ impl LineEditor {
                                 .and_then(|state| state.cursor.char_range())
                                 .map_or(input.chars().count(), |r| r.primary.index)
                                 .min(input.chars().count());
-                            if key(ui, true, Key::C) {
+                            let selected = egui::TextEdit::load_state(ui.ctx(), field_id)
+                                .and_then(|state| state.cursor.char_range())
+                                .is_some_and(|range| !range.is_empty());
+                            if key(ui, true, Key::C) || copy_interrupt(ui, selected) {
                                 // Preserve macOS Cmd+C. Plain Ctrl+C is a terminal interrupt.
                                 ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Copy)));
                                 self.queued.clear();
@@ -325,6 +328,79 @@ fn set_cursor(ctx: &egui::Context, id: egui::Id, index: usize) {
             egui::text::CCursor::new(index),
         )));
     state.store(ctx, id);
+}
+
+// On Windows winit translates Ctrl+C into Event::Copy instead of a key
+// event. Selection and explicit Ctrl+Shift+C still operate as clipboard copy.
+fn copy_interrupt(ui: &mut egui::Ui, selected: bool) -> bool {
+    if selected {
+        return false;
+    }
+    ui.input_mut(|input| {
+        let modifiers = input.modifiers;
+        if !modifiers.ctrl
+            || !modifiers.command
+            || modifiers.mac_cmd
+            || modifiers.shift
+            || modifiers.alt
+        {
+            return false;
+        }
+        let copy = input.events.iter().any(|e| matches!(e, Event::Copy));
+        if copy {
+            input.events.retain(|e| !matches!(e, Event::Copy));
+        }
+        copy
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_copy_event_interrupts_only_unselected_terminal_input() {
+    let ctx = egui::Context::default();
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    for (modifiers, selected, expected) in [
+        (ctrl, false, true),
+        (ctrl, true, false),
+        (
+            Modifiers {
+                shift: true,
+                ..ctrl
+            },
+            false,
+            false,
+        ),
+        (
+            Modifiers {
+                mac_cmd: true,
+                command: true,
+                ..Modifiers::NONE
+            },
+            false,
+            false,
+        ),
+    ] {
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers,
+                events: vec![Event::Copy],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(copy_interrupt(ui, selected), expected);
+                    assert_eq!(
+                        ui.input(|input| input.events.contains(&Event::Copy)),
+                        !expected
+                    );
+                });
+            },
+        );
+    }
 }
 
 fn key(ui: &mut egui::Ui, ctrl: bool, key: Key) -> bool {

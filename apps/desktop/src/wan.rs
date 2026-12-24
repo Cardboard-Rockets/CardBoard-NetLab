@@ -18,7 +18,10 @@ use std::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(windows))]
 const FLOW_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(windows)]
+const FLOW_TIMEOUT: Duration = Duration::from_secs(18);
 const IO_SLICE: Duration = Duration::from_millis(200);
 const DNS_ID: u16 = 0x4e4c;
 const READ_LIMIT: usize = tcp::MAX_PAYLOAD;
@@ -371,7 +374,7 @@ fn host_exchange(
     if !wan::public_ipv4(ip) {
         return Err(Failure::Policy);
     }
-    let route = flow.pin(system_default_route(ip, None)?)?;
+    let route = flow.pin(system_default_route(ip, None, token, deadline)?)?;
     if let TransportKind::Https { address, path } = kind {
         return https_exchange(ip, address, path, route, token, deadline);
     }
@@ -391,20 +394,30 @@ fn host_exchange(
     let Ok(SocketAddr::V4(local)) = stream.local_addr() else {
         return Err(Failure::NoSystemRoute);
     };
-    flow.pin(system_default_route(ip, Some(*local.ip()))?)?;
+    flow.pin(system_default_route(
+        ip,
+        Some(*local.ip()),
+        token,
+        deadline,
+    )?)?;
     check_cancel(token, deadline)?;
     let result = transfer(&mut stream, kind, data, token, deadline)?;
     check_cancel(token, deadline)?;
-    flow.pin(system_default_route(ip, Some(*local.ip()))?)?;
+    flow.pin(system_default_route(
+        ip,
+        Some(*local.ip()),
+        token,
+        deadline,
+    )?)?;
     check_cancel(token, deadline)?;
     Ok(result)
 }
 
-/// Strict application-layer HTTPS proxy. It uses the macOS system TLS stack
+/// Strict application-layer HTTPS proxy. It uses the host system TLS stack
 /// through a fixed system binary; no shell, arbitrary command or host DNS.
 /// The virtual TCP/443 payload is the HTTP request/response of this boundary,
 /// not TLS records. The URL and pinned IP are independently validated.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn https_command(
     ip: Ipv4Addr,
     address: &Address,
@@ -412,10 +425,7 @@ fn https_command(
     route: &SystemRoute,
 ) -> Result<std::process::Command, Failure> {
     use std::process::{Command, Stdio};
-    if !wan::public_ipv4(ip)
-        || matches!(address, Address::Ip(literal) if *literal != ip)
-        || !allowed_interface(&route.interface)
-    {
+    if !wan::public_ipv4(ip) || matches!(address, Address::Ip(literal) if *literal != ip) {
         return Err(Failure::Policy);
     }
     let host = address.to_host();
@@ -430,7 +440,24 @@ fn https_command(
         return Err(Failure::Policy);
     }
     let resolved = format!("{host}:443:{ip}");
-    let mut command = Command::new("/usr/bin/curl");
+    #[cfg(target_os = "macos")]
+    let (mut command, binding) = {
+        if !allowed_interface(&route.interface) {
+            return Err(Failure::Policy);
+        }
+        (
+            Command::new("/usr/bin/curl"),
+            format!("if!{}", route.interface),
+        )
+    };
+    #[cfg(windows)]
+    let (mut command, binding) = {
+        let source = route.source.ok_or(Failure::Policy)?;
+        (
+            Command::new(windows_system_path("curl.exe")?),
+            source.to_string(),
+        )
+    };
     command
         // First argument is essential: never load ~/.curlrc.
         .arg("-q")
@@ -474,17 +501,26 @@ fn https_command(
             "--resolve",
             &resolved,
             "--interface",
-            &format!("if!{}", route.interface),
+            &binding,
             "--url",
             &url,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root = windows_system_root()?;
+        command
+            .env("SystemRoot", &root)
+            .env("WINDIR", &root)
+            .creation_flags(0x0800_0000);
+    }
     Ok(command)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn https_exchange(
     ip: Ipv4Addr,
     address: &Address,
@@ -497,7 +533,7 @@ fn https_exchange(
     let mut command = https_command(ip, address, path, route)?;
     check_cancel(token, deadline)?;
     // If route changed while preparing the command, do not launch it.
-    if &system_default_route(ip, None)? != route {
+    if &system_default_route(ip, None, token, deadline)? != route {
         return Err(Failure::NoSystemRoute);
     }
     check_cancel(token, deadline)?;
@@ -580,14 +616,14 @@ fn https_exchange(
     // Child has exited or been killed/reaped; draining the capped pipe is safe.
     let _ = reader.join();
     check_cancel(token, deadline)?;
-    if &system_default_route(ip, None)? != route {
+    if &system_default_route(ip, None, token, deadline)? != route {
         return Err(Failure::NoSystemRoute);
     }
     check_cancel(token, deadline)?;
     result
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn http_header_valid(bytes: &[u8]) -> bool {
     let status = bytes
         .strip_prefix(b"HTTP/1.1 ")
@@ -600,7 +636,7 @@ fn http_header_valid(bytes: &[u8]) -> bool {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn https_exchange(
     _: Ipv4Addr,
     _: &Address,
@@ -686,8 +722,14 @@ fn retry_io(error: &std::io::Error) -> bool {
 // No system resolver or shell is used. macOS route/ifconfig are invoked only
 // as read-only numeric policy queries, never with parameters from user text.
 #[cfg(target_os = "macos")]
-fn system_default_route(ip: Ipv4Addr, source: Option<Ipv4Addr>) -> Result<SystemRoute, Failure> {
+fn system_default_route(
+    ip: Ipv4Addr,
+    source: Option<Ipv4Addr>,
+    token: &AtomicBool,
+    deadline: Instant,
+) -> Result<SystemRoute, Failure> {
     use std::process::Command;
+    check_cancel(token, deadline)?;
     let get = |target: &str| {
         let output = Command::new("/sbin/route")
             .args(["-n", "get", "-inet", target])
@@ -720,11 +762,211 @@ fn system_default_route(ip: Ipv4Addr, source: Option<Ipv4Addr>) -> Result<System
     if local || route.gateway == Some(ip) {
         return Err(Failure::Policy);
     }
+    check_cancel(token, deadline)?;
     Ok(route)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn system_default_route(_: Ipv4Addr, _: Option<Ipv4Addr>) -> Result<SystemRoute, Failure> {
+// Read-only OS route evidence through fixed system executables. The only
+// interpolated parameter is a parsed numeric IPv4 address, never CLI text.
+#[cfg(windows)]
+fn windows_system_root() -> Result<std::path::PathBuf, Failure> {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .ok_or(Failure::NoSystemRoute)?;
+    if !root.is_absolute() {
+        return Err(Failure::NoSystemRoute);
+    }
+    Ok(root)
+}
+
+#[cfg(windows)]
+fn windows_system_path(program: &str) -> Result<std::path::PathBuf, Failure> {
+    let path = windows_system_root()?.join("System32").join(program);
+    netlab_project_format::validate_windows_file(&path, false)
+        .map_err(|_| Failure::NoSystemRoute)?;
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn system_default_route(
+    ip: Ipv4Addr,
+    source: Option<Ipv4Addr>,
+    token: &AtomicBool,
+    deadline: Instant,
+) -> Result<SystemRoute, Failure> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    if !wan::public_ipv4(ip) {
+        return Err(Failure::Policy);
+    }
+    // Strong host sending and an effective 0/0 route are mandatory. Reject
+    // split/non-default routes, weak host configuration and ambiguous data.
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+Import-Module "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\NetTCPIP\NetTCPIP.psd1" -ErrorAction Stop
+$f = @(Find-NetRoute -RemoteIPAddress '{}')
+$a = @($f | Where-Object {{$_.CimClass.CimClassName -eq 'MSFT_NetIPAddress'}})
+$r = @($f | Where-Object {{$_.CimClass.CimClassName -eq 'MSFT_NetRoute'}})
+if ($a.Count -ne 1 -or $r.Count -ne 1 -or $a[0].InterfaceIndex -ne $r[0].InterfaceIndex -or $r[0].DestinationPrefix -ne '0.0.0.0/0') {{ exit 1 }}
+$i = @(Get-NetIPInterface -InterfaceIndex $r[0].InterfaceIndex -AddressFamily IPv4)
+if ($i.Count -ne 1 -or $i[0].WeakHostSend.ToString() -ne 'Disabled') {{ exit 1 }}
+"ROUTE|$($r[0].InterfaceIndex)|$($a[0].IPAddress)|$($r[0].NextHop)"
+Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore | ForEach-Object {{
+    "ADDR|$($_.InterfaceIndex)|$($_.IPAddress)|$($_.PrefixLength)"
+}}
+"#,
+        ip
+    );
+    let root = windows_system_root()?;
+    let mut command = Command::new(windows_system_path(
+        "WindowsPowerShell/v1.0/powershell.exe",
+    )?);
+    command
+        .env_clear()
+        .env("SystemRoot", &root)
+        .env("WINDIR", &root)
+        .env(
+            "PSModulePath",
+            root.join("System32/WindowsPowerShell/v1.0/Modules"),
+        )
+        .creation_flags(0x0800_0000)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|_| Failure::NoSystemRoute)?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Failure::NoSystemRoute);
+    };
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.take(32769).read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let probe_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break exit.success(),
+            Ok(None) if check_cancel(token, probe_deadline).is_ok() => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    check_cancel(token, deadline)?;
+    if !success {
+        return Err(Failure::NoSystemRoute);
+    }
+    let output = reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .filter(|b| b.len() <= 32768 && success)
+        .ok_or(Failure::NoSystemRoute)?;
+    let output = std::str::from_utf8(&output).map_err(|_| Failure::NoSystemRoute)?;
+    parse_windows_route(output, ip, source)
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_route(
+    output: &str,
+    target: Ipv4Addr,
+    connected: Option<Ipv4Addr>,
+) -> Result<SystemRoute, Failure> {
+    let mut rows = output.lines();
+    let route: Vec<_> = rows
+        .next()
+        .ok_or(Failure::NoSystemRoute)?
+        .split('|')
+        .collect();
+    let ["ROUTE", index, source, gateway] = route.as_slice() else {
+        return Err(Failure::NoSystemRoute);
+    };
+    let index: u32 = index.parse().map_err(|_| Failure::NoSystemRoute)?;
+    let source: Ipv4Addr = source.parse().map_err(|_| Failure::NoSystemRoute)?;
+    let gateway: Ipv4Addr = gateway.parse().map_err(|_| Failure::NoSystemRoute)?;
+    if index == 0
+        || source.is_unspecified()
+        || source.is_loopback()
+        || source.is_multicast()
+        || source.is_broadcast()
+        || source.is_link_local()
+        || gateway.is_loopback()
+        || gateway.is_multicast()
+        || gateway.is_broadcast()
+        || connected.is_some_and(|actual| actual != source)
+        || gateway == target
+    {
+        return Err(Failure::NoSystemRoute);
+    }
+    let mut source_present = false;
+    for row in rows {
+        let columns: Vec<_> = row.split('|').collect();
+        let ["ADDR", interface, address, bits] = columns.as_slice() else {
+            return Err(Failure::NoSystemRoute);
+        };
+        let interface: u32 = interface.parse().map_err(|_| Failure::NoSystemRoute)?;
+        let address: Ipv4Addr = address.parse().map_err(|_| Failure::NoSystemRoute)?;
+        let bits: u8 = bits.parse().map_err(|_| Failure::NoSystemRoute)?;
+        if !(1..=32).contains(&bits) {
+            return Err(Failure::NoSystemRoute);
+        }
+        let mask = u32::MAX << (32 - bits);
+        if u32::from(target) & mask == u32::from(address) & mask {
+            return Err(Failure::Policy);
+        }
+        source_present |= interface == index && address == source;
+    }
+    if !source_present {
+        return Err(Failure::NoSystemRoute);
+    }
+    Ok(SystemRoute {
+        interface: format!("if#{index}"),
+        gateway: (!gateway.is_unspecified()).then_some(gateway),
+        #[cfg(windows)]
+        source: Some(source),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_route_evidence_rejects_local_and_ambiguous_routes() {
+    let evidence = "ROUTE|7|10.5.0.2|0.0.0.0\nADDR|7|10.5.0.2|24\nADDR|9|45.1.2.3|24";
+    let public = Ipv4Addr::new(8, 8, 8, 8);
+    assert!(parse_windows_route(evidence, public, Some(Ipv4Addr::new(10, 5, 0, 2))).is_ok());
+    assert_eq!(
+        parse_windows_route(evidence, Ipv4Addr::new(45, 1, 2, 9), None),
+        Err(Failure::Policy)
+    );
+    assert_eq!(
+        parse_windows_route(evidence, public, Some(Ipv4Addr::LOCALHOST)),
+        Err(Failure::NoSystemRoute)
+    );
+    assert!(parse_windows_route("ROUTE|7|10.5.0.2|0.0.0.0", public, None).is_err());
+    assert!(parse_windows_route(&format!("{evidence}\nUNKNOWN"), public, None).is_err());
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn system_default_route(
+    _: Ipv4Addr,
+    _: Option<Ipv4Addr>,
+    _: &AtomicBool,
+    _: Instant,
+) -> Result<SystemRoute, Failure> {
     Err(Failure::NoSystemRoute)
 }
 
@@ -732,8 +974,11 @@ fn system_default_route(_: Ipv4Addr, _: Option<Ipv4Addr>) -> Result<SystemRoute,
 struct SystemRoute {
     interface: String,
     gateway: Option<Ipv4Addr>,
+    #[cfg(windows)]
+    source: Option<Ipv4Addr>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn allowed_interface(name: &str) -> bool {
     name.len() < 16
         && ["en", "utun", "ppp"].iter().any(|prefix| {
@@ -743,6 +988,7 @@ fn allowed_interface(name: &str) -> bool {
         })
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_route(output: &str) -> Option<SystemRoute> {
     let values = |key| {
         let mut rows = output
@@ -785,11 +1031,14 @@ fn parse_route(output: &str) -> Option<SystemRoute> {
     Some(SystemRoute {
         interface: interface.into(),
         gateway,
+        #[cfg(windows)]
+        source: None,
     })
 }
 
 // Check every local prefix, including the far endpoint of /32 tunnels.
 // The selected interface must have IPv4 and own the connected socket source.
+#[cfg(any(target_os = "macos", test))]
 fn in_local_prefix(
     output: &str,
     target: Ipv4Addr,
@@ -1306,8 +1555,13 @@ fn gateway_controls(
         return;
     }
     ui.weak(tr(
-        "External requests are sent via this Mac ONLY after you explicitly open a real URL or request DNS. The remote peer sees the Mac's egress IP. HTTPS uses host-verified TLS, not simulated TLS frames. Requests follow the system default route, including VPN if active on that route. LAN, inbound connections and ICMP are blocked. Permission resets on network edits or project close.",
-        "Внешние запросы отправляются через этот Mac ТОЛЬКО при явном открытии реального URL или DNS-запросе. Внешний сервер увидит исходящий IP Mac. HTTPS использует TLS с проверкой на хосте, не симуляцию TLS-кадров. Запросы идут по системному маршруту по умолчанию, в том числе через VPN, если он выбран системой для этого маршрута. LAN, входящие соединения и ICMP запрещены. Разрешение сбрасывается при изменении сети или закрытии проекта."));
+        "External requests are sent via this computer ONLY after you explicitly open a real URL or request DNS. The remote peer sees the computer's egress IP. HTTPS uses host-verified TLS, not simulated TLS frames. Requests follow the system default route, including VPN if active on that route. LAN, inbound connections and ICMP are blocked. Permission resets on network edits or project close.",
+        "Внешние запросы отправляются через этот компьютер ТОЛЬКО при явном открытии реального URL или DNS-запросе. Внешний сервер увидит исходящий IP компьютера. HTTPS использует TLS с проверкой на хосте, не симуляцию TLS-кадров. Запросы идут по системному маршруту по умолчанию, в том числе через VPN, если он выбран системой для этого маршрута. LAN, входящие соединения и ICMP запрещены. Разрешение сбрасывается при изменении сети или закрытии проекта."));
+    #[cfg(windows)]
+    ui.weak(tr(
+        "Windows requires a verifiable IPv4 system default, strong-host sending and system curl for HTTPS. Split VPN routes or unavailable OS evidence are blocked.",
+        "Windows требует подтверждённый маршрут IPv4 по умолчанию, strong-host и системный curl для HTTPS. Раздельные маршруты VPN или недоступные данные ОС блокируются.",
+    ));
     let candidates: Vec<_> = project
         .nodes()
         .filter_map(|(node, _)| wan::boundary(project, node))
@@ -1448,7 +1702,7 @@ impl Browser {
                     Some(Ok(page))=>{
                         ui.strong(format!("{} · {} · {} {} · NAT {}/{}",tr("REAL RESPONSE","РЕАЛЬНЫЙ ОТВЕТ"),page.ip,page.packets,tr("virtual events","виртуальных событий"),page.nat_out,page.nat_in));
                         ui.label(format!("{} · {}", tr("System route used", "Системный маршрут запроса"), page.interface));
-                        if page.tls_proxy {ui.weak(tr("Host TLS proxy (certificates verified on macOS); virtual TCP/443 only, not wire TLS emulation.","TLS-прокси хоста (сертификаты проверяются в macOS); виртуальный TCP/443, не эмуляция TLS-кадров."));}
+                        if page.tls_proxy {ui.weak(tr("Host TLS proxy (certificates verified by the host); virtual TCP/443 only, not wire TLS emulation.","TLS-прокси хоста (сертификаты проверяются хостом); виртуальный TCP/443, не эмуляция TLS-кадров."));}
                         if page.partial {ui.weak(tr("Response clipped at one virtual TCP payload; redirects and assets are not followed.","Ответ ограничен одним виртуальным TCP-сегментом; перенаправления и ресурсы не загружаются."));}
                         egui::ScrollArea::both().max_height(140.0).id_salt(("wan-output",client.get())).show(ui,|ui|{ui.monospace(&page.text);});
                     }

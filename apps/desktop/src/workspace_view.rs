@@ -54,13 +54,9 @@ impl Preference {
         {
             return Self::open(directory.join("workspace-view-v1"));
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute());
-        home.map(|home| {
-            Self::open(home.join("Library/Application Support/CardBoard NetLab/workspace-view-v1"))
-        })
-        .unwrap_or_default()
+        crate::platform::data_dir()
+            .map(|directory| Self::open(directory.join("workspace-view-v1")))
+            .unwrap_or_default()
     }
 
     fn open(path: PathBuf) -> Self {
@@ -156,7 +152,7 @@ fn save(path: &Path, mode: Mode) -> io::Result<()> {
     result
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod tests {
     use super::*;
     use crate::{Desktop, Kind, PingMode};

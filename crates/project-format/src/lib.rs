@@ -4,7 +4,6 @@ use netlab_topology::{Topology, TopologySnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     io::{Read, Seek, Write},
     path::Path,
 };
@@ -469,11 +468,23 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
     Ok(Opened { project, migrated })
 }
 
+#[cfg(windows)]
+mod windows_files;
+#[cfg(windows)]
+pub use windows_files::{open_windows_file, validate_windows_file};
+
 pub fn open(path: &Path) -> Result<Opened, Error> {
-    if !path.metadata()?.is_file() {
-        return Err(Error::Invalid("not a regular file"));
-    }
-    read_from(File::open(path)?)
+    #[cfg(windows)]
+    let file = open_windows_file(path)?;
+    #[cfg(not(windows))]
+    let file = {
+        use std::fs::File;
+        if !path.metadata()?.is_file() {
+            return Err(Error::Invalid("not a regular file"));
+        }
+        File::open(path)?
+    };
+    read_from(file)
 }
 
 /// Build and re-open the temporary ZIP before atomically replacing the destination.
@@ -491,6 +502,8 @@ fn save_using(
     project: &Project,
     replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> std::io::Result<()>,
 ) -> Result<(), Error> {
+    #[cfg(windows)]
+    validate_windows_file(path, true)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -501,9 +514,11 @@ fn save_using(
     if read_from(temporary.as_file_mut())?.project != *project {
         return Err(Error::Invalid("round-trip mismatch"));
     }
+    #[cfg(windows)]
+    validate_windows_file(path, true)?;
     replace(temporary, path)?;
     #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 

@@ -123,7 +123,7 @@ pub(super) fn inspect(path: &Path) -> Assessment {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod tests {
     use super::*;
     use crate::{Desktop, FileAction, Kind, Workspace, egui};

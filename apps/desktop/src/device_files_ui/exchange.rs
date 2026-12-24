@@ -2,12 +2,12 @@
 use super::{Error, FileName, MAX_FILE_BYTES, Problem, Role, Write};
 use crate::{NodeId, Workspace};
 use std::{
-    fs::File,
     io::{Read, Write as _},
     path::Path,
 };
 
-fn read(path: &Path) -> Result<Vec<u8>, Problem> {
+#[cfg(unix)]
+fn open_host(path: &Path) -> Result<std::fs::File, Problem> {
     use rustix::fs::{Mode, OFlags, open};
     if !std::fs::symlink_metadata(path)
         .map_err(|_| Problem::HostRead)?
@@ -21,7 +21,16 @@ fn read(path: &Path) -> Result<Vec<u8>, Problem> {
         Mode::empty(),
     )
     .map_err(|_| Problem::HostRead)?;
-    let file = File::from(descriptor);
+    Ok(std::fs::File::from(descriptor))
+}
+
+#[cfg(windows)]
+fn open_host(path: &Path) -> Result<std::fs::File, Problem> {
+    netlab_project_format::open_windows_file(path).map_err(|_| Problem::HostRead)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, Problem> {
+    let file = open_host(path)?;
     let metadata = file.metadata().map_err(|_| Problem::HostRead)?;
     if !metadata.is_file() {
         return Err(Problem::HostRead);
@@ -40,6 +49,8 @@ fn read(path: &Path) -> Result<Vec<u8>, Problem> {
 }
 
 fn save_new(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
+    #[cfg(windows)]
+    netlab_project_format::validate_windows_file(path, true).map_err(|_| Problem::HostWrite)?;
     let parent = path.parent().ok_or(Problem::HostWrite)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| Problem::HostWrite)?;
     temporary.write_all(bytes).map_err(|_| Problem::HostWrite)?;
@@ -47,6 +58,8 @@ fn save_new(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
         .as_file()
         .sync_all()
         .map_err(|_| Problem::HostWrite)?;
+    #[cfg(windows)]
+    netlab_project_format::validate_windows_file(path, true).map_err(|_| Problem::HostWrite)?;
     temporary.persist_noclobber(path).map_err(|failure| {
         if failure.error.kind() == std::io::ErrorKind::AlreadyExists {
             Problem::HostExists
@@ -117,7 +130,11 @@ pub(super) fn export(
 mod tests {
     use super::*;
     use crate::Kind;
-    use std::{fs, os::unix::fs::symlink};
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
 
     #[test]
     fn dialog_exchange_preserves_binary_and_does_not_overwrite() {
@@ -212,18 +229,26 @@ mod tests {
         fs::write(&large, vec![255; MAX_FILE_BYTES + 1]).unwrap();
         fs::write(&invalid, b"example").unwrap();
         fs::create_dir(&folder).unwrap();
-        symlink(&large, &link).unwrap();
+        let link_created = match symlink(&large, &link) {
+            Ok(()) => true,
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(1314) => false,
+            Err(e) => panic!("cannot create test symlink: {e}"),
+        };
         let mut workspace = Workspace::new();
         assert!(workspace.add(Kind::Server));
         let id = workspace.topology.nodes().next().unwrap().0;
         let rev = workspace.revision;
         let before = workspace.topology.clone();
-        for (path, error) in [
+        let mut cases = vec![
             (large, Error::FileTooLarge.into()),
             (invalid, Problem::InvalidName),
-            (link, Problem::HostRead),
             (folder, Problem::HostRead),
-        ] {
+        ];
+        if link_created {
+            cases.push((link, Problem::HostRead));
+        }
+        for (path, error) in cases {
             assert_eq!(
                 import(&mut workspace, id, Role::Editor, rev, Some(&path)),
                 Err(error)

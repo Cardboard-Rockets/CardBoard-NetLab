@@ -1,0 +1,46 @@
+name: Verify and package Windows x64
+on:
+  push:
+    branches: [platform/windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked --offline --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo test --workspace --locked --offline --target x86_64-pc-windows-msvc
+      - run: cargo test -p netlab-desktop --example stage08_report_variants --example stage09_fixtures --example stage13_nat --example stage13_console --example stage15_voice --example stage18_rehearsal --locked --offline --target x86_64-pc-windows-msvc
+      - run: cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | python scripts/check-dependency-licenses.py
+      - name: Native release build
+        run: cargo build --release --workspace --locked --offline --target x86_64-pc-windows-msvc
+      - name: Package portable ZIP
+        run: ./scripts/package-windows.ps1 -NoBuild
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CardBoard-NetLab-windows-x86_64
+          path: target/packages/*.zip*
+          if-no-files-found: error
+      - name: Native renderer and project-open smoke test
+        run: |
+          cargo run --release --locked --offline --target x86_64-pc-windows-msvc -p netlab-desktop --example stage09_fixtures -- "$env:RUNNER_TEMP/netlab-smoke"
+          if ($LASTEXITCODE -ne 0) { throw "Fixture generation failed" }
+          $exe = Join-Path (Get-Location) "target/x86_64-pc-windows-msvc/release/netlab-desktop.exe"
+          $cnl = Join-Path $env:RUNNER_TEMP "netlab-smoke/LAB-08A.cnl"
+          $process = Start-Process -FilePath $exe -ArgumentList "--open",('"' + $cnl + '"'),"--smoke-test" -PassThru
+          if (-not $process.WaitForExit(30000)) {
+              $process.Kill()
+              throw "Native Windows smoke test timed out"
+          }
+          if ($process.ExitCode -ne 0) { throw "Native Windows smoke test failed: $($process.ExitCode)" }

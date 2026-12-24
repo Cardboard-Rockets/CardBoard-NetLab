@@ -122,14 +122,8 @@ impl Preference {
         {
             return Self::from_path(directory.join("appearance-v1"));
         }
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .map(|home| {
-                Self::from_path(
-                    home.join("Library/Application Support/CardBoard NetLab/appearance-v1"),
-                )
-            })
+        crate::platform::data_dir()
+            .map(|directory| Self::from_path(directory.join("appearance-v1")))
             .unwrap_or_default()
     }
 
@@ -262,7 +256,7 @@ fn save_preference(path: &Path, dark: bool, locale: Locale) -> io::Result<()> {
     result
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod tests {
     use super::*;
     #[test]

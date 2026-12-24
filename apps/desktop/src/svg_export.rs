@@ -143,7 +143,7 @@ fn encode(project: &Project) -> Option<String> {
     (svg.len() <= MAX_BYTES).then_some(svg)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn choose_path() -> Option<std::path::PathBuf> {
     rfd::FileDialog::new()
         .add_filter("SVG", &["svg"])
@@ -151,7 +151,7 @@ pub(super) fn choose_path() -> Option<std::path::PathBuf> {
         .save_file()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn save(project: &Project, path: &std::path::Path) -> std::io::Result<()> {
     use std::io::{ErrorKind, Write};
     if path
@@ -161,6 +161,8 @@ pub(super) fn save(project: &Project, path: &std::path::Path) -> std::io::Result
     {
         return Err(ErrorKind::InvalidInput.into());
     }
+    #[cfg(windows)]
+    netlab_project_format::validate_windows_file(path, true)?;
     let directory = path.parent().ok_or(ErrorKind::InvalidInput)?;
     let document = encode(project).ok_or(ErrorKind::InvalidData)?;
     let mut temp = tempfile::Builder::new()
@@ -168,6 +170,8 @@ pub(super) fn save(project: &Project, path: &std::path::Path) -> std::io::Result
         .tempfile_in(directory)?;
     temp.write_all(document.as_bytes())?;
     temp.as_file_mut().sync_all()?;
+    #[cfg(windows)]
+    netlab_project_format::validate_windows_file(path, true)?;
     temp.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -295,7 +299,7 @@ mod tests {
         assert_eq!(ws.topology, snapshot);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn export_creates_only_new_svg_and_does_not_replace_project_or_external_file() {
         let ws = sample();

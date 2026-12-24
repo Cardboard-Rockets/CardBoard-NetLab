@@ -143,3 +143,49 @@ no automatic external traffic or full host-network bridge.
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+## Windows 10/11 x64 development build (`platform/windows`)
+
+The portable package contains `CardBoard NetLab.exe` (desktop) and
+`netlab.exe` (CLI). Extract the ZIP to a normal local directory and launch
+the desktop executable. No administrator access or installation is required.
+Windows 10 22H2 / Windows 11 x64 with a current Direct3D 12 or Vulkan graphics
+driver is the target; this is a development build, not a certified release.
+If Windows reports a missing Visual C++ runtime, install the official
+Microsoft Visual C++ x64 Redistributable.
+
+Build on Windows with Rust 1.100.1 and the Visual Studio C++ Build Tools
+(MSVC x64 and Windows SDK):
+
+```powershell
+rustup target add x86_64-pc-windows-msvc
+cargo run --locked --target x86_64-pc-windows-msvc -p netlab-desktop
+./scripts/package-windows.ps1
+```
+
+The ZIP and SHA-256 checksum are produced in `target/packages`. The
+Windows-only GitHub Actions workflow checks, tests, builds and packages
+this branch; the native GUI smoke opens an actual generated project and
+renders it before exiting. A real Windows desktop walkthrough remains
+necessary for graphics-driver, DPI, dialog and VPN validation.
+
+- Projects use the same CNL format and atomic replacement as macOS. Native
+  dialogs support project open/save, SVG export, and virtual-device file
+  exchange. Device-file/SVG exports never overwrite an existing file.
+  Windows host-file validation rejects UNC/device namespaces, alternate
+  data streams, DOS reserved names, and reparse points. Pick ordinary
+  local files instead of symlinks or OneDrive placeholders.
+- Per-user preferences and recovery files are in
+  `%LOCALAPPDATA%\CardBoard NetLab` (no registry writes).
+- Windows shortcuts use Ctrl rather than Command. In a focused virtual
+  terminal, Ctrl+C interrupts when there is no selected text; selected
+  text can be copied with Ctrl+C.
+- Real WAN remains opt-in and public IPv4 TCP only. Windows asks the OS
+  for its effective route and local prefixes through a fixed read-only
+  NetTCPIP query; route changes, non-default routes, weak-host sending,
+  local/private targets and unavailable route evidence fail closed. HTTPS
+  uses the fixed system curl with its normal certificate validation, a
+  pinned public destination and selected host source. No proxy or VPN
+  bypass is attempted. Full-tunnel VPNs with a verifiable system default
+  may work; split routes and unsupported VPN layouts are blocked.
+  Native WAN/VPN tests on actual Windows are still pending.
