@@ -147,7 +147,7 @@ Apache License 2.0. See [LICENSE](LICENSE).
 ## Ubuntu Linux desktop (platform/ubuntu)
 
 Target: **Ubuntu 24.04 LTS** on AMD64/x86-64, with ARM64/aarch64 native CI
-as a secondary target. This branch uses native wgpu Vulkan/GL, X11 and
+as an optional manually triggered secondary target. This branch uses native wgpu Vulkan/GL, X11 and
 Wayland, and XDG Desktop Portal file dialogs. It preserves the same .cnl
 format as macOS. No browser, Wine, VM or emulated IOS is required.
 
@@ -184,7 +184,8 @@ sh scripts/package-ubuntu.sh
 
 Packages and SHA-256 file are written to `target/ubuntu-packages/` (or
 the configured Cargo target directory). The Ubuntu workflow builds and
-tests both architectures natively, checks licenses and starts the actual
+tests AMD64 natively (ARM64 on manual opt-in if the runner is available),
+checks licenses and starts the actual
 packaged application on Xvfb with software Vulkan. This is startup smoke,
 not interactive native Wayland or full desktop QA. On a machine without a
 working Vulkan driver, set `WGPU_BACKEND=gl` to choose the compiled GL

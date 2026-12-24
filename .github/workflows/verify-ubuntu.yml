@@ -3,6 +3,11 @@ on:
   push:
     branches: [platform/ubuntu]
   workflow_dispatch:
+    inputs:
+      arm64:
+        description: Also build on the ARM64 runner (if available)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -10,11 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
+        include: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.arm64) && '[{"runner":"ubuntu-24.04","arch":"amd64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"}]' || '[{"runner":"ubuntu-24.04","arch":"amd64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -38,7 +39,7 @@ jobs:
           dpkg-deb --info "$package"
           sudo apt-get install -y "./$package"
           /usr/bin/netlab demo 42
-          sh scripts/smoke-ubuntu.sh /usr/bin/netlab-desktop
+          sh scripts/smoke-ubuntu.sh /usr/bin/netlab-desktop --open "$PWD/practicals/WAN-OptIn.cnl"
       - name: Archive package artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
