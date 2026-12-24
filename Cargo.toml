@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/cli", "crates/simulation-core"]
+members = ["apps/cli", "apps/desktop", "crates/simulation-core", "crates/topology", "crates/project-format", "crates/packet-core", "crates/device-cli"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,13 @@
+[package]
+name = "netlab-packet-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+netlab-simulation-core = { path = "../simulation-core" }
+netlab-topology = { path = "../topology" }
+
+[lints]
+workspace = true

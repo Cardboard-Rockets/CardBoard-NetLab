@@ -1,0 +1,13 @@
+[package]
+name = "netlab-device-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+netlab-packet-core = { path = "../packet-core" }
+netlab-topology = { path = "../topology" }
+
+[lints]
+workspace = true

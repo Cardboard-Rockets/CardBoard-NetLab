@@ -3,3 +3,8 @@
 .env
 .env.*
 *.dmg
+
+# Local build products, QA evidence and audit notes
+/docs/stages/
+/NETLAB_AUDIT_*.md
+/*.app

@@ -12,4 +12,5 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - run: cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
       - run: sh scripts/verify-foundation.sh

@@ -17,6 +17,9 @@ impl DeviceId {
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Tick(pub u64);
 
+/// Duration of one logical tick for simulated link and protocol times.
+pub const MICROS_PER_TICK: u64 = 100;
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EventId {
     at: Tick,
@@ -81,6 +84,7 @@ pub struct Snapshot {
     pub cancelled: u64,
 }
 
+#[derive(Clone)]
 pub struct Engine {
     state: Snapshot,
     limits: Limits,
@@ -108,6 +112,23 @@ impl Engine {
             devices: BTreeSet::new(),
             queue: BTreeMap::new(),
         }
+    }
+
+    /// The timestamp of the next timer without dispatching or changing state.
+    pub fn next_due(&self) -> Option<Tick> {
+        self.queue.first_key_value().map(|(id, _)| id.at)
+    }
+
+    /// Advance idle virtual time without skipping an event.
+    pub fn advance_idle(&mut self, to: Tick) -> bool {
+        if to < self.state.now || self.next_due().is_some_and(|at| at <= to) {
+            return false;
+        }
+        if to != self.state.now {
+            self.at_tick = 0;
+            self.state.now = to;
+        }
+        true
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -300,6 +321,26 @@ mod tests {
         );
         assert_eq!(e.snapshot(), snapshot);
     }
+    #[test]
+    fn chain_of_zero_time_reschedules_is_stopped_and_cancelable() {
+        let mut e = engine(2, 3);
+        let a = device(&mut e);
+        let later = timer(&mut e, a, 1, 200);
+        let mut blocked = timer(&mut e, a, 0, 0);
+        for n in 1..=3 {
+            assert!(matches!(e.step(), Step::Event(event) if event.id == blocked));
+            blocked = timer(&mut e, a, 0, n);
+        }
+        let paused = e.snapshot();
+        assert_eq!(paused.now, Tick(0));
+        assert_eq!(paused.pending, 2);
+        assert_eq!(e.step(), Step::TickLimit);
+        assert_eq!(e.snapshot(), paused);
+        assert_eq!(e.apply(Command::Cancel(blocked)), Ok(Applied::Cancelled));
+        assert!(matches!(e.step(), Step::Event(event) if event.id == later));
+        assert_eq!(e.snapshot().now, Tick(1));
+    }
+
     #[test]
     fn queue_and_run_limits_preserve_pending_events() {
         let mut e = engine(3, 2);

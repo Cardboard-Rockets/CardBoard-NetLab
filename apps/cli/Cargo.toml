@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+netlab-device-cli = { path = "../../crates/device-cli" }
+netlab-topology = { path = "../../crates/topology" }
+netlab-packet-core = { path = "../../crates/packet-core" }
 netlab-simulation-core = { path = "../../crates/simulation-core" }
 
 [lints]

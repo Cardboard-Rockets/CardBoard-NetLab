@@ -1,3 +1,6 @@
+mod device;
+mod dhcp_demo;
+
 use netlab_simulation_core::{Applied, Command, Engine, Limits, RunStop, Tick};
 use std::{
     ffi::OsString,
@@ -6,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: netlab demo [seed: u64]";
+const USAGE: &str = "Usage: netlab demo [seed: u64] | netlab lab-echo [--port-disabled] | netlab lab-dhcp [--server-off] | netlab device-cli <router|switch> | netlab config-preview <router|switch>";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -15,6 +18,18 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
+    }
+    match args.as_slice() {
+        [cmd, value] if cmd == "device-cli" || cmd == "config-preview" => {
+            return device::run(value, cmd == "config-preview");
+        }
+        [cmd] if cmd == "lab-dhcp" => return dhcp_demo::run(false),
+        [cmd, value] if cmd == "lab-dhcp" && value == "--server-off" => {
+            return dhcp_demo::run(true);
+        }
+        [cmd] if cmd == "lab-echo" => return lab_echo(false),
+        [cmd, value] if cmd == "lab-echo" && value == "--port-disabled" => return lab_echo(true),
+        _ => {}
     }
     let seed = match args.as_slice() {
         [cmd] if cmd == "demo" => Some(1),
@@ -89,4 +104,28 @@ fn demo(seed: u64) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(output)
+}
+
+fn lab_echo(port_disabled: bool) -> ExitCode {
+    let Ok(report) = netlab_packet_core::training_echo(port_disabled) else {
+        return ExitCode::FAILURE;
+    };
+    let mut out = io::stdout().lock();
+    for entry in report.trace {
+        if writeln!(out, "tick={} {:?}", entry.time.0, entry.action).is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
+    let result = if let Some(tick) = report.rtt {
+        writeln!(out, "echo reply: rtt={} virtual ticks", tick.0)
+    } else {
+        writeln!(out, "echo failed; inspect the preceding virtual events")
+    };
+    if result.is_err() {
+        ExitCode::FAILURE
+    } else if report.rtt.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
