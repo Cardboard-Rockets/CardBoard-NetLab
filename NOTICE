@@ -1,0 +1,14 @@
+CardBoard NetLab
+Copyright Cardboard Rockets
+
+NetLab branding artwork supplied by the project owner, including the original
+flask logo, desktop icon, and wordmark crops.
+
+The experimental autonomous Packet Tracer interchange implementation is
+independently constructed from NetLab's own network data. Container format
+interoperability reference: python-pka-to-xml (MIT),
+https://github.com/izerhaf7/python-pka-to-xml
+
+Cisco and Packet Tracer are third-party names used to identify interoperability
+targets. NetLab is not affiliated with Cisco and includes no Cisco firmware,
+application binaries, assessment material, or native project templates.

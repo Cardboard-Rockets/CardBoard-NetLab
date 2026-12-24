@@ -2,6 +2,7 @@ mod aaa_client_ui;
 mod aggregation_monitor;
 mod aggregation_ui;
 mod appearance;
+mod branding;
 mod canvas_ui;
 mod desktop_icons;
 mod device_files_ui;
@@ -82,7 +83,8 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 710.0])
-            .with_min_inner_size([760.0, 485.0]),
+            .with_min_inner_size([760.0, 485.0])
+            .with_icon(branding::window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -2359,6 +2361,7 @@ impl DevicePage {
 }
 
 struct Desktop {
+    brand: egui::TextureHandle,
     workspace: Workspace,
     locale: Locale,
     backend: String,
@@ -2426,6 +2429,10 @@ struct Desktop {
     pending_file: Option<FileAction>,
     pending_open: Option<(Workspace, PathBuf, bool)>,
     file_compatibility: Option<file_compat::Assessment>,
+    packet_tracer_export: Option<Result<String, String>>,
+    native_pkt_export: Option<Result<netlab_project_format::native_pkt::Preview, String>>,
+    native_pkt_status: Option<String>,
+    native_pkt_path: String,
     drag: Option<DeviceDrag>,
     camera: canvas_ui::Camera,
     appearance_settings: appearance::Preference,
@@ -2447,6 +2454,7 @@ impl Desktop {
         appearance::install(ctx);
         ctx.set_theme(egui::Theme::Dark);
         Self {
+            brand: branding::header(ctx),
             workspace: Workspace::new(),
             locale: Locale::En,
             backend,
@@ -2514,6 +2522,10 @@ impl Desktop {
             pending_file: None,
             pending_open: None,
             file_compatibility: None,
+            packet_tracer_export: None,
+            native_pkt_export: None,
+            native_pkt_status: None,
+            native_pkt_path: String::new(),
             drag: None,
             camera: Default::default(),
             appearance_settings: Default::default(),
@@ -5121,11 +5133,9 @@ impl eframe::App for Desktop {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("NETLAB")
-                        .strong()
-                        .size(20.0)
-                        .color(ui.visuals().hyperlink_color),
+                ui.add(
+                    egui::Image::new((self.brand.id(), egui::vec2(120.0, 36.0)))
+                        .alt_text("CardBoard NetLab"),
                 );
                 ui.separator();
                 ui.menu_button(self.locale.get(Text::File), |ui| {
@@ -5165,6 +5175,40 @@ impl eframe::App for Desktop {
                     if ui.button(self.locale.get(Text::SaveAs)).clicked() {
                         ui.close();
                         self.save(true);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.workspace.topology.nodes().next().is_some(),
+                            egui::Button::new(services::label(
+                                self.locale,
+                                "Save as Packet Tracer (.pkt, experimental)…",
+                                "Сохранить как Packet Tracer (.pkt, эксперимент)…",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.native_pkt_status = None;
+                        self.native_pkt_path.clear();
+                        self.native_pkt_export = Some(netlab_project_format::native_pkt::preview(
+                            &self.workspace.topology,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(
+                            self.workspace.topology.nodes().next().is_some(),
+                            egui::Button::new(services::label(
+                                self.locale,
+                                "Export for Packet Tracer (experimental)…",
+                                "Экспорт для Packet Tracer (эксперимент)…",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.packet_tracer_export = Some(
+                            netlab_project_format::packet_tracer::script(&self.workspace.topology),
+                        );
                     }
                     #[cfg(target_os = "macos")]
                     if ui
@@ -5299,6 +5343,57 @@ impl eframe::App for Desktop {
         self.presentation
             .show(ctx, &self.workspace.topology, self.locale);
         let locale = self.locale;
+        if let Some(result) = &self.native_pkt_export {
+            let mut shown = true;
+            egui::Window::new(services::label(locale,"Standalone Packet Tracer export","Автономный экспорт Packet Tracer")).id(egui::Id::new("native-pkt-export")).open(&mut shown).collapsible(false).default_width(490.0).show(ctx,|ui| {
+                ui.label(services::label(locale,"Creates a real PKT directly, without Cisco or an external process. Target: Packet Tracer 8.2.2. Experimental subset, not full compatibility.","Создаёт настоящий PKT напрямую, без Cisco и стороннего процесса. Целевая версия: Packet Tracer 8.2.2. Экспериментальное подмножество, не полная совместимость."));
+                match result {
+                    Ok(preview)=>{
+                        ui.separator();
+                        ui.label(format!("{}: {} B",services::label(locale,"File size","Размер файла"),preview.size()));
+                        if !preview.warnings.is_empty(){ui.heading(services::label(locale,"Substitutions and limitations","Замены и ограничения"));egui::ScrollArea::vertical().max_height(210.0).show(ui,|ui|{for item in &preview.warnings {ui.label(item);}});}
+                        ui.label(services::label(locale,"Existing files will never be overwritten.","Существующие файлы не будут перезаписаны."));
+                        #[cfg(target_os="macos")]
+                        let destination=if ui.button(services::label(locale,"Save .pkt…","Сохранить .pkt…")).clicked(){rfd::FileDialog::new().add_filter("Cisco Packet Tracer",&["pkt"]).set_file_name("project.pkt").save_file()}else{None};
+                        #[cfg(not(target_os="macos"))]
+                        let destination={ui.label(services::label(locale,"Output file path","Путь к файлу"));ui.text_edit_singleline(&mut self.native_pkt_path);if ui.add_enabled(!self.native_pkt_path.trim().is_empty(),egui::Button::new(services::label(locale,"Save .pkt","Сохранить .pkt"))).clicked(){Some(PathBuf::from(self.native_pkt_path.trim()))}else{None}};
+                        if let Some(path)=destination {let path=if path.extension().is_none(){path.with_extension("pkt")}else{path};self.native_pkt_status=Some(match preview.save(&path){Ok(())=>format!("{}: {}",services::label(locale,"Saved","Сохранено"),path.display()),Err(reason)=>format!("{}: {reason}",services::label(locale,"Export failed","Ошибка экспорта"))});}
+                    }
+                    Err(reason)=>{ui.heading(services::label(locale,"Export blocked to prevent data loss","Экспорт заблокирован, чтобы не потерять данные"));ui.label(reason);}
+                }
+                if let Some(status)=&self.native_pkt_status{ui.separator();ui.label(status);}
+            });
+            if !shown {
+                self.native_pkt_export = None;
+                self.native_pkt_status = None;
+            }
+        }
+        if let Some(result) = &self.packet_tracer_export {
+            let mut shown = true;
+            egui::Window::new(services::label(locale, "Packet Tracer bridge", "Мост Packet Tracer"))
+                .id(egui::Id::new("packet-tracer-export"))
+                .collapsible(false).default_width(480.0).open(&mut shown)
+                .show(ctx, |ui| match result {
+                    Ok(script) => {
+                        ui.heading(services::label(locale, "Experimental export via Cisco", "Экспериментальный экспорт через Cisco"));
+                        ui.label(services::label(locale,
+                            "Packet Tracer 8.2.2 must be open. The script constructs a new blank Cisco document. It does not write a fake PKT. Features not represented by the bridge are refused.",
+                            "Нужен открытый Packet Tracer 8.2.2. Скрипт создаёт новую пустую схему Cisco. Не подменяет формат PKT. Неподдерживаемые настройки блокируются."));
+                        ui.label(services::label(locale,
+                            "1. Open a new blank document in Cisco. 2. Open your manually started PT Script Module (Application, Change User Interface, Get/Change Network Info, Miscellaneous UI). 3. In Debug paste the copied expression and press Enter. 4. Check the result; use File → Save As → .pkt only if import succeeded.",
+                            "1. Откройте пустой документ Cisco. 2. Запустите свой PT Script Module вручную (Application, Change User Interface, Get/Change Network Info, Miscellaneous UI). 3. В Debug вставьте скопированное выражение и нажмите Enter. 4. Проверьте результат; только при успешном импорте: File → Save As → .pkt."));
+                        if ui.button(services::label(locale,"Copy import expression","Скопировать выражение импорта")).clicked(){ctx.copy_text(script.clone());}
+                        ui.label(services::label(locale,"Model, port and speed substitutions are listed in the import result. Full compatibility is not yet verified.","Замены моделей, портов и скоростей указаны в результате импорта. Полная совместимость пока не подтверждена."));
+                    }
+                    Err(reason) => {
+                        ui.heading(services::label(locale,"Export blocked to prevent data loss","Экспорт заблокирован, чтобы не терять данные"));
+                        ui.label(reason);
+                    }
+                });
+            if !shown {
+                self.packet_tracer_export = None;
+            }
+        }
         if let Some(assessment) = self.file_compatibility {
             let (title, detail) = assessment.describe(locale);
             let mut shown = true;

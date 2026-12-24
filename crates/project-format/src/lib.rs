@@ -1,5 +1,7 @@
 //! Strict native CNL drafts. Projects are parsed as data; archives are never extracted.
 pub use netlab_topology::Project;
+pub mod native_pkt;
+pub mod packet_tracer;
 use netlab_topology::{Topology, TopologySnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
