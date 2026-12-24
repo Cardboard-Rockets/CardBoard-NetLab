@@ -138,7 +138,7 @@ fn local_prefix(
 fn point_to_point(output: &str) -> bool {
     output.lines().count() == 1
         && (output
-            .split(|c: char| c == ',' || c == '<' || c == '>')
+            .split([',', '<', '>'])
             .any(|token| token == "POINTOPOINT")
             || output.split_whitespace().any(|token| token == "wireguard"))
 }
