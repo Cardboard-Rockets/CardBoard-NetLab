@@ -648,8 +648,20 @@ mod tests {
             let ping = cmd(&mut pc, &mut ws, source, &format!("ping {dest}"));
             assert!(ping.contains("Reply from"), "{ping}");
             let trace = cmd(&mut pc, &mut ws, source, &format!("tracert {dest}"));
-            assert_eq!(trace.lines().count(), 3, "{trace}");
-            assert!(trace.contains(&format!("{dest}  destination:")), "{trace}");
+            let hops: Vec<_> = trace.lines().collect();
+            assert_eq!(hops.len(), 4, "{trace}");
+            for (index, hop) in hops[..3].iter().enumerate() {
+                let fields: Vec<_> = hop.split_ascii_whitespace().collect();
+                assert_eq!(fields.len(), 4, "{trace}");
+                assert_eq!(fields[0].parse::<usize>().unwrap(), index + 1);
+                assert!(fields[1].parse::<f64>().unwrap() > 0.0, "{trace}");
+                assert_eq!(fields[2], "ms");
+            }
+            assert_eq!(
+                hops[2].split_ascii_whitespace().last(),
+                Some(dest.to_string().as_str())
+            );
+            assert_eq!(hops[3], "Trace complete.");
         }
         let EigrpView::Ready(live) = ws.eigrp.view(rev) else {
             panic!("running EIGRP")

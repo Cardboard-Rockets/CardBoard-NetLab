@@ -387,8 +387,13 @@ pub(super) fn probe(
                 Err(DirectError::Icmp {
                     from,
                     reason: IcmpError::HopLimitExceeded,
+                    rtt,
                 }) => {
-                    let _ = writeln!(output, "{ttl:2}  {from}");
+                    if let Some(rtt) = rtt {
+                        let _ = writeln!(output, "{ttl:2}  {from}  {:.1} ms", rtt.0 as f64 * 0.1);
+                    } else {
+                        let _ = writeln!(output, "{ttl:2}  {from}");
+                    }
                 }
                 Err(_) => {
                     let _ = writeln!(output, "{ttl:2}  *");

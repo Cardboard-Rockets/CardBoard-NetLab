@@ -21,6 +21,7 @@ const VERSION: &str = "8.2.2.0400";
 struct Plan {
     nodes: Vec<Node>,
     links: Vec<Link>,
+    warnings: Vec<String>,
 }
 #[derive(Deserialize)]
 struct Node {
@@ -1592,7 +1593,7 @@ pub fn preview(project: &Project) -> Result<Preview, String> {
     if plan.nodes.len() > 1000 || plan.links.len() > 4000 {
         return Err("standalone PKT topology limit exceeded".into());
     }
-    let mut warnings = vec![];
+    let mut warnings = plan.warnings.clone();
     if plan
         .nodes
         .iter()
@@ -1675,6 +1676,54 @@ mod tests {
             out.save(&path).unwrap();
             assert!(out.save(&path).is_err());
         }
+    }
+    #[test]
+    fn phone_pc_link_roundtrip_and_both_export_paths_preserve_ports() {
+        use netlab_topology::{Command, Endpoint};
+        let mut p = crate::open(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../practicals/PR8.5-IP-Telephony-2811.cnl"),
+        )
+        .unwrap()
+        .project;
+        let phone = p.nodes().find(|(_, n)| n.name == "IP Phone0").unwrap().0;
+        let pc = p.nodes().find(|(_, n)| n.name == "PC0").unwrap().0;
+        let pc_port = Endpoint { node: pc, port: 0 };
+        let link = p.link_at(pc_port).unwrap().0;
+        p.apply(Command::Disconnect(link)).unwrap();
+        p.apply(Command::Connect {
+            a: Endpoint {
+                node: phone,
+                port: 1,
+            },
+            b: pc_port,
+            cable: None,
+        })
+        .unwrap();
+        let bytes = crate::write_to(std::io::Cursor::new(Vec::new()), &p)
+            .unwrap()
+            .into_inner();
+        let reopened = crate::read_from(std::io::Cursor::new(bytes))
+            .unwrap()
+            .project;
+        assert_eq!(p, reopened);
+        let plan: Plan =
+            serde_json::from_value(packet_tracer::export_plan(&reopened).unwrap()).unwrap();
+        let handset = plan.nodes.iter().find(|n| n.id == phone.get()).unwrap();
+        let m = map(handset, &mut Vec::new()).unwrap();
+        assert_eq!(m.ports[m.chosen[&0]].name, "Switch");
+        assert_eq!(m.ports[m.chosen[&1]].name, "PC");
+        assert!(m.ports[m.chosen[&1]].mdi_switch);
+        let mappings = plan
+            .nodes
+            .iter()
+            .map(|n| (n.id, map(n, &mut Vec::new()).unwrap()))
+            .collect();
+        let xml = write_xml(&plan, &mappings).unwrap();
+        assert!(xml.contains(">PC</"));
+        assert!(preview(&p).is_ok());
+        let bridge = packet_tracer::script_preview(&p).unwrap();
+        assert!(bridge.expression.contains(r#""name":"PC""#));
     }
     #[test]
     fn cme_tcp_defaults_and_distinct_router_racks() {

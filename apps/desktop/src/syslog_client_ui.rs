@@ -153,9 +153,11 @@ impl Editor {
             ));
             return;
         }
+        let connected = workspace.service_component(pc);
         let servers: Vec<_> = workspace
             .topology
             .nodes()
+            .filter(|(id, _)| connected.contains(id))
             .filter_map(|(id, node)| {
                 if id == pc || node.profile != Profile::Server {
                     return None;

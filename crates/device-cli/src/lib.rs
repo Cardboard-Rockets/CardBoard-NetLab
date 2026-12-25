@@ -31,6 +31,7 @@ pub enum Mode {
     Telephony,
     EphoneDn(u16),
     DialPeer(u16),
+    Line(netlab_topology::management::LineKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,10 +150,12 @@ pub struct Session {
     diagnostic_trace: Vec<netlab_packet_core::Entry>,
     interface_range: Vec<u16>,
     nat_draft: Option<(NodeId, nat_cli::Draft)>,
+    auth_pending: Option<management_cli::Pending>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
+    Management(management_cli::Operation),
     Enable,
     Disable,
     Configure,
@@ -346,6 +349,8 @@ impl Spec {
 
     fn max_args(self) -> usize {
         match self.op {
+            Op::Management(operation) => operation.max_args(self.args),
+            Op::Address => 2,
             Op::AclPermit | Op::AclDeny => 9,
             Op::AclShow => 1,
             Op::AclNumbered => 11,
@@ -371,7 +376,7 @@ impl Spec {
 
 impl Op {
     fn router_only(self) -> bool {
-        self.is_acl()
+        matches!(self, Self::AclApply | Self::AclUnapply)
             || self.is_inspection()
             || matches!(
                 self,
@@ -444,6 +449,7 @@ const W: u16 = 0b10_0000_0000;
 const CME: u16 = 1 << 10;
 const DN: u16 = 1 << 11;
 const PEER: u16 = 1 << 12;
+const LINE: u16 = 1 << 13;
 const O: u16 = 1 << 14;
 const E: u16 = 1 << 15;
 const REGISTRY: &[Spec] = &[
@@ -1320,7 +1326,7 @@ const REGISTRY: &[Spec] = &[
     Spec {
         words: &["ip", "address"],
         op: Op::Address,
-        args: 2,
+        args: 1,
         modes: I | S | W,
     },
     Spec {
@@ -1382,6 +1388,172 @@ const REGISTRY: &[Spec] = &[
         op: Op::ShowStartup,
         args: 0,
         modes: P,
+    },
+    Spec {
+        words: &["enable", "secret"],
+        op: Op::Management(management_cli::Operation::EnableSecret(true)),
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["enable", "password"],
+        op: Op::Management(management_cli::Operation::EnableSecret(true)),
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "enable", "secret"],
+        op: Op::Management(management_cli::Operation::EnableSecret(false)),
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "enable", "password"],
+        op: Op::Management(management_cli::Operation::EnableSecret(false)),
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["username"],
+        op: Op::Management(management_cli::Operation::Username(true)),
+        args: 3,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "username"],
+        op: Op::Management(management_cli::Operation::Username(false)),
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["line", "console"],
+        op: Op::Management(management_cli::Operation::Line(
+            netlab_topology::management::LineKind::Console,
+        )),
+        args: 1,
+        modes: G | LINE,
+    },
+    Spec {
+        words: &["line", "vty"],
+        op: Op::Management(management_cli::Operation::Line(
+            netlab_topology::management::LineKind::Vty,
+        )),
+        args: 1,
+        modes: G | LINE,
+    },
+    Spec {
+        words: &["password"],
+        op: Op::Management(management_cli::Operation::Password(true)),
+        args: 1,
+        modes: LINE,
+    },
+    Spec {
+        words: &["no", "password"],
+        op: Op::Management(management_cli::Operation::Password(false)),
+        args: 0,
+        modes: LINE,
+    },
+    Spec {
+        words: &["login"],
+        op: Op::Management(management_cli::Operation::Login(
+            netlab_topology::management::Login::Password,
+        )),
+        args: 0,
+        modes: LINE,
+    },
+    Spec {
+        words: &["login", "local"],
+        op: Op::Management(management_cli::Operation::Login(
+            netlab_topology::management::Login::Local,
+        )),
+        args: 0,
+        modes: LINE,
+    },
+    Spec {
+        words: &["no", "login"],
+        op: Op::Management(management_cli::Operation::Login(
+            netlab_topology::management::Login::None,
+        )),
+        args: 0,
+        modes: LINE,
+    },
+    Spec {
+        words: &["transport", "input"],
+        op: Op::Management(management_cli::Operation::Transport),
+        args: 1,
+        modes: LINE,
+    },
+    Spec {
+        words: &["access-class"],
+        op: Op::Management(management_cli::Operation::AccessClass(true)),
+        args: 2,
+        modes: LINE,
+    },
+    Spec {
+        words: &["no", "access-class"],
+        op: Op::Management(management_cli::Operation::AccessClass(false)),
+        args: 2,
+        modes: LINE,
+    },
+    Spec {
+        words: &["ip", "domain-name"],
+        op: Op::Management(management_cli::Operation::Domain(true)),
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["ip", "domain", "name"],
+        op: Op::Management(management_cli::Operation::Domain(true)),
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "ip", "domain-name"],
+        op: Op::Management(management_cli::Operation::Domain(false)),
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["crypto", "key", "generate", "rsa"],
+        op: Op::Management(management_cli::Operation::Rsa),
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["crypto", "key", "zeroize", "rsa"],
+        op: Op::Management(management_cli::Operation::RsaClear),
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["ip", "ssh", "version"],
+        op: Op::Management(management_cli::Operation::SshVersion),
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["ip", "default-gateway"],
+        op: Op::Management(management_cli::Operation::Gateway(true)),
+        args: 1,
+        modes: G,
+    },
+    Spec {
+        words: &["no", "ip", "default-gateway"],
+        op: Op::Management(management_cli::Operation::Gateway(false)),
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["service", "password-encryption"],
+        op: Op::Management(management_cli::Operation::Encryption),
+        args: 0,
+        modes: G,
+    },
+    Spec {
+        words: &["show", "ip", "ssh"],
+        op: Op::Management(management_cli::Operation::ShowSsh),
+        args: 0,
+        modes: U | P,
     },
     Spec {
         words: &["enable"],
@@ -1783,13 +1955,13 @@ const REGISTRY: &[Spec] = &[
         words: &["exit"],
         op: Op::Exit,
         args: 0,
-        modes: U | P | G | I | D | R | V | A | S | W | CME | DN | PEER | O | E,
+        modes: U | P | G | I | D | R | V | A | S | W | CME | DN | PEER | O | E | LINE,
     },
     Spec {
         words: &["end"],
         op: Op::End,
         args: 0,
-        modes: G | I | D | R | V | A | S | W | CME | DN | PEER | O | E,
+        modes: G | I | D | R | V | A | S | W | CME | DN | PEER | O | E | LINE,
     },
 ];
 
@@ -1811,6 +1983,7 @@ impl Mode {
             Self::Telephony => CME,
             Self::EphoneDn(_) => DN,
             Self::DialPeer(_) => PEER,
+            Self::Line(_) => LINE,
         }
     }
 }
@@ -1965,6 +2138,20 @@ fn parse_address(address: Token<'_>, mask: Token<'_>) -> Result<HostIpv4, Error>
         .map_err(|_| Error::new(ErrorKind::InvalidIpv4, address.column))
 }
 
+fn parse_interface_address(argument: &[Token<'_>]) -> Result<HostIpv4, Error> {
+    if let Some(mask) = argument.get(1) {
+        return parse_address(argument[0], *mask);
+    }
+    let ip = parse_ipv4(argument[0])?;
+    let prefix = match ip.octets()[0] {
+        1..=126 => 8,
+        128..=191 => 16,
+        192..=223 => 24,
+        _ => return Err(Error::new(ErrorKind::InvalidIpv4, argument[0].column)),
+    };
+    HostIpv4::new(ip, prefix).map_err(|_| Error::new(ErrorKind::InvalidIpv4, argument[0].column))
+}
+
 fn config_text(project: &Project, device: NodeId, startup: bool) -> String {
     let mut output = String::new();
     let Some(node) = project.node(device) else {
@@ -1994,6 +2181,9 @@ fn config_text(project: &Project, device: NodeId, startup: bool) -> String {
     let acl = project.acl(device, startup);
     if let Some(config) = acl {
         acl::write_lists(&mut output, config);
+    }
+    if let Some(management) = project.management(device, startup) {
+        management_cli::write_config(&mut output, management);
     }
     let inspection = project.inspection(device, startup);
     if let Some(config) = inspection {
@@ -2102,7 +2292,9 @@ mod dhcp;
 mod diagnostics;
 mod discovery;
 mod ipv6_cli;
+mod management_cli;
 mod nat_cli;
+pub use management_cli::redact_command;
 mod physical_cli;
 mod port_security;
 mod routing_cli;
@@ -2125,7 +2317,37 @@ impl Session {
         self.mode
     }
 
+    pub fn console(project: &Project, device: NodeId) -> Self {
+        Self {
+            auth_pending: management_cli::pending_console(project, device),
+            ..Self::default()
+        }
+    }
+
+    pub fn remote(privilege: u8) -> Self {
+        Self {
+            mode: if privilege == 15 {
+                Mode::Privileged
+            } else {
+                Mode::User
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn secret_input(&self) -> bool {
+        self.auth_pending
+            .as_ref()
+            .is_some_and(management_cli::Pending::secret)
+    }
+    pub fn authentication_pending(&self) -> bool {
+        self.auth_pending.is_some()
+    }
+
     pub fn prompt(&self, project: &Project, device: NodeId) -> Option<String> {
+        if let Some(pending) = &self.auth_pending {
+            return Some(pending.prompt().to_owned());
+        }
         let node = project.node(device)?;
         let name = project.device_hostname(device, false).unwrap_or(&node.name);
         let suffix = match self.mode {
@@ -2143,6 +2365,7 @@ impl Session {
             Mode::Telephony => "(config-telephony)#",
             Mode::EphoneDn(_) => "(config-ephone-dn)#",
             Mode::DialPeer(_) => "(config-dial-peer)#",
+            Mode::Line(_) => "(config-line)#",
         };
         Some(format!("{name}{suffix}"))
     }
@@ -2150,6 +2373,9 @@ impl Session {
     /// Context-sensitive choices from the same registry used to execute commands.
     /// No state is changed; placeholders are displayed but never completed.
     pub fn suggestions(&self, project: &Project, device: NodeId, line: &str) -> Vec<String> {
+        if self.auth_pending.is_some() {
+            return Vec::new();
+        }
         if !matches!(self.mode, Mode::User | Mode::Privileged)
             && let Some(rest) = do_tail(line)
         {
@@ -2203,7 +2429,7 @@ impl Session {
                 !matches!(
                     spec.op,
                     Op::EnterSwitchInterface | Op::RemoveSwitchInterface
-                ) || node.supports_svi()
+                ) || node.supports_management_svi()
             })
             .collect();
         let depth = input.len();
@@ -2590,6 +2816,14 @@ impl Session {
         line: &str,
         view: RuntimeView<'_>,
     ) -> Result<Reply, Error> {
+        if self.auth_pending.is_some() {
+            if project.powered(device) != Some(true) {
+                return Err(Error::new(ErrorKind::DeviceUnpowered, 1));
+            }
+            if let Some(reply) = management_cli::prompt_input(self, project, device, line)? {
+                return Ok(reply);
+            }
+        }
         if !matches!(self.mode, Mode::User | Mode::Privileged)
             && let Some(rest) = do_tail(line)
         {
@@ -2640,7 +2874,7 @@ impl Session {
         let Some(node) = project.node(device) else {
             return Err(Error::new(ErrorKind::DeviceNotSupported, 1));
         };
-        let supports_svi = node.supports_svi();
+        let supports_svi = node.supports_management_svi();
         let profile = node.profile;
         let ports = node.ports();
         if !matches!(profile, Profile::Router | Profile::Switch) {
@@ -2680,6 +2914,18 @@ impl Session {
         }
         let (op, argument) = parse(self.mode, profile, &input, line.len() + 1)?;
         let mut reply = Reply::default();
+        if let Op::Management(operation) = op {
+            // Validate and apply management independently of interface ranges.
+            self.interface_range.clear();
+            return management_cli::execute(
+                self,
+                project,
+                device,
+                operation,
+                argument,
+                input[0].column,
+            );
+        }
         if op == Op::InterfaceRange {
             let selection = diagnostics::parse_interface_range(ports, argument)?;
             self.mode = Mode::Interface(selection[0]);
@@ -2957,7 +3203,18 @@ impl Session {
                 self.dhcp = None;
                 self.mode = Mode::Global;
             }
-            Op::Enable | Op::End => self.mode = Mode::Privileged,
+            Op::Enable => {
+                if project
+                    .management(device, false)
+                    .is_some_and(|config| config.enable_secret.is_some())
+                {
+                    self.auth_pending = Some(management_cli::Pending::Enable);
+                } else {
+                    self.mode = Mode::Privileged;
+                }
+            }
+            Op::End => self.mode = Mode::Privileged,
+            Op::Management(_) => unreachable!(),
             Op::Disable => self.mode = Mode::User,
             Op::Configure => self.mode = Mode::Global,
             Op::Exit => {
@@ -2975,7 +3232,8 @@ impl Session {
                     | Mode::Acl
                     | Mode::Telephony
                     | Mode::EphoneDn(_)
-                    | Mode::DialPeer(_) => Mode::Global,
+                    | Mode::DialPeer(_)
+                    | Mode::Line(_) => Mode::Global,
                 }
             }
             Op::Interface => {
@@ -3020,7 +3278,7 @@ impl Session {
             Op::Address | Op::ClearAddress => {
                 if let Mode::SwitchInterface(id) = self.mode {
                     let address = if op == Op::Address {
-                        Some(parse_address(argument[0], argument[1])?)
+                        Some(parse_interface_address(argument)?)
                     } else {
                         None
                     };
@@ -3045,7 +3303,7 @@ impl Session {
                     return Err(Error::new(ErrorKind::UnsupportedInterface, input[0].column));
                 }
                 let value = if op == Op::Address {
-                    Some(parse_address(argument[0], argument[1])?)
+                    Some(parse_interface_address(argument)?)
                 } else {
                     None
                 };

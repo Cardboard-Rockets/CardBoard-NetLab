@@ -50,6 +50,7 @@ struct InterfaceDraft {
     original: (Option<HostIpv4>, bool),
     address: String,
     mask: String,
+    mask_automatic: bool,
     enabled: bool,
     issue: Option<ApplyError>,
 }
@@ -72,6 +73,7 @@ impl InterfaceDraft {
             mask: original
                 .0
                 .map_or_else(String::new, |ip| mask_text(ip.prefix())),
+            mask_automatic: false,
             enabled: original.1,
             issue: None,
         }
@@ -100,10 +102,25 @@ impl InterfaceDraft {
             .trim()
             .parse()
             .map_err(|_| ApplyError::Address)?;
-        let bits = parse_mask(&self.mask).ok_or(ApplyError::Mask)?;
+        let bits = if self.mask.trim().is_empty() {
+            crate::classful_prefix(ip)
+        } else {
+            parse_mask(&self.mask)
+        }
+        .ok_or(ApplyError::Mask)?;
         HostIpv4::new(ip, bits)
             .map(Some)
             .map_err(|_| ApplyError::Address)
+    }
+
+    fn autofill_mask(&mut self) {
+        if (self.mask.trim().is_empty() || self.mask_automatic)
+            && let Ok(address) = self.address.trim().parse()
+            && let Some(prefix) = crate::classful_prefix(address)
+        {
+            self.mask = mask_text(prefix);
+            self.mask_automatic = true;
+        }
     }
 
     fn apply(&mut self, ws: &mut Workspace, at: Endpoint) -> Result<(), ApplyError> {
@@ -480,16 +497,17 @@ impl Editor {
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
                 ui.label(tr("IPv4 address", "IPv4-адрес"));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut draft.address)
-                            .desired_width(140.0)
-                            .char_limit(15)
-                            .hint_text("192.168.1.1"),
-                    )
-                    .changed()
-                {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut draft.address)
+                        .desired_width(140.0)
+                        .char_limit(15)
+                        .hint_text("192.168.1.1"),
+                );
+                if response.changed() {
                     draft.issue = None;
+                }
+                if response.lost_focus() {
+                    draft.autofill_mask();
                 }
                 ui.end_row();
                 ui.label(tr("Subnet mask", "Маска подсети"));
@@ -502,6 +520,7 @@ impl Editor {
                     )
                     .changed()
                 {
+                    draft.mask_automatic = false;
                     draft.issue = None;
                 }
                 ui.end_row();
@@ -530,6 +549,7 @@ impl Editor {
             if ui.button(tr("Clear IPv4", "Очистить IPv4")).clicked() {
                 draft.address.clear();
                 draft.mask.clear();
+                draft.mask_automatic = false;
                 draft.issue = None;
             }
             if ui.button(tr("Reload", "Обновить")).clicked() {
@@ -608,6 +628,32 @@ mod tests {
             }
         }
         assert_eq!(ws.topology, original);
+    }
+
+    #[test]
+    fn classful_interface_mask_autofills_only_when_omitted() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(crate::Kind::Router));
+        let at = Endpoint {
+            node: ws.selected.unwrap(),
+            port: 0,
+        };
+        let mut draft = InterfaceDraft::load(&ws, at);
+        draft.address = "10.1.2.3".into();
+        draft.autofill_mask();
+        assert_eq!(draft.mask, "255.0.0.0");
+        draft.address = "172.16.0.1".into();
+        draft.autofill_mask();
+        assert_eq!(draft.mask, "255.255.0.0");
+        draft.mask = "255.255.255.224".into();
+        draft.mask_automatic = false;
+        draft.address = "192.168.0.1".into();
+        draft.autofill_mask();
+        assert_eq!(draft.parse().unwrap().unwrap().prefix(), 27);
+        draft.mask.clear();
+        assert_eq!(draft.parse().unwrap().unwrap().prefix(), 24);
+        draft.mask = "255.0.255.0".into();
+        assert_eq!(draft.parse(), Err(ApplyError::Mask));
     }
 
     #[test]

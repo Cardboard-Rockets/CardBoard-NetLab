@@ -1414,6 +1414,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1740,6 +1742,7 @@ name = "netlab-desktop"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "netlab-device-cli",
  "netlab-packet-core",
  "netlab-project-format",
@@ -1774,6 +1777,7 @@ dependencies = [
  "cmac",
  "ctr",
  "flate2",
+ "netlab-packet-core",
  "netlab-topology",
  "serde",
  "serde_json",
@@ -1793,6 +1797,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

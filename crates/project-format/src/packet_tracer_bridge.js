@@ -2,13 +2,13 @@ function(plan) {
     // Cisco PT 8.2.2 official IPC API. Execute only in a new empty document.
     var n=ipc.network(), ws=ipc.appWindow().getActiveWorkspace().getLogicalWorkspace();
     if(n.getDeviceCount()!==0 || n.getLinkCount()!==0 || ws.getCanvasItemIds().length!==0) throw 'Open a new empty Packet Tracer project first; nothing was changed.';
-    var f=ipc.hardwareFactory().devices(), catalog={}, devices={}, ports={}, kinds={}, report=[];
+    var f=ipc.hardwareFactory().devices(), catalog={}, devices={}, ports={}, kinds={}, report=(plan.warnings||[]).slice();
     for(var i=0;i<f.getAvailableDeviceCount();i++){var descriptor=f.getAvailableDeviceAt(i);catalog[descriptor.getModel()]=descriptor.getType();}
     function mask(prefix){var m=[],bits=prefix;for(var j=0;j<4;j++){var b=Math.min(8,bits);m.push(b===0?0:256-Math.pow(2,8-b));bits-=b;}return m.join('.');}
     function cmd(d,text,mode){var r=d.enterCommand(text,mode||'');if(r.first!==0||/%\s*(Invalid|Incomplete|Ambiguous|Error)/i.test(r.second||''))throw d.getName()+': '+text+' -> status '+r.first+' '+r.second;}
     function keys(x){return Object.keys(x||{});}
     function check(x,msg){if(!x)throw msg;}
-    function classify(name){if(/^(FastEthernet|GigabitEthernet|Ethernet|TenGigabitEthernet)/i.test(name)||/^(Switch|Network|Port\s*1)$/i.test(name))return 'Copper';if(/^Serial/i.test(name))return 'Serial';if(/^Fiber/i.test(name))return 'Fiber';if(/^(Console|RS232)$/i.test(name))return 'Console';return '';}
+    function classify(name){if(/^(FastEthernet|GigabitEthernet|Ethernet|TenGigabitEthernet)/i.test(name)||/^(Switch|PC|Network|Port\s*1)$/i.test(name))return 'Copper';if(/^Serial/i.test(name))return 'Serial';if(/^Fiber/i.test(name))return 'Fiber';if(/^(Console|RS232)$/i.test(name))return 'Console';return '';}
     function speed(name){return /^GigabitEthernet/i.test(name)?1000:/^FastEthernet/i.test(name)?100:/^Ethernet/i.test(name)?10:100;}
     function mapPorts(d,spec){var avail=[],mapped={},taken={};for(var p=0;p<d.getPortCount();p++)avail.push(d.getPortAt(p).getName());
       // Reserve exact names before assigning any substitute to avoid stealing a later port.
@@ -34,7 +34,7 @@ function(plan) {
     // Newly added IOS devices may still be booting; finish boot before running CLI.
     for(i=0;i<plan.nodes.length;i++){var bootNode=plan.nodes[i],bootDevice=devices[bootNode.id];if(bootNode.kind==='router'||bootNode.kind==='switch'){if(bootDevice.isBooting())bootDevice.skipBoot();check(!bootDevice.isBooting(),'IOS is still booting: '+bootNode.name);}}
     // Real native links, with explicit wiring where configured. AUTO uses documented Cisco AUTO.
-    for(i=0;i<plan.links.length;i++){var l=plan.links[i],a=l.ends[0],b=l.ends[1],type={Copper:8107,Fiber:8103,Serial:8106,Console:8108}[l.medium];if(l.medium==='Copper'){if(l.wiring==='StraightThrough')type=8100;if(l.wiring==='Crossover')type=8101;if(l.wiring==='Auto'){var mdiX=function(id){return kinds[id]==='switch'||kinds[id]==='hub';};type=mdiX(a[0])===mdiX(b[0])?8101:8100;}}
+    for(i=0;i<plan.links.length;i++){var l=plan.links[i],a=l.ends[0],b=l.ends[1],type={Copper:8107,Fiber:8103,Serial:8106,Console:8108}[l.medium];if(l.medium==='Copper'){if(l.wiring==='StraightThrough')type=8100;if(l.wiring==='Crossover')type=8101;if(l.wiring==='Auto'){var mdiX=function(end){return kinds[end[0]]==='switch'||kinds[end[0]]==='hub'||(kinds[end[0]]==='phone'&&ports[end[0]][end[1]]==='PC');};type=mdiX(a)===mdiX(b)?8101:8100;}}
       check(ws.createLink(devices[a[0]].getName(),ports[a[0]][a[1]],devices[b[0]].getName(),ports[b[0]][b[1]],type),'Link failed: '+JSON.stringify(l));check(devices[a[0]].getPort(ports[a[0]][a[1]]).getLink().getConnectionType()===type,'Cable type mismatch');}
     check(n.getLinkCount()===plan.links.length,'Link count mismatch');
     for(i=0;i<plan.nodes.length;i++){s=plan.nodes[i];d=devices[s.id];var c=s.config,pmap=ports[s.id],isCisco=s.kind==='router'||s.kind==='switch';

@@ -71,7 +71,10 @@ DHCP server pools and CME configuration. Native 8.2.2 testing covers:
 
 Model selection ranks compatible existing devices by capacity and actual port
 speed; substitutions, port renames and downgrades are surfaced before saving.
-Unsupported configurations fail explicitly; an existing file is never overwritten.
+Unsupported configurations fail explicitly; an existing file is never overwritten. The new Wi-Fi AP and management/HTTP asset configurations are not yet validated for native PKT export; unsupported states are rejected rather than silently downgraded.
+A manually configured SCCP handset with DHCP is translated to Cisco option-150
+provisioning only if the virtual network verifies the same CME and unique
+assigned extension. The conversion is reported; the original CNL is unchanged.
 Do not advertise 100% compatibility or distribute the experimental writer as
 release-grade until remaining native validation and format licensing review.
 
@@ -120,11 +123,11 @@ sh scripts/package-dev-macos.sh
 open 'target/local-ui/CardBoard NetLab.app'
 ```
 
-The development app uses Metal and works offline once dependencies are downloaded. Add devices from the catalog, select them to inspect, or double-click to open separate windows. Choose a cable type under Connections, click the first device and pick a compatible free interface, then click the second device and pick its interface. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
+The development app uses Metal and works offline once dependencies are downloaded. Select a device from the catalog and click the workspace to place it; hold Shift during placement or enable Repeat to place another of the same type. Esc cancels the tool. Select existing devices to inspect, or double-click to open separate windows. Automatic cable chooses both compatible free data interfaces itself; explicit cable types always display both port pickers. Shift or Repeat keeps the cable tool selected after a completed connection. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
 
 ## Supplied classroom exercises
 
-Editable VLAN, IP telephony and opt-in WAN examples are in [practicals/](practicals/README.md). PR8.5 uses a simulated two-controller CME lesson, not a real telephony service.
+Editable VLAN, IP telephony, multi-resource HTTP and opt-in WAN examples are in [practicals/](practicals/README.md). PR8.5 uses a simulated two-controller CME lesson, not a real telephony service.
 
 ## Offline virtual device CLI
 
@@ -133,11 +136,11 @@ or previews a pasted config before updating the running device. Only the
 supported text fields are replaced; save to startup separately.
 
 On a PC, IP Configuration changes the same IPv4 settings as the inspector.
-Command Prompt supports local IPv4 ping and shows the most recently learned
-neighbor with `arp -a`. To manage a router or switch from the PC, join their
-Console ports and open the PC's Console tab. It uses a separate terminal session
-from the device window. The virtual link and both device configurations survive
-saving and reopening a project; terminal history does not.
+Command Prompt uses four actual virtual ICMP probes by default, reports received bytes, measured simulated RTT, IPv4 TTL and loss, and shows the learned neighbor with `arp -a`. Traceroute probes successive TTLs and reports only returned hops. Duplicate IP addresses on disconnected LANs/VLANs do not conflict globally. When an IPv4 mask is omitted, the classful /8, /16 or /24 is suggested; explicit prefixes and masks are preserved.
+
+To manage a router or switch from a PC, join their Console ports and open Desktop → Terminal. The separate Remote console app (or PC commands `ssh -l admin <IPv4>` and `telnet <IPv4>`) supports virtual management over actual simulated TCP, with `enable secret`, `username ... privilege ... secret`, `line console 0`, `line vty 0 4`, `login local`, `transport input ssh telnet`, and standard named/numeric `access-class ... in` restrictions. SSH requires the virtual domain/key setup. These are NetLab teaching sessions, not real encrypted SSH or real Telnet sockets. Credentials are lab-only; use no real passwords. The links and settings survive reopening; terminal sessions/history do not. File/project editor access is intentionally not restricted by virtual CLI passwords.
+
+A dedicated Wi-Fi access point is available in the catalog. Configure its virtual SSID and protection, connect its FastEthernet uplink to a LAN, then associate a PC in Desktop → Wireless using matching lab credentials. The AP acts as a Layer-2 bridge, so DHCP, DNS and packet routing follow the wired LAN, not a separate fake network. Radio authentication is an educational association model, not an RF or WPA encryption implementation.
 
 To use the same interpreter without the editor, pass commands over stdin:
 
@@ -190,8 +193,9 @@ DNS lookups never use the Mac's DNS or the internet.
 To serve a virtual page, open the server's **HTTP** tab, enable the service,
 and save `/index.html`. After the PC has a lease, open its **Web Browser**
 tab and enter `http://lab.example/` (or use the server's virtual IPv4).
-Go sends the request; Reload repeats it. The browser renders simple headings
-and text without external assets or scripts. A missing file returns 404.
+Go sends the request; Reload repeats it. Use New text file to edit HTML/CSS directly, Import file to copy a local asset, Import into path to choose its virtual path, or Import website folder to copy a full static directory. The native browser renders a bounded static HTML/CSS subset, PNG/JPEG/BMP images, links and explicit controls for supported audio files. Each resource travels through virtual TCP. JavaScript and automatic host/external traffic are not supported. Unknown binary types may be served without a preview. Text has no fixed character cap, but storage is bounded to 8 MiB per file, 16 MiB per server and 32 MiB per project. A missing file returns 404.
+
+Try `practicals/HTTP-Multi-Asset.cnl`, then browse `http://192.168.50.20/` from Browser-PC.
 
 ## Optional real Internet (macOS)
 
@@ -208,3 +212,5 @@ no automatic external traffic or full host-network bridge.
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+IP phones expose two Ethernet ports: `Switch` (uplink, original port index 0) and `PC` (downstream, index 1). Existing CNL files keep their links. A powered handset passes untagged Ethernet traffic from the attached PC, while a distinct configured voice VLAN uses tagged frames on the uplink; the PC cannot inject those tags. Both Packet Tracer export paths map the jacks by name. Native PT validation of a phone with an attached PC remains separate from the NetLab packet-engine tests.

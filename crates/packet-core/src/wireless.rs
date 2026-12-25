@@ -79,14 +79,20 @@ impl Associations {
         if client_config.lesson != ap_config.lesson {
             return Err(JoinError::LessonMismatch);
         }
-        if !matches!(
-            (ap_config.lesson, proof),
-            (Lesson::Open, ExampleProof::NotNeeded)
-                | (
-                    Lesson::Wpa | Lesson::Wpa2 | Lesson::Wpa3,
-                    ExampleProof::Matching
-                )
-        ) {
+        let dedicated_ap = project.node(access_point).is_some_and(|node| {
+            node.model == Some(netlab_topology::EquipmentModel::WirelessAccessPoint)
+        });
+        let credentials_match = match ap_config.lesson {
+            Lesson::Open => proof == ExampleProof::NotNeeded,
+            _ if dedicated_ap
+                || ap_config.passphrase.is_some()
+                || client_config.passphrase.is_some() =>
+            {
+                ap_config.passphrase.is_some() && ap_config.passphrase == client_config.passphrase
+            }
+            _ => proof == ExampleProof::Matching,
+        };
+        if !credentials_match {
             return Err(JoinError::ExampleRejected);
         }
         if self.by_client.contains_key(&client) {
@@ -181,6 +187,107 @@ impl RoutedCell {
 }
 
 impl Associations {
+    /// Materialize only currently authenticated clients in dedicated layer-2
+    /// AP cells. The editable project never receives synthetic cables/devices.
+    /// The uplink is included only when the original physical link is up.
+    pub fn bridge_snapshot(&self, project: &Project) -> Result<Project, RoutedError> {
+        use netlab_topology::{Applied, Command, Endpoint, EquipmentModel, LinkState, Position};
+        let mut snapshot = project.clone();
+        let endpoint = |node, port| Endpoint { node, port };
+        let mut cells = BTreeMap::new();
+        for (ap, _) in project
+            .nodes()
+            .filter(|(_, n)| n.model == Some(EquipmentModel::WirelessAccessPoint))
+        {
+            let members = self
+                .by_client
+                .keys()
+                .copied()
+                .filter(|&client| {
+                    self.access_point(project, client) == Some(ap)
+                        && project.is_port_free(endpoint(client, 0))
+                })
+                .collect::<Vec<_>>();
+            if members.is_empty() {
+                continue;
+            }
+            let Applied::NodeAdded(cell) = snapshot
+                .apply(Command::AddModel {
+                    model: EquipmentModel::Switch2960,
+                    name: format!("Virtual AP radio {}", ap.get()),
+                    position: Position { x: 0, y: 0 },
+                })
+                .map_err(|_| RoutedError::InvalidTopology)?
+            else {
+                return Err(RoutedError::InvalidTopology);
+            };
+            cells.insert(ap, cell);
+            if let Some(settings) = project.copper_settings(endpoint(ap, 0), false) {
+                snapshot
+                    .set_running_copper(endpoint(cell, 0), settings)
+                    .map_err(|_| RoutedError::InvalidTopology)?;
+            }
+            for (index, client) in members.into_iter().enumerate() {
+                if !project.dhcp_client(client, false)
+                    && project.host_ipv4(client, false).is_none()
+                    && let Some(ip) = ready(project, client, Role::Client).and_then(|c| c.ipv4)
+                {
+                    let host = HostIpv4::new(ip.address(), ip.prefix())
+                        .map_err(|_| RoutedError::InvalidTopology)?;
+                    snapshot
+                        .set_running_host_ipv4(client, Some(host))
+                        .map_err(|_| RoutedError::InvalidTopology)?;
+                }
+                snapshot
+                    .apply(Command::Connect {
+                        a: endpoint(client, 0),
+                        b: endpoint(cell, index as u16 + 1),
+                        cable: None,
+                    })
+                    .map_err(|_| RoutedError::InvalidTopology)?;
+            }
+        }
+        // Replace each up physical AP uplink with the corresponding cell port,
+        // once even when two APs are wired directly to each other.
+        for (link_id, link) in project.links() {
+            if !link.ends.iter().any(|e| cells.contains_key(&e.node)) {
+                continue;
+            }
+            if project.link_state(link.ends[0]) != Some(LinkState::Up) {
+                continue;
+            }
+            let [a, b] = link
+                .ends
+                .map(|e| cells.get(&e.node).map_or(e, |&cell| endpoint(cell, 0)));
+            snapshot
+                .apply(Command::Disconnect(link_id))
+                .map_err(|_| RoutedError::InvalidTopology)?;
+            let Applied::LinkAdded(id) = snapshot
+                .apply(Command::Connect {
+                    a,
+                    b,
+                    cable: Some(link.medium),
+                })
+                .map_err(|_| RoutedError::InvalidTopology)?
+            else {
+                return Err(RoutedError::InvalidTopology);
+            };
+            snapshot
+                .apply(Command::SetCopperWiring {
+                    link: id,
+                    wiring: link.copper_wiring,
+                })
+                .map_err(|_| RoutedError::InvalidTopology)?;
+            snapshot
+                .apply(Command::SetLinkEffects {
+                    link: id,
+                    effects: link.copper_effects,
+                })
+                .map_err(|_| RoutedError::InvalidTopology)?;
+        }
+        Ok(snapshot)
+    }
+
     pub fn routed_cell(
         &self,
         project: &Project,
@@ -190,6 +297,25 @@ impl Associations {
         let ap = self
             .access_point(project, client)
             .ok_or(RoutedError::NotAssociated)?;
+        if project
+            .node(ap)
+            .is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint))
+        {
+            if !project.is_port_free(Endpoint {
+                node: client,
+                port: 0,
+            }) {
+                return Err(RoutedError::WiredClient);
+            }
+            let snapshot = self.bridge_snapshot(project)?;
+            if snapshot.host_ipv4(client, false).is_none() {
+                return Err(RoutedError::MissingRadioAddress);
+            }
+            return Ok(RoutedCell {
+                project: snapshot,
+                client,
+            });
+        }
         let radio = ready(project, ap, Role::AccessPoint)
             .and_then(|c| c.ipv4)
             .ok_or(RoutedError::MissingRadioAddress)?;
@@ -516,6 +642,7 @@ mod tests {
                     role,
                     network: NetworkName::new(name).unwrap(),
                     lesson,
+                    passphrase: None,
                     ipv4: None,
                 }),
             )
@@ -539,6 +666,86 @@ mod tests {
         };
         configure(project, id, role, name, lesson);
         id
+    }
+
+    #[test]
+    fn dedicated_cells_require_association_and_actual_wired_uplink() {
+        use netlab_topology::{Endpoint, EquipmentModel};
+        let mut project = Project::default();
+        let ap = |project: &mut Project, name: &str| {
+            let Applied::NodeAdded(id) = project
+                .apply(Command::AddModel {
+                    model: EquipmentModel::WirelessAccessPoint,
+                    name: name.into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap()
+            else {
+                panic!()
+            };
+            configure(project, id, Role::AccessPoint, name, Lesson::Open);
+            id
+        };
+        let first = ap(&mut project, "First");
+        let second = ap(&mut project, "Second");
+        let a = add(&mut project, Role::Client, "First", Lesson::Open);
+        let b = add(&mut project, Role::Client, "Second", Lesson::Open);
+        radio_address(&mut project, a, "192.0.2.10", 24);
+        radio_address(&mut project, b, "192.0.2.11", 24);
+        let mut associations = Associations::default();
+        associations
+            .join(&project, a, first, ExampleProof::NotNeeded)
+            .unwrap();
+        associations
+            .join(&project, b, second, ExampleProof::NotNeeded)
+            .unwrap();
+        assert_eq!(
+            associations
+                .routed_cell(&project, a)
+                .unwrap()
+                .echo("192.0.2.11".parse().unwrap())
+                .unwrap()
+                .rtt,
+            None
+        );
+        let Applied::LinkAdded(link) = project
+            .apply(Command::Connect {
+                a: Endpoint {
+                    node: first,
+                    port: 0,
+                },
+                b: Endpoint {
+                    node: second,
+                    port: 0,
+                },
+                cable: None,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            associations
+                .routed_cell(&project, a)
+                .unwrap()
+                .echo("192.0.2.11".parse().unwrap())
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        // SSIDs isolate the radio cells, but their wired uplinks can deliberately
+        // put both access points into the same Ethernet broadcast domain.
+        project.apply(Command::Disconnect(link)).unwrap();
+        assert_eq!(
+            associations
+                .routed_cell(&project, a)
+                .unwrap()
+                .echo("192.0.2.11".parse().unwrap())
+                .unwrap()
+                .rtt,
+            None
+        );
+        assert!(project.links().next().is_none());
     }
 
     #[test]

@@ -101,7 +101,7 @@ impl Lab<'_> {
                     sequence,
                 ) =>
             {
-                self.expired_at = Some(frame.source);
+                self.expired_at = Some((frame.source, Tick(self.engine.snapshot().now.0 - sent.0)));
                 true
             }
             _ => false,
@@ -286,12 +286,16 @@ pub fn trace_from(
                 address: destination,
                 rtt,
             }
-        } else if let Some(addr) = lab.expired_at {
+        } else if let Some((addr, _)) = lab.expired_at {
             TraceOutcome::ExpiredAt(addr)
         } else {
             TraceOutcome::NoResponse
         };
-        hops.push(TraceHop { ttl, outcome });
+        hops.push(TraceHop {
+            ttl,
+            outcome,
+            response_rtt: lab.rtt.or_else(|| lab.expired_at.map(|(_, rtt)| rtt)),
+        });
         if matches!(outcome, TraceOutcome::Reached { .. }) {
             break;
         }

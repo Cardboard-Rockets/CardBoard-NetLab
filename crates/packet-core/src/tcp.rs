@@ -8,6 +8,8 @@ use netlab_topology::Project;
 use std::{collections::BTreeMap, net::Ipv4Addr, num::NonZeroU16};
 
 pub const MAX_PAYLOAD: usize = wire::MAX_TCP_DATA;
+/// Bounded opt-in HTTP response stream (every segment still obeys MTU).
+pub const MAX_STREAM_PAYLOAD: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Socket {
@@ -70,6 +72,39 @@ pub(super) fn exchange_on_network(
     finish(lab)
 }
 
+/// Virtual listeners installed on real endpoints. The SYN that actually
+/// reaches a host selects the handler; a matching IP elsewhere is irrelevant.
+pub(super) fn exchange_listeners_on_network(
+    project: &Project,
+    hosts: &[Host],
+    listeners: Vec<Socket>,
+    respond: &dyn Fn(Endpoint, &[u8]) -> Vec<u8>,
+    send: Send<'_>,
+    lease_network: LeaseNetwork,
+) -> Result<Report, Error> {
+    let mut lab = start_with_listeners(
+        project,
+        hosts,
+        None,
+        Some(Listeners {
+            sockets: listeners,
+            respond,
+            stream: true,
+        }),
+        None,
+        send,
+        lease_network,
+    )?;
+    while lab.step() {}
+    finish(lab)
+}
+
+struct Listeners<'a> {
+    sockets: Vec<Socket>,
+    respond: &'a dyn Fn(Endpoint, &[u8]) -> Vec<u8>,
+    stream: bool,
+}
+
 pub type ExternalResponder<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, Drop> + 'a;
 
 pub(super) struct ExternalListener<'a> {
@@ -103,9 +138,44 @@ fn start<'a>(
     send: Send<'a>,
     lease_network: LeaseNetwork,
 ) -> Result<Lab<'a>, Error> {
+    start_with_listeners(
+        project,
+        hosts,
+        listener,
+        None,
+        external,
+        send,
+        lease_network,
+    )
+}
+
+fn start_with_listeners<'a>(
+    project: &'a Project,
+    hosts: &[Host],
+    listener: Option<Listener<'a>>,
+    listeners: Option<Listeners<'a>>,
+    external: Option<ExternalListener<'a>>,
+    send: Send<'a>,
+    lease_network: LeaseNetwork,
+) -> Result<Lab<'a>, Error> {
+    let valid_socket = |socket: Socket| {
+        hosts.iter().any(|host| host.port == socket.host)
+            || (project
+                .node(socket.host.node)
+                .is_some_and(|node| node.profile == netlab_topology::Profile::Router)
+                && project
+                    .interface_ipv4(socket.host, false)
+                    .is_some_and(|ip| ip.address() == send.destination))
+            || crate::management::svi_id(socket.host)
+                .and_then(|id| project.switch_interfaces(id.switch, false)?.get(id.vlan))
+                .is_some_and(|entry| entry.ipv4.address() == send.destination)
+    };
     if listener
         .as_ref()
-        .is_some_and(|listener| !hosts.iter().any(|host| host.port == listener.socket.host))
+        .is_some_and(|listener| !valid_socket(listener.socket))
+        || listeners
+            .as_ref()
+            .is_some_and(|group| group.sockets.iter().any(|socket| !valid_socket(*socket)))
     {
         return Err(Error::InvalidBinding);
     }
@@ -115,12 +185,16 @@ fn start<'a>(
         Flow {
             send,
             listener,
+            listeners,
             external,
+            server_endpoint: None,
             phase: Phase::Syn,
             in_flight: None,
             client_next: 0,
             server_next: 0,
             response: Vec::new(),
+            pending_response: Vec::new(),
+            response_offset: 0,
             outcome: None,
         },
         lease_network,
@@ -184,12 +258,16 @@ impl Flight {
 pub(super) struct Flow<'a> {
     pub send: Send<'a>,
     listener: Option<Listener<'a>>,
+    listeners: Option<Listeners<'a>>,
     external: Option<ExternalListener<'a>>,
+    server_endpoint: Option<Endpoint>,
     phase: Phase,
     pub in_flight: Option<Flight>,
     client_next: u32,
     server_next: u32,
     response: Vec<u8>,
+    pending_response: Vec<u8>,
+    response_offset: usize,
     pub outcome: Option<Outcome>,
 }
 
@@ -225,6 +303,28 @@ impl Flow<'_> {
         })
     }
 
+    /// Match the actual endpoint as well as the expected wire tuple. Two
+    /// nodes with a duplicate IP cannot jointly act as one TCP connection.
+    pub(super) fn expects_at(&self, at: Endpoint, frame: &Frame) -> bool {
+        use Phase::*;
+        let correct_endpoint = match self.phase {
+            Syn => true,
+            Request | ResponseAck | ClientFin => self.server_endpoint == Some(at),
+            SynAck | Response | ServerFin | LastAck | Reset => at == self.send.from.host,
+        };
+        correct_endpoint && self.expects(frame)
+    }
+
+    pub(super) fn has_listener(&self, socket: Socket) -> bool {
+        self.listener
+            .as_ref()
+            .is_some_and(|listener| listener.socket == socket)
+            || self
+                .listeners
+                .as_ref()
+                .is_some_and(|group| group.sockets.contains(&socket))
+    }
+
     /// The nominated gateway is an Ethernet boundary, not a fake host with
     /// the external IPv4 address. Only this flow's expected TCP segments can
     /// cross it after actual router/ACL/NAT traversal.
@@ -256,10 +356,8 @@ impl Flow<'_> {
                     host: at,
                     port: self.send.port,
                 };
-                let local = self
-                    .listener
-                    .as_ref()
-                    .is_some_and(|listener| listener.socket == socket);
+                self.server_endpoint = Some(at);
+                let local = self.has_listener(socket);
                 let external = self
                     .external
                     .as_ref()
@@ -287,6 +385,8 @@ impl Flow<'_> {
                 self.client_next = self.client_next.wrapping_add(frame.data.len() as u32);
                 let response = if let Some(listener) = &self.listener {
                     (listener.respond)(&frame.data)
+                } else if let Some(group) = &self.listeners {
+                    (group.respond)(at, &frame.data)
                 } else if let Some(external) = &self.external {
                     match (external.respond)(&frame.data) {
                         Ok(response) => response,
@@ -299,16 +399,28 @@ impl Flow<'_> {
                     self.outcome = Some(Outcome::Failed(Drop::TcpTimeout));
                     return None;
                 };
-                if response.len() > MAX_PAYLOAD {
+                let limit = if self.listeners.as_ref().is_some_and(|group| group.stream) {
+                    MAX_STREAM_PAYLOAD
+                } else {
+                    MAX_PAYLOAD
+                };
+                if response.len() > limit {
                     self.outcome = Some(Outcome::Failed(Drop::MtuExceeded));
                     return None;
                 }
-                (TcpFlags::Ack, self.server_next, self.client_next, response)
+                self.pending_response = response;
+                self.response_offset = self.pending_response.len().min(MAX_PAYLOAD);
+                (
+                    TcpFlags::Ack,
+                    self.server_next,
+                    self.client_next,
+                    self.pending_response[..self.response_offset].to_vec(),
+                )
             }
             Response => {
                 self.phase = ResponseAck;
                 self.server_next = self.server_next.wrapping_add(frame.data.len() as u32);
-                self.response = frame.data;
+                self.response.extend_from_slice(&frame.data);
                 (
                     TcpFlags::Ack,
                     self.client_next,
@@ -317,13 +429,21 @@ impl Flow<'_> {
                 )
             }
             ResponseAck => {
-                self.phase = ServerFin;
-                (
-                    TcpFlags::FinAck,
-                    self.server_next,
-                    self.client_next,
-                    Vec::new(),
-                )
+                if self.response_offset < self.pending_response.len() {
+                    let end = (self.response_offset + MAX_PAYLOAD).min(self.pending_response.len());
+                    let data = self.pending_response[self.response_offset..end].to_vec();
+                    self.response_offset = end;
+                    self.phase = Response;
+                    (TcpFlags::Ack, self.server_next, self.client_next, data)
+                } else {
+                    self.phase = ServerFin;
+                    (
+                        TcpFlags::FinAck,
+                        self.server_next,
+                        self.client_next,
+                        Vec::new(),
+                    )
+                }
             }
             ServerFin => {
                 self.phase = ClientFin;

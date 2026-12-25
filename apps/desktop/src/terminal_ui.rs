@@ -114,6 +114,10 @@ impl LineEditor {
         limit: usize,
         ios: bool,
     ) -> Action {
+        let masked = prompt == "Password:";
+        if masked {
+            self.queued.clear();
+        }
         let mut action = Action::None;
         let panel_id = ui.make_persistent_id(salt);
         let field_id = panel_id.with("line");
@@ -174,10 +178,10 @@ impl LineEditor {
                                 self.reset_history_cursor();
                                 action = Action::EndConfig;
                             } else if key(ui, false, Key::ArrowUp) || key(ui, true, Key::P) {
-                                self.recall(input, true);
+                                if !masked { self.recall(input, true); }
                                 cursor_index = Some(input.chars().count());
                             } else if key(ui, false, Key::ArrowDown) || key(ui, true, Key::N) {
-                                self.recall(input, false);
+                                if !masked { self.recall(input, false); }
                                 cursor_index = Some(input.chars().count());
                             } else if key(ui, true, Key::A) {
                                 cursor_index = Some(0);
@@ -213,7 +217,7 @@ impl LineEditor {
                                 })
                             });
                             if let Some(paste) = paste {
-                                if self.paste_lines(input, &paste, limit) {
+                                if !masked && self.paste_lines(input, &paste, limit) {
                                     cursor_index = Some(input.chars().count());
                                 } else {
                                     action = Action::PasteRejected;
@@ -231,6 +235,7 @@ impl LineEditor {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(prompt).monospace().color(PROMPT));
                                 egui::TextEdit::singleline(input)
+                                    .password(masked)
                                     .id(field_id)
                                     .font(egui::TextStyle::Monospace)
                                     .text_color(FOREGROUND)
@@ -242,7 +247,7 @@ impl LineEditor {
                                     .show(ui)
                             })
                             .inner;
-                        let hint = ios
+                        let hint = ios && !masked
                             && field.response.changed()
                             && input.ends_with('?')
                             && matches!(action, Action::None);

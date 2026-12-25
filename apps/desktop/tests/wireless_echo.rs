@@ -29,6 +29,7 @@ fn cold_wireless_archive_requires_rejoin_before_echo_works() {
                     role,
                     network: NetworkName::new("classroom").unwrap(),
                     lesson: Lesson::Wpa2,
+                    passphrase: None,
                     ipv4: Some(Ipv4::new(address, 24).unwrap()),
                 }),
             )

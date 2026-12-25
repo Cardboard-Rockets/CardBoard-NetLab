@@ -50,7 +50,7 @@ impl Draft {
             && ws
                 .topology
                 .node(node)
-                .is_some_and(|node| node.supports_svi())
+                .is_some_and(|node| node.supports_management_svi())
             && running(&ws.topology, node) == self.base
     }
 
@@ -227,16 +227,17 @@ impl Draft {
                             form.error = None;
                         }
                         ui.label(tr(Text::SubifIp));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut form.address)
-                                    .char_limit(32)
-                                    .hint_text("192.0.2.1/24")
-                                    .desired_width(154.0),
-                            )
-                            .changed()
-                        {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut form.address)
+                                .char_limit(32)
+                                .hint_text("192.0.2.1/24")
+                                .desired_width(154.0),
+                        );
+                        if response.changed() {
                             form.error = None;
+                        }
+                        if response.lost_focus() {
+                            crate::autofill_ipv4_prefix(&mut form.address);
                         }
                         ui.checkbox(&mut form.enabled, tr(Text::SviEnable));
                         save = ui.button(tr(Text::SubifStage)).clicked();

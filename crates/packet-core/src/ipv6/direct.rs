@@ -50,7 +50,12 @@ pub enum DirectError {
     NoNeighbor,
     NoEchoReply,
     MtuExceeded,
-    Icmp { from: Ipv6Addr, reason: IcmpError },
+    Icmp {
+        from: Ipv6Addr,
+        reason: IcmpError,
+        /// Measured from the first observed Echo transmission, never fabricated.
+        rtt: Option<Tick>,
+    },
     Frame,
     LinkLoss(ExchangeKind),
     Scheduler,
