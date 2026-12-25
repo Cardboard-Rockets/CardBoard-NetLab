@@ -710,6 +710,13 @@ fn write_modules(x: &mut Xml, n: &Node, m: &Mapping, idx: usize) -> Result<(), S
     x.close("MODULE");
     Ok(())
 }
+fn add_dhcp_exclusion(lines: &mut Vec<String>, from: Ipv4Addr, to: Ipv4Addr) {
+    lines.push(if from == to {
+        format!("ip dhcp excluded-address {from}")
+    } else {
+        format!("ip dhcp excluded-address {from} {to}")
+    });
+}
 fn ios_config(n: &Node, m: &Mapping) -> Result<Vec<String>, String> {
     let c = &n.config;
     let name = get(
@@ -745,34 +752,109 @@ fn ios_config(n: &Node, m: &Mapping) -> Result<Vec<String>, String> {
     if !v.is_null() {
         fields_only(v, &["registry", "ports", "voice_ports"])?;
     }
-    for (k, p) in object(&c["router_dhcp"]["pools"]) {
-        checked_line(k)?;
-        let network = get(p, "network", "");
-        let subnet = mask(&p["prefix"])?;
-        lines.push(format!("ip dhcp pool {k}"));
-        lines.push(format!(" network {network} {subnet}"));
-        for (key, command) in [
-            ("gateway", "default-router"),
-            ("dns", "dns-server"),
-            ("tftp_server", "option 150 ip"),
-        ] {
-            if let Some(value) = p.get(key).and_then(Value::as_str) {
-                lines.push(format!(" {command} {value}"));
-            }
-        }
-        lines.push("!".into());
-    }
     if !c["router_dhcp"].is_null() {
         fields_only(&c["router_dhcp"], &["pools", "exclusions", "reservations"])?;
-        if object(&c["router_dhcp"]["reservations"]).next().is_some() {
+        if array(&c["router_dhcp"]["reservations"]).next().is_some() {
             return Err(err(n, "DHCP reservations unsupported"));
         }
-        for e in array(&c["router_dhcp"]["exclusions"]) {
+        let router: netlab_topology::RouterDhcp =
+            serde_json::from_value(c["router_dhcp"].clone()).map_err(|e| err(n, &e.to_string()))?;
+        for (k, p) in router.pools() {
+            checked_line(k)?;
+            lines.push(format!("ip dhcp pool {k}"));
             lines.push(format!(
-                "ip dhcp excluded-address {} {}",
-                text(&e[0]),
-                text(&e[1])
+                " network {} {}",
+                p.network,
+                mask(&Value::from(p.prefix))?
             ));
+            for (value, command) in [
+                (p.gateway, "default-router"),
+                (p.dns, "dns-server"),
+                (p.tftp_server, "option 150 ip"),
+            ] {
+                if let Some(value) = value {
+                    lines.push(format!(" {command} {value}"));
+                }
+            }
+            lines.push("!".into());
+            for value in [p.gateway, p.dns].into_iter().flatten() {
+                let bits = u32::MAX << (32 - p.prefix);
+                if u32::from(value) & bits == u32::from(p.network) {
+                    add_dhcp_exclusion(&mut lines, value, value);
+                }
+            }
+        }
+        for e in router.exclusions() {
+            add_dhcp_exclusion(&mut lines, *e.start(), *e.end());
+        }
+    }
+    if m.role == "Router" {
+        let mut subnets = Vec::new();
+        for (key, p) in object(&c["dhcp_pools"]) {
+            let pool: netlab_topology::DhcpPool =
+                serde_json::from_value(p.clone()).map_err(|e| err(n, &e.to_string()))?;
+            if array(&p["reservations"]).next().is_some() {
+                return Err(err(n, "DHCP reservations unsupported"));
+            }
+            let interface = &c["interface_ipv4"][key];
+            let prefix = pool.prefix();
+            let bits = u32::MAX << (32 - prefix);
+            let network = u32::from(pool.network());
+            if !c["router_dhcp"].is_null()
+                || interface["prefix"].as_u64() != Some(u64::from(prefix))
+                || parse_ip(&interface["address"])? & bits != network
+                || mapped(m, key)?.name.is_empty()
+                || subnets
+                    .iter()
+                    .any(|&(old, old_bits)| network & (bits & old_bits) == old & (bits & old_bits))
+            {
+                return Err(err(
+                    n,
+                    "legacy DHCP pool requires an exclusive matching router interface",
+                ));
+            }
+            subnets.push((network, bits));
+            let start = u32::from(pool.start());
+            let end = start + pool.slots() - 1;
+            let broadcast = network | !bits;
+            lines.push(format!("ip dhcp pool netlab-port-{key}"));
+            lines.push(format!(
+                " network {} {}",
+                pool.network(),
+                mask(&Value::from(prefix))?
+            ));
+            for (value, command) in [
+                (pool.gateway(), "default-router"),
+                (pool.dns(), "dns-server"),
+                (pool.tftp_server(), "option 150 ip"),
+            ] {
+                if let Some(value) = value {
+                    lines.push(format!(" {command} {value}"));
+                }
+            }
+            lines.push("!".into());
+            if start > network + 1 {
+                add_dhcp_exclusion(
+                    &mut lines,
+                    Ipv4Addr::from(network + 1),
+                    Ipv4Addr::from(start - 1),
+                );
+            }
+            if end < broadcast - 1 {
+                add_dhcp_exclusion(
+                    &mut lines,
+                    Ipv4Addr::from(end + 1),
+                    Ipv4Addr::from(broadcast - 1),
+                );
+            }
+            for e in pool.exclusions() {
+                add_dhcp_exclusion(&mut lines, *e.start(), *e.end());
+            }
+            for value in [pool.gateway(), pool.dns()].into_iter().flatten() {
+                if (start..=end).contains(&u32::from(value)) {
+                    add_dhcp_exclusion(&mut lines, value, value);
+                }
+            }
         }
     }
     for (i, p) in m.ports.iter().enumerate() {
@@ -889,6 +971,31 @@ fn ios_config(n: &Node, m: &Mapping) -> Result<Vec<String>, String> {
         checked_line(l)?;
     }
     Ok(lines)
+}
+fn dns_server(x: &mut Xml, n: &Node) -> Result<(), String> {
+    let c = &n.config["dns"];
+    if c.is_null() {
+        return Ok(());
+    }
+    let config: netlab_topology::DnsConfig =
+        serde_json::from_value(c.clone()).map_err(|e| err(n, &e.to_string()))?;
+    if config.zone.has_ipv6() || config.zone.has_aliases() || config.zone.has_extra_records() {
+        return Err(err(n, "native DNS export supports IPv4 A records only"));
+    }
+    x.open("DNS_SERVER");
+    x.tag("ENABLED", u8::from(config.enabled));
+    x.open("NAMESERVER-DATABASE");
+    for (name, record) in config.zone.iter() {
+        x.open("RESOURCE-RECORD");
+        x.tag("TYPE", "A-REC");
+        x.tag("NAME", name.as_str());
+        x.tag("TTL", record.ttl);
+        x.tag("IPADDRESS", record.address);
+        x.close("RESOURCE-RECORD");
+    }
+    x.close("NAMESERVER-DATABASE");
+    x.close("DNS_SERVER");
+    Ok(())
 }
 fn dhcp_server(x: &mut Xml, n: &Node, m: &Mapping) -> Result<(), String> {
     let c = &n.config;
@@ -1174,6 +1281,7 @@ fn write_device(
         x.open("DHCP_CLIENT");
         x.empty("PORT_DATA_MAP");
         x.close("DHCP_CLIENT");
+        dns_server(x, n)?;
         dhcp_server(x, n, m)?;
     }
     x.close("ENGINE");
@@ -1621,6 +1729,7 @@ pub fn preview(project: &Project) -> Result<Preview, String> {
                 "static_routes",
                 "device_hostname",
                 "router_dhcp",
+                "dhcp_pools",
                 "dhcp_relay",
                 "voip",
             ][..],
@@ -1639,6 +1748,7 @@ pub fn preview(project: &Project) -> Result<Preview, String> {
                 "host_dns",
                 "dhcp_client",
                 "dhcp_pools",
+                "dns",
             ][..],
             "phone" => &["disabled_ports", "dhcp_client"][..],
             "hub" | "bridge" | "repeater" => &["disabled_ports"][..],
@@ -1662,6 +1772,56 @@ pub fn preview(project: &Project) -> Result<Preview, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_dns_a_records_preserve_status_name_address_and_ttl() {
+        let p = crate::open(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../practicals/PR8.5-IP-Telephony-2811.cnl"),
+        )
+        .unwrap()
+        .project;
+        let mut plan: Plan =
+            serde_json::from_value(packet_tracer::export_plan(&p).unwrap()).unwrap();
+        let server = plan.nodes.iter_mut().find(|n| n.kind == "server").unwrap();
+        server.config["dns"] = serde_json::json!({"enabled":true,"zone":[["server.lab",{"address":"8.8.8.8","ttl":60}]]});
+        let mut x = Xml(String::new());
+        dns_server(&mut x, server).unwrap();
+        assert_eq!(
+            x.0,
+            "<DNS_SERVER><ENABLED>1</ENABLED><NAMESERVER-DATABASE><RESOURCE-RECORD><TYPE>A-REC</TYPE><NAME>server.lab</NAME><TTL>60</TTL><IPADDRESS>8.8.8.8</IPADDRESS></RESOURCE-RECORD></NAMESERVER-DATABASE></DNS_SERVER>"
+        );
+        server.config["dns"]["zone"] =
+            serde_json::json!([["server.lab",{"address":"2001:db8::1","ttl":60}]]);
+        assert!(dns_server(&mut Xml(String::new()), server).is_err());
+    }
+    #[test]
+    fn router_dhcp_named_and_bounded_legacy_have_exact_ios_pool_configuration() {
+        let p = crate::open(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../practicals/PR8.5-IP-Telephony-2811.cnl"),
+        )
+        .unwrap()
+        .project;
+        let mut plan: Plan =
+            serde_json::from_value(packet_tracer::export_plan(&p).unwrap()).unwrap();
+        let n = plan.nodes.iter_mut().find(|n| n.kind == "router").unwrap();
+        let m = map(n, &mut Vec::new()).unwrap();
+        n.config = serde_json::json!({
+            "interface_ipv4": {"0":{"address":"172.0.0.1","prefix":16}},
+            "router_dhcp":{"pools":[["lab",{"network":"192.168.0.0","prefix":24,"gateway":"192.168.0.1","dns":"8.8.8.8","tftp_server":"192.168.0.1"}]],"exclusions":[["192.168.0.2","192.168.0.4"]]}
+        });
+        let lines = ios_config(n, &m).unwrap().join("\n");
+        assert!(lines.contains("ip dhcp pool lab\n network 192.168.0.0 255.255.255.0\n default-router 192.168.0.1\n dns-server 8.8.8.8\n option 150 ip 192.168.0.1"));
+        assert!(lines.contains("ip dhcp excluded-address 192.168.0.2 192.168.0.4"));
+        n.config = serde_json::json!({
+            "interface_ipv4":{"0":{"address":"172.0.0.1","prefix":16}},
+            "dhcp_pools":{"0":{"start":"172.0.0.10","slots":64,"prefix":16,"gateway":"172.0.0.1","dns":null,"exclusions":[],"tftp_server":"172.0.0.1"}}
+        });
+        let lines = ios_config(n, &m).unwrap().join("\n");
+        assert!(lines.contains("ip dhcp pool netlab-port-0\n network 172.0.0.0 255.255.0.0\n default-router 172.0.0.1\n option 150 ip 172.0.0.1"));
+        assert!(lines.contains("ip dhcp excluded-address 172.0.0.1 172.0.0.9"));
+        assert!(lines.contains("ip dhcp excluded-address 172.0.0.74 172.0.255.254"));
+    }
     #[test]
     fn standalone_candidate_files() {
         for name in ["PR8-VLAN10-20.cnl", "PR8.5-IP-Telephony-2811.cnl"] {

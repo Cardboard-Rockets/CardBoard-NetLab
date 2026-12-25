@@ -24,6 +24,7 @@ const SUPPORTED: &[&str] = &[
     "voip",
     "device_hostname",
     "dhcp_relay",
+    "dns",
 ];
 
 /// Cisco 7960 discovers CME via DHCP option 150. A saved manual SCCP role is
@@ -395,6 +396,14 @@ pub fn script_preview(project: &Project) -> Result<ScriptPreview, String> {
     for n in plan["nodes"].as_array_mut().ok_or("Invalid plan nodes")? {
         if matches!(n["kind"].as_str(), Some("bridge" | "repeater")) {
             return Err(format!("{}: use autonomous PKT for this device", n["name"]));
+        }
+        if n["config"].get("dns").is_some()
+            || n["kind"].as_str() == Some("router") && n["config"].get("dhcp_pools").is_some()
+        {
+            return Err(format!(
+                "{}: use autonomous PKT for DNS or bounded router DHCP",
+                n["name"]
+            ));
         }
         let models = n["models"].as_array_mut().ok_or("Invalid plan models")?;
         models.retain(|m| m.as_str() != Some("3650-24PS"));
