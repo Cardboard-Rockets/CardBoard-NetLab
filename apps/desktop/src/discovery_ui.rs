@@ -42,7 +42,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_discovery(node, self.candidate.clone())
             .is_err()
         {

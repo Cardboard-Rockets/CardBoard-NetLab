@@ -283,7 +283,7 @@ impl Draft {
         config.set_port(target.port, policy);
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_dtp(target.node, config)
             .is_err()
         {

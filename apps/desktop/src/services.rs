@@ -526,7 +526,7 @@ impl Workspace {
     fn set_dns(&mut self, id: NodeId, config: DnsConfig) -> bool {
         let previous = self.topology.clone();
         if self
-            .topology
+            .gui_console()
             .cli_set_running_dns_config(id, Some(config.clone()))
             .is_err()
         {
@@ -548,7 +548,7 @@ impl Workspace {
     pub(crate) fn auto_ipv4(&mut self, id: NodeId, enabled: bool) -> bool {
         let previous = self.topology.clone();
         if self
-            .topology
+            .gui_console()
             .cli_set_running_dhcp_client(id, enabled)
             .is_err()
         {
@@ -793,7 +793,7 @@ impl Dhcpv6DnsDraft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_dhcpv6_dns(end, next.clone())
             .is_err()
         {
@@ -1320,7 +1320,7 @@ impl ServerDesktop {
     fn remove_pool(workspace: &mut Workspace, end: Endpoint) {
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_dhcp_pool(end, None)
             .is_ok()
         {
@@ -1347,7 +1347,7 @@ impl ServerDesktop {
         }
         let previous = workspace.topology.clone();
         workspace
-            .topology
+            .gui_console()
             .cli_set_running_dhcp_pool(end, Some(pool))
             .map_err(|_| InvalidPool)?;
         workspace.record_if_changed(previous);

@@ -237,7 +237,7 @@ impl Draft {
             return Err(Problem::Interface);
         }
         let previous = ws.topology.clone();
-        ws.topology
+        ws.gui_console()
             .cli_set_running_nat(node, candidate)
             .map_err(|_| Problem::Interface)?;
         ws.record_if_changed(previous);

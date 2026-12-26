@@ -1456,8 +1456,8 @@ struct Workspace {
     transaction: u32,
     undo: VecDeque<Project>,
     redo: VecDeque<Project>,
-    // Ephemeral local equivalent-command log, never part of CNL/recovery.
-    config_commands: BTreeMap<NodeId, VecDeque<String>>,
+    // The local GUI and device CLI tab share authentic console sessions.
+    local_console: netlab_device_cli::console::Book,
 }
 impl Workspace {
     fn new() -> Self {
@@ -1494,7 +1494,7 @@ impl Workspace {
             transaction: 0,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
-            config_commands: BTreeMap::new(),
+            local_console: Default::default(),
         }
     }
     fn with_topology(topology: Project) -> Option<Self> {
@@ -1597,7 +1597,7 @@ impl Workspace {
             return false;
         };
         if model == Some(EquipmentModel::IpPhone) {
-            let _ = self.topology.cli_set_running_dhcp_client(id, true);
+            let _ = self.topology.set_running_dhcp_client(id, true);
         }
         self.runtime.insert(id, runtime);
         self.selected = Some(id);
@@ -1756,24 +1756,20 @@ impl Workspace {
         Ok(())
     }
 
+    fn gui_console(&mut self) -> netlab_device_cli::console::Target<'_> {
+        self.local_console.target(&mut self.topology)
+    }
+    fn console_draft(&self) -> netlab_device_cli::console::Draft {
+        self.local_console.draft(&self.topology)
+    }
+    fn commit_console_draft(&mut self, draft: netlab_device_cli::console::Draft) {
+        (self.topology, self.local_console) = draft.finish();
+    }
     fn record_if_changed(&mut self, previous: Project) {
         if self.topology != previous {
-            // GUI commands and IOS commands use the same Setting interpreter.
-            // Describe only real setting changes, never pending/rejected edits.
-            self.config_commands
-                .retain(|node, _| self.topology.node(*node).is_some());
-            for (node, _) in self.topology.nodes() {
-                let commands =
-                    netlab_device_cli::settings::diff_commands(&previous, &self.topology, node);
-                if commands.is_empty() {
-                    continue;
-                }
-                let log = self.config_commands.entry(node).or_default();
-                for command in commands {
-                    if log.len() >= 48 {
-                        log.pop_front();
-                    }
-                    log.push_back(command.chars().take(2048).collect());
+            for (node, _) in previous.nodes() {
+                if previous.powered(node) != self.topology.powered(node) {
+                    self.local_console.invalidate(node);
                 }
             }
             self.record(previous);
@@ -1812,7 +1808,7 @@ impl Workspace {
         };
         let target = target.historical(&self.topology);
         let previous = std::mem::replace(&mut self.topology, target);
-        self.config_commands.clear();
+        self.local_console.clear();
         let editor_only = Self::editor_only_change(&previous, &self.topology);
         let service_only =
             previous != self.topology && previous.same_except_application_services(&self.topology);
@@ -2010,6 +2006,41 @@ impl DeviceTerminal {
         self.transcript.push_back(line.chars().take(LINE).collect());
     }
 
+    fn local_prompt_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        workspace: &mut Workspace,
+        id: NodeId,
+        locale: Locale,
+        probe: Option<&netlab_packet_core::EchoSession>,
+    ) {
+        if workspace.topology.powered(id) != Some(true) {
+            workspace.local_console.invalidate(id);
+            self.prompt_ui(ui, workspace, id, locale, probe);
+            return;
+        }
+        self.session = workspace.local_console.session(&workspace.topology, id);
+        self.initialized = true;
+        for event in workspace.local_console.drain(id) {
+            if let Some(command) = event.remember {
+                self.editor.remember(&command);
+            }
+            self.append(format!("{} {}", event.prompt, event.display));
+            match event.result {
+                Ok(output) => {
+                    for line in output.lines() {
+                        self.append(line.into());
+                    }
+                }
+                Err(error) => self.append(terminal_error(error, locale)),
+            }
+        }
+        self.prompt_ui(ui, workspace, id, locale, probe);
+        workspace
+            .local_console
+            .update_session(&workspace.topology, id, self.session.clone());
+    }
+
     fn prompt_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -2028,14 +2059,6 @@ impl DeviceTerminal {
         if !self.initialized {
             self.session = netlab_device_cli::Session::console(&workspace.topology, id);
             self.initialized = true;
-        }
-        if self.remote.is_none()
-            && !self.session.authentication_pending()
-            && let Some(commands) = workspace.config_commands.remove(&id)
-        {
-            for command in commands {
-                self.append(format!("[GUI] {command}"));
-            }
         }
         let salt = ("device-terminal", id.get());
         let prompt = self
@@ -2207,7 +2230,29 @@ impl DeviceTerminal {
                         && let Some(plan) = self.config_plan.take()
                     {
                         let before = workspace.topology.clone();
-                        match plan.apply(&mut workspace.topology) {
+                        let result =
+                            if netlab_device_cli::export_config(&workspace.topology, id, false)
+                                .ok()
+                                .as_deref()
+                                != Some(plan.before())
+                            {
+                                Err(netlab_device_cli::ConfigError::StalePreview)
+                            } else {
+                                workspace
+                                    .gui_console()
+                                    .submit(
+                                        id,
+                                        netlab_device_cli::settings::Setting::Import(
+                                            plan.after().to_owned(),
+                                        ),
+                                    )
+                                    .map_err(|_| {
+                                        netlab_device_cli::ConfigError::Device(
+                                            netlab_device_cli::ErrorKind::ConfigurationRejected,
+                                        )
+                                    })
+                            };
+                        match result {
                             Ok(()) => {
                                 workspace.record_if_changed(before);
                                 self.config_notice = Some(Text::ConfigApplied);
@@ -2364,21 +2409,25 @@ impl DeviceTerminal {
                 }
             }
             Err(error) => {
-                let message = match (error.kind, locale) {
-                    (netlab_device_cli::ErrorKind::InvalidDhcpReservation, Locale::Ru) => format!(
-                        "Неверный резерв DHCP: проверьте доступность IPv4 и MAC в формате hhhh.hhhh.hhhh; столбец {}",
-                        error.column
-                    ),
-                    (netlab_device_cli::ErrorKind::InvalidDhcpReservation, _) => format!(
-                        "Invalid DHCP reservation: check the available IPv4 and hhhh.hhhh.hhhh MAC; column {}",
-                        error.column
-                    ),
-                    (_, Locale::Ru) => format!("Ошибка {:?}, столбец {}", error.kind, error.column),
-                    _ => format!("Error {:?}, column {}", error.kind, error.column),
-                };
+                let message = terminal_error(error, locale);
                 self.append(message);
             }
         }
+    }
+}
+
+fn terminal_error(error: netlab_device_cli::Error, locale: Locale) -> String {
+    match (error.kind, locale) {
+        (netlab_device_cli::ErrorKind::InvalidDhcpReservation, Locale::Ru) => format!(
+            "Неверный резерв DHCP: проверьте доступность IPv4 и MAC в формате hhhh.hhhh.hhhh; столбец {}",
+            error.column
+        ),
+        (netlab_device_cli::ErrorKind::InvalidDhcpReservation, _) => format!(
+            "Invalid DHCP reservation: check the available IPv4 and hhhh.hhhh.hhhh MAC; column {}",
+            error.column
+        ),
+        (_, Locale::Ru) => format!("Ошибка {:?}, столбец {}", error.kind, error.column),
+        _ => format!("Error {:?}, column {}", error.kind, error.column),
     }
 }
 
@@ -3880,7 +3929,7 @@ impl Desktop {
                                             let value = draft.input.trim();
                                             draft.invalid = self
                                                 .workspace
-                                                .topology
+                                                .gui_console()
                                                 .cli_set_running_hostname(
                                                     id,
                                                     (!value.is_empty()).then(|| value.to_owned()),
@@ -3951,7 +4000,7 @@ impl Desktop {
                                                 let previous = self.workspace.topology.clone();
                                                 let _ = self
                                                     .workspace
-                                                    .topology
+                                                    .gui_console()
                                                     .cli_set_running_port(endpoint, enabled);
                                                 self.workspace.record_if_changed(previous);
                                             }
@@ -3997,7 +4046,7 @@ impl Desktop {
                                                     draft.invalid = parse_ipv4(&draft.input)
                                                         .and_then(|value| {
                                                             self.workspace
-                                                                .topology
+                                                                .gui_console()
                                                                 .cli_set_running_interface_ipv4(
                                                                     endpoint, value,
                                                                 )
@@ -4037,7 +4086,7 @@ impl Desktop {
                                                             self.workspace.topology.clone();
                                                         if self
                                                             .workspace
-                                                            .topology
+                                                            .gui_console()
                                                             .cli_set_running_copper(
                                                                 endpoint, updated,
                                                             )
@@ -4088,7 +4137,7 @@ impl Desktop {
                                                     let previous = self.workspace.topology.clone();
                                                     if self
                                                         .workspace
-                                                        .topology
+                                                        .gui_console()
                                                         .cli_set_running_clock(endpoint, rate)
                                                         .is_ok()
                                                     {
@@ -4150,13 +4199,16 @@ impl Desktop {
                                     ui.weak(tr(Text::StartupScope));
                                     if ui.button(tr(Text::SaveStartup)).clicked() {
                                         let previous = self.workspace.topology.clone();
-                                        let _ =
-                                            self.workspace.topology.cli_copy_running_to_startup(id);
+                                        let _ = self
+                                            .workspace
+                                            .gui_console()
+                                            .cli_copy_running_to_startup(id);
                                         self.workspace.record_if_changed(previous);
                                     }
                                     if ui.button(tr(Text::RestoreStartup)).clicked() {
                                         let previous = self.workspace.topology.clone();
-                                        let _ = self.workspace.topology.cli_restore_startup(id);
+                                        let _ =
+                                            self.workspace.gui_console().cli_restore_startup(id);
                                         self.ipv4_edit = None;
                                         self.workspace.record_if_changed(previous);
                                     }
@@ -6152,7 +6204,7 @@ impl Desktop {
                     return;
                 }
                 if mode == 4 && !supports_cli {
-                    terminals.entry(id).or_default().prompt_ui(
+                    terminals.entry(id).or_default().local_prompt_ui(
                         ui,
                         workspace,
                         id,
@@ -6255,7 +6307,7 @@ impl Desktop {
                     return;
                 }
                 if supports_cli && mode == 1 {
-                    terminals.entry(id).or_default().prompt_ui(
+                    terminals.entry(id).or_default().local_prompt_ui(
                         ui,
                         workspace,
                         id,
@@ -6709,14 +6761,14 @@ mod tests {
         };
         let before = ws.topology.clone();
         let address = netlab_topology::HostIpv4::new("10.0.0.10".parse().unwrap(), 24).unwrap();
-        ws.topology
+        ws.gui_console()
             .cli_set_running_host_ipv4(pc, Some(address))
             .unwrap();
-        ws.topology
+        ws.gui_console()
             .cli_set_running_host_gateway(pc, Some("10.0.0.1".parse().unwrap()))
             .unwrap();
         use netlab_topology::wireless;
-        ws.topology
+        ws.gui_console()
             .cli_set_running_wireless(
                 pc,
                 Some(wireless::Config {
@@ -6729,7 +6781,12 @@ mod tests {
             )
             .unwrap();
         ws.record_if_changed(before.clone());
-        let log = ws.config_commands.get(&pc).unwrap();
+        let log = ws
+            .local_console
+            .drain(pc)
+            .into_iter()
+            .map(|event| event.display)
+            .collect::<Vec<_>>();
         assert!(
             log.iter()
                 .any(|line| line == "netlab set wireless [redacted]")
@@ -6748,7 +6805,7 @@ mod tests {
             ws.topology.host_ipv4(pc, false),
             before.host_ipv4(pc, false)
         );
-        assert!(ws.config_commands.is_empty());
+        assert!(ws.local_console.drain(pc).is_empty());
         let mut page = DevicePage::new(Profile::Server, None);
         page.mode = 4;
         assert!(page.valid_mode());

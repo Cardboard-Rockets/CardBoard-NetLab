@@ -471,7 +471,7 @@ impl AdvertisementDraft {
 fn apply_advertisement(workspace: &mut Workspace, at: Endpoint, value: Option<Discovery>) -> bool {
     let previous = workspace.topology.clone();
     if workspace
-        .topology
+        .gui_console()
         .cli_set_running_ipv6_discovery(at, value)
         .is_err()
     {
@@ -517,7 +517,7 @@ fn parse_network(value: &str) -> Option<Network> {
 fn apply_interface(workspace: &mut Workspace, at: Endpoint, config: Option<Interface>) -> bool {
     let previous = workspace.topology.clone();
     if workspace
-        .topology
+        .gui_console()
         .cli_set_running_interface_ipv6(at, config)
         .is_err()
     {
@@ -530,7 +530,7 @@ fn apply_interface(workspace: &mut Workspace, at: Endpoint, config: Option<Inter
 fn save_table(workspace: &mut Workspace, node: NodeId, table: RouteTable) -> bool {
     let previous = workspace.topology.clone();
     if workspace
-        .topology
+        .gui_console()
         .cli_set_running_ipv6_routes(node, table)
         .is_err()
     {
