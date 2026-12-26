@@ -26,6 +26,7 @@ mod ipv6_host;
 mod ipv6_ui;
 mod mail_client_ui;
 mod mail_server_ui;
+mod management_ui;
 mod minimap;
 mod nat_ui;
 mod ntp_client_ui;
@@ -2591,6 +2592,7 @@ impl DevicePage {
             }
             3 => self.profile == Profile::Router,
             4 => !matches!(self.profile, Profile::Router | Profile::Switch),
+            5 => matches!(self.profile, Profile::Router | Profile::Switch),
             _ => false,
         }
     }
@@ -2616,6 +2618,7 @@ struct Desktop {
     terminals: BTreeMap<NodeId, DeviceTerminal>,
     voip_editors: BTreeMap<NodeId, voip_ui::Editor>,
     router_configs: BTreeMap<NodeId, router_config_ui::Editor>,
+    management_editors: BTreeMap<NodeId, management_ui::Editor>,
     vlan_drafts: BTreeMap<NodeId, vlan::Draft>,
     discovery_drafts: BTreeMap<NodeId, discovery_ui::Draft>,
     port_security_drafts: BTreeMap<NodeId, port_security_ui::Draft>,
@@ -2714,6 +2717,7 @@ impl Desktop {
             device_pages: Default::default(),
             voip_editors: BTreeMap::new(),
             router_configs: BTreeMap::new(),
+            management_editors: BTreeMap::new(),
             vlan_drafts: Default::default(),
             discovery_drafts: Default::default(),
             port_security_drafts: Default::default(),
@@ -4370,6 +4374,7 @@ impl Desktop {
         self.terminals.clear();
         self.voip_editors.clear();
         self.router_configs.clear();
+        self.management_editors.clear();
         self.vlan_drafts.clear();
         self.discovery_drafts.clear();
         self.port_security_drafts.clear();
@@ -6035,6 +6040,9 @@ impl Desktop {
         self.router_configs
             .retain(|id, _| workspace.topology.node(*id).is_some());
         let router_configs = &mut self.router_configs;
+        self.management_editors
+            .retain(|id, _| workspace.topology.node(*id).is_some());
+        let management_editors = &mut self.management_editors;
         self.tree_drafts
             .retain(|id, _| workspace.topology.node(*id).is_some());
         let tree_drafts = &mut self.tree_drafts;
@@ -6188,6 +6196,9 @@ impl Desktop {
                             if supports_cli || is_pc || is_server || is_ap {
                                 ui.selectable_value(&mut mode, 2, tr("Config", "Настройка"));
                             }
+                            if supports_cli {
+                                ui.selectable_value(&mut mode, 5, tr("Access", "Доступ"));
+                            }
                             if !supports_cli {
                                 ui.selectable_value(&mut mode, 4, "CLI")
                                     .on_hover_text(locale.get(Text::DeviceTerminal));
@@ -6225,6 +6236,15 @@ impl Desktop {
                             crate::physical_ui::show(ui, workspace, id, locale);
                         });
                     }
+                    return;
+                }
+                if mode == 5 && supports_cli {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        management_editors
+                            .entry(id)
+                            .or_default()
+                            .show(ui, workspace, id, locale);
+                    });
                     return;
                 }
                 if mode == 4 && !supports_cli {

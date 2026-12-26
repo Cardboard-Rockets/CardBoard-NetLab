@@ -669,6 +669,10 @@ fn native_commands(
                 }
             }
         }
+        Management(value) => {
+            let old = project.management(node, false).cloned().unwrap_or_default();
+            body.push_str(&management_diff(&old, value));
+        }
         Acl(value) => {
             use topo::acl::{Direction, Kind};
             if let Some(old) = project.acl(node, false) {
@@ -815,6 +819,142 @@ fn native_commands(
         .map(|line| line.trim().to_owned())
         .collect();
     Some(Native { global, lines })
+}
+
+/// Native IOS-like commands for changes from the management form. The caller
+/// still runs the entire sequence through Session and checks exact equivalence
+/// with the canonical setting before selecting it.
+fn management_diff(old: &topo::management::Config, new: &topo::management::Config) -> String {
+    use std::fmt::Write as _;
+    use topo::management::{Line, Login, Secret, Transport, VtyPolicy};
+    fn credential(out: &mut String, keyword: &str, old: &Option<Secret>, new: &Option<Secret>) {
+        if old != new {
+            if let Some(secret) = new {
+                let _ = writeln!(out, "{keyword} nlhash {}", secret.digest());
+            } else {
+                let _ = writeln!(out, "no {keyword}");
+            }
+        }
+    }
+    fn line_delta(out: &mut String, before: &Line, after: &Line) {
+        credential(out, "password", &before.password, &after.password);
+        if before.login != after.login {
+            let _ = writeln!(
+                out,
+                "{}",
+                match after.login {
+                    Login::None => "no login",
+                    Login::Password => "login",
+                    Login::Local => "login local",
+                }
+            );
+        }
+    }
+    fn vty_delta(before: &VtyPolicy, after: &VtyPolicy) -> String {
+        let mut commands = String::new();
+        line_delta(&mut commands, &before.line, &after.line);
+        if before.transport != after.transport {
+            let _ = writeln!(
+                commands,
+                "transport input {}",
+                match after.transport {
+                    Transport::None => "none",
+                    Transport::Telnet => "telnet",
+                    Transport::Ssh => "ssh",
+                    Transport::Both => "ssh telnet",
+                }
+            );
+        }
+        if before.access_class != after.access_class {
+            if let Some(id) = &after.access_class {
+                let _ = writeln!(commands, "access-class {id} in");
+            } else if let Some(id) = &before.access_class {
+                let _ = writeln!(commands, "no access-class {id} in");
+            }
+        }
+        commands
+    }
+    fn section(out: &mut String, label: &str, section: &str) {
+        if !section.is_empty() {
+            let _ = writeln!(out, "{label}\n{section}exit");
+        }
+    }
+    let mut out = String::new();
+    credential(
+        &mut out,
+        "enable password",
+        &old.enable_password,
+        &new.enable_password,
+    );
+    credential(
+        &mut out,
+        "enable secret",
+        &old.enable_secret,
+        &new.enable_secret,
+    );
+    for name in old.users.keys() {
+        if !new.users.contains_key(name) {
+            let _ = writeln!(out, "no username {name}");
+        }
+    }
+    for (name, user) in &new.users {
+        if old.users.get(name) != Some(user) {
+            let _ = writeln!(
+                out,
+                "username {name} privilege {} secret nlhash {}",
+                user.privilege,
+                user.password.digest()
+            );
+        }
+    }
+    if old.domain != new.domain {
+        if let Some(domain) = &new.domain {
+            let _ = writeln!(out, "ip domain-name {domain}");
+        } else {
+            out.push_str("no ip domain-name\n");
+        }
+    }
+    if old.ssh_keys != new.ssh_keys {
+        if new.ssh_keys {
+            out.push_str("crypto key generate rsa modulus 1024\n");
+        } else {
+            out.push_str("crypto key zeroize rsa\n");
+        }
+    }
+    if old.gateway != new.gateway {
+        if let Some(gateway) = new.gateway {
+            let _ = writeln!(out, "ip default-gateway {gateway}");
+        } else {
+            out.push_str("no ip default-gateway\n");
+        }
+    }
+    for (label, before, after) in [
+        ("line console 0", &old.console, &new.console),
+        ("line aux 0", &old.aux, &new.aux),
+    ] {
+        let mut commands = String::new();
+        line_delta(&mut commands, before, after);
+        section(&mut out, label, &commands);
+    }
+    let mut first = 0;
+    while first <= 15 {
+        let delta = vty_delta(
+            &old.vty_policy(first).expect("valid VTY"),
+            &new.vty_policy(first).expect("valid VTY"),
+        );
+        let mut last = first;
+        while last < 15
+            && vty_delta(
+                &old.vty_policy(last + 1).expect("valid VTY"),
+                &new.vty_policy(last + 1).expect("valid VTY"),
+            ) == delta
+        {
+            last += 1;
+        }
+        section(&mut out, &format!("line vty {first} {last}"), &delta);
+        first = last + 1;
+    }
+    out
 }
 
 #[cfg(test)]
