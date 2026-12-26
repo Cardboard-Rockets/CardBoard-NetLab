@@ -2632,8 +2632,9 @@ mod tests {
         let layout = project.node(node).unwrap().ports();
         assert_eq!(
             layout.iter().map(|(id, _)| id).collect::<Vec<_>>(),
-            [0, 1, 2, 5, 6]
+            [0, 1, 2, 5, 6, 7]
         );
+        assert_eq!(layout.get(7).unwrap().name, "GigabitEthernet0/0/2");
         assert!(layout.get(3).is_none());
         assert_eq!(layout.get(6).unwrap().name, "Serial0/2/1");
         assert_eq!(layout.get(5).unwrap().medium, Medium::Serial);
