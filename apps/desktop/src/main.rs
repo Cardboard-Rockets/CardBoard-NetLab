@@ -6,6 +6,7 @@ mod branding;
 mod canvas_ui;
 mod desktop_icons;
 mod device_files_ui;
+mod device_panels;
 mod dhcp_relay_ui;
 mod dhcp_snooping_ui;
 mod dhcpv6_lease_ui;
@@ -5262,22 +5263,24 @@ impl eframe::App for Desktop {
             self.pending_file = Some(FileAction::Quit);
         }
 
-        let redo = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-        if ctx.input_mut(|input| input.consume_key(redo, Key::Z)) {
-            self.history(true);
-        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
-            self.history(false);
-        }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
-            self.save(false);
-        }
-        if self.pending_file.is_none()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::F))
-        {
-            self.topology_search.toggle();
-        }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F6)) {
-            self.step();
+        if !device_panels::owns_keyboard(ctx, &self.device_windows) {
+            let redo = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+            if ctx.input_mut(|input| input.consume_key(redo, Key::Z)) {
+                self.history(true);
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
+                self.history(false);
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+                self.save(false);
+            }
+            if self.pending_file.is_none()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::F))
+            {
+                self.topology_search.toggle();
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F6)) {
+                self.step();
+            }
         }
         if self.workspace.tick_phone_boot() {
             ctx.request_repaint();
@@ -5437,6 +5440,7 @@ impl eframe::App for Desktop {
                 {
                     self.appearance_settings.open();
                 }
+                self.device_panel_switcher(ui);
                 ui.separator();
                 if ui.button(self.locale.get(Text::EchoLab)).clicked() {
                     self.lab_open = true;
@@ -5497,6 +5501,7 @@ impl eframe::App for Desktop {
                 ui.label(self.locale.get(notice));
             }
         });
+        let device_panel_area = ctx.available_rect();
         self.catalog(ctx);
         self.inspector(ctx);
         self.canvas(ctx);
@@ -5644,6 +5649,97 @@ impl eframe::App for Desktop {
         if self.allow_close && !self.recovery.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.show_device_panels(ctx, device_panel_area);
+    }
+}
+
+impl Desktop {
+    fn open_device_panel(&mut self, id: NodeId) {
+        if self.workspace.topology.node(id).is_some() {
+            self.device_windows.insert(id);
+            self.focus_device_window = Some(id);
+        }
+    }
+
+    fn close_device_panel(&mut self, id: NodeId) {
+        self.device_windows.remove(&id);
+        if self.focus_device_window == Some(id) {
+            self.focus_device_window = None;
+        }
+        if let Some(computer) = self.computers.get_mut(&id) {
+            computer.cancel_transfers();
+        }
+    }
+
+    fn device_panel_switcher(&mut self, ui: &mut egui::Ui) {
+        let tr = |a, b| services::label(self.locale, a, b);
+        self.device_windows
+            .retain(|id| self.workspace.topology.node(*id).is_some());
+        if self.device_windows.is_empty() {
+            return;
+        }
+        let mut focus = None;
+        let mut close = None;
+        let mut close_all = false;
+        ui.menu_button(
+            format!(
+                "{} ({})",
+                tr("Device panels", "Окна устройств"),
+                self.device_windows.len()
+            ),
+            |ui| {
+                ui.label(tr(
+                    "Bring a device panel to front",
+                    "Вывести окно устройства на передний план",
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for &id in &self.device_windows {
+                            let Some(node) = self.workspace.topology.node(id) else {
+                                continue;
+                            };
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(format!("{} · #{}", node.name, id.get()))
+                                    .clicked()
+                                {
+                                    focus = Some(id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text(tr("Close panel", "Закрыть окно"))
+                                    .clicked()
+                                {
+                                    close = Some(id);
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                if ui
+                    .button(tr("Close all panels", "Закрыть все окна"))
+                    .clicked()
+                {
+                    close_all = true;
+                    ui.close();
+                }
+            },
+        );
+        if close_all {
+            for id in std::mem::take(&mut self.device_windows) {
+                self.close_device_panel(id);
+            }
+        } else if let Some(id) = close {
+            self.close_device_panel(id);
+        } else if let Some(id) = focus {
+            self.open_device_panel(id);
+        }
+    }
+
+    fn show_device_panels(&mut self, ctx: &Context, panel_area: egui::Rect) {
+        let locale = self.locale;
         self.terminals
             .retain(|id, _| self.workspace.topology.node(*id).is_some());
         self.hostname_drafts
@@ -5706,12 +5802,25 @@ impl eframe::App for Desktop {
             .retain(|id, _| workspace.topology.node(*id).is_some());
         let device_pages = &mut self.device_pages;
         let focus = self.focus_device_window.take();
+        if focus.is_some() {
+            ctx.memory_mut(|mem| {
+                if let Some(previous) = mem.focused() {
+                    mem.surrender_focus(previous);
+                }
+            });
+        }
         let pdu_valid = self.pdu_revision == workspace.revision;
         let mut probe = self.pdu_session.as_mut().filter(|_| pdu_valid);
         let mut completed_probe = self.pdu_completed.as_mut().filter(|_| pdu_valid);
-        self.device_windows.retain(|&id| {
+        let mut activation_drawn = false;
+        let mut order: Vec<_> = self.device_windows.iter().copied().collect();
+        // When an explicit activation is requested, render that terminal last.
+        // Another newly opened/initializing terminal must not steal its focus.
+        order.sort_by_key(|id| Some(*id) == focus);
+        for id in order {
             let Some(node) = workspace.topology.node(id) else {
-                return false;
+                self.device_windows.remove(&id);
+                continue;
             };
             let name = node.name.clone();
             let supports_cli = matches!(node.profile, Profile::Router | Profile::Switch);
@@ -5726,374 +5835,646 @@ impl eframe::App for Desktop {
                 .entry(id)
                 .or_insert_with(|| DevicePage::new(node.profile, node.model));
             page.reconcile(node.profile, node.model);
-            !ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of(("device", id.get())),
-                egui::ViewportBuilder::default()
-                    .with_title(&name)
-                    .with_inner_size(if is_router {
-                        [840.0, 660.0]
-                    } else if is_server || supports_cli || is_pc || is_phone || is_ap {
-                        [650.0, 500.0]
+            let focused = focus == Some(id);
+            let mut shown = true;
+            let mut close = false;
+            let preferred = if is_router {
+                egui::vec2(840.0, 660.0)
+            } else if is_server || supports_cli || is_pc || is_phone || is_ap {
+                egui::vec2(650.0, 500.0)
+            } else {
+                egui::vec2(420.0, 320.0)
+            };
+            let mut content = |ui: &mut egui::Ui| {
+                // egui performs an invisible sizing pass the first time a
+                // floating Window is created. Do not lose the activation
+                // there: wait for a genuinely interactive content pass.
+                if focused && !ui.is_sizing_pass() {
+                    activation_drawn = true;
+                    if let Some(terminal) = terminals.get_mut(&id) {
+                        terminal.editor.refocus();
+                    }
+                    if let Some(computer) = computers.get_mut(&id) {
+                        computer.refocus_terminal();
+                    }
+                }
+                let tr = |en, ru| services::label(locale, en, ru);
+                let mut mode = page.mode;
+                let old_mode = mode;
+                egui::Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .corner_radius(5)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.heading(&name).on_hover_text(format!(
+                                "{} #{}",
+                                locale.get(Text::Device),
+                                id.get()
+                            ));
+                            let powered = workspace.topology.powered(id) == Some(true);
+                            let color = if powered {
+                                Color32::from_rgb(91, 182, 135)
+                            } else {
+                                ui.visuals().warn_fg_color
+                            };
+                            ui.colored_label(
+                                color,
+                                if powered {
+                                    tr("On", "Вкл.")
+                                } else {
+                                    tr("Off", "Выкл.")
+                                },
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    close |= ui.button(locale.get(Text::Close)).clicked();
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut mode, 0, tr("Physical", "Оборудование"));
+                            if supports_cli {
+                                ui.selectable_value(&mut mode, 1, "CLI")
+                                    .on_hover_text(locale.get(Text::DeviceTerminal));
+                            } else if is_pc {
+                                ui.selectable_value(&mut mode, 1, tr("Desktop", "Рабочий стол"));
+                            } else if is_server {
+                                ui.selectable_value(&mut mode, 1, tr("Services", "Службы"));
+                            }
+                            if supports_cli || is_pc || is_server || is_ap {
+                                ui.selectable_value(&mut mode, 2, tr("Config", "Настройка"));
+                            }
+                            if is_router {
+                                ui.selectable_value(
+                                    &mut mode,
+                                    3,
+                                    tr("Voice / Wi-Fi", "Телефония / Wi-Fi"),
+                                );
+                            }
+                        });
+                    });
+                if close {
+                    return;
+                }
+                ui.add_space(7.0);
+                page.mode = mode;
+                if old_mode != mode {
+                    if let Some(terminal) = terminals.get_mut(&id) {
+                        terminal.editor.refocus();
+                    }
+                    if is_pc && mode != 1 {
+                        computers.entry(id).or_default().cancel_transfers();
+                    }
+                }
+                if mode == 0 {
+                    if is_phone {
+                        voip_editors
+                            .entry(id)
+                            .or_default()
+                            .show_phone(ui, workspace, id, locale);
                     } else {
-                        [420.0, 320.0]
-                    })
-                    .with_min_inner_size([355.0, 240.0]),
-                |dialog, class| {
-                    if dialog.input(|i| i.viewport().close_requested()) {
-                        if let Some(computer) = computers.get_mut(&id) {
-                            computer.cancel_transfers();
-                        }
-                        return true;
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            crate::physical_ui::show(ui, workspace, id, locale);
+                        });
                     }
-                    let mut close = false;
-                    if focus == Some(id) && class != egui::ViewportClass::Embedded {
-                        dialog.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    return;
+                }
+                if is_ap {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        wireless_editors
+                            .entry(id)
+                            .or_default()
+                            .show(ui, workspace, id, locale);
+                    });
+                    return;
+                }
+                if is_pc {
+                    let computer = computers.entry(id).or_default();
+                    if mode == 2 {
+                        computer.show_ip_tab(ui, workspace, id, locale);
+                    } else {
+                        computer.show(
+                            ui,
+                            workspace,
+                            id,
+                            locale,
+                            probe.as_deref(),
+                            voip_editors.entry(id).or_default(),
+                            wireless_editors.entry(id).or_default(),
+                        );
                     }
-                    let mut content = |ui: &mut egui::Ui| {
-                        let tr = |en, ru| services::label(locale, en, ru);
-                        let mut mode = page.mode;
-                        let old_mode = mode;
-                        egui::Frame::new()
-                            .fill(ui.visuals().faint_bg_color)
-                            .corner_radius(5)
-                            .inner_margin(egui::Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.heading(&name).on_hover_text(format!(
-                                        "{} #{}",
-                                        locale.get(Text::Device),
-                                        id.get()
-                                    ));
-                                    let powered = workspace.topology.powered(id) == Some(true);
-                                    let color = if powered {
-                                        Color32::from_rgb(91, 182, 135)
-                                    } else {
-                                        ui.visuals().warn_fg_color
-                                    };
-                                    ui.colored_label(
-                                        color,
-                                        if powered {
-                                            tr("On", "Вкл.")
-                                        } else {
-                                            tr("Off", "Выкл.")
-                                        },
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            close |= ui.button(locale.get(Text::Close)).clicked();
-                                        },
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.selectable_value(
-                                        &mut mode,
-                                        0,
-                                        tr("Physical", "Оборудование"),
-                                    );
-                                    if supports_cli {
-                                        ui.selectable_value(&mut mode, 1, "CLI")
-                                            .on_hover_text(locale.get(Text::DeviceTerminal));
-                                    } else if is_pc {
-                                        ui.selectable_value(
-                                            &mut mode,
-                                            1,
-                                            tr("Desktop", "Рабочий стол"),
-                                        );
-                                    } else if is_server {
-                                        ui.selectable_value(&mut mode, 1, tr("Services", "Службы"));
-                                    }
-                                    if supports_cli || is_pc || is_server || is_ap {
-                                        ui.selectable_value(
-                                            &mut mode,
-                                            2,
-                                            tr("Config", "Настройка"),
-                                        );
-                                    }
-                                    if is_router {
-                                        ui.selectable_value(
-                                            &mut mode,
-                                            3,
-                                            tr("Voice / Wi-Fi", "Телефония / Wi-Fi"),
-                                        );
-                                    }
-                                });
-                            });
-                        if close {
-                            if let Some(computer) = computers.get_mut(&id) {
-                                computer.cancel_transfers();
-                            }
-                            return;
+                    return;
+                }
+                if is_server {
+                    let server = servers.entry(id).or_default();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if mode == 2 {
+                            server.show_network(ui, workspace, id, locale);
+                        } else {
+                            server.show(ui, workspace, id, locale);
                         }
-                        ui.add_space(7.0);
-                        page.mode = mode;
-                        if old_mode != mode {
-                            if let Some(terminal) = terminals.get_mut(&id) {
-                                terminal.editor.refocus();
-                            }
-                            if is_pc && mode != 1 {
-                                computers.entry(id).or_default().cancel_transfers();
-                            }
-                        }
-                        if mode == 0 {
-                            if is_phone {
-                                voip_editors
-                                    .entry(id)
-                                    .or_default()
-                                    .show_phone(ui, workspace, id, locale);
-                            } else {
+                    });
+                    return;
+                }
+                if is_router && mode == 3 {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        router_configs
+                            .entry(id)
+                            .or_default()
+                            .show_voice(ui, workspace, id, locale);
+                        wireless_editors
+                            .entry(id)
+                            .or_default()
+                            .show(ui, workspace, id, locale);
+                    });
+                    return;
+                }
+                if is_router && mode == 2 {
+                    use router_config_ui::{Advanced, Page};
+                    let cfg = router_configs.entry(id).or_default();
+                    cfg.navigation(ui, workspace, id, locale);
+                    ui.add_space(6.0);
+                    if cfg.page == Page::Advanced {
+                        cfg.advanced_navigation(ui, locale);
+                        match cfg.advanced {
+                            Advanced::Protocols => cfg.show(ui, workspace, id, locale),
+                            Advanced::Subinterfaces => {
                                 egui::ScrollArea::vertical().show(ui, |ui| {
-                                    crate::physical_ui::show(ui, workspace, id, locale);
+                                    subinterface_drafts
+                                        .entry(id)
+                                        .or_default()
+                                        .show(ui, workspace, id, locale);
                                 });
                             }
-                            return;
+                            Advanced::Discovery => {
+                                egui::ScrollArea::vertical().show(ui, |ui| {
+                                    discovery_drafts
+                                        .entry(id)
+                                        .or_default()
+                                        .show(ui, workspace, id, locale);
+                                    discovery_monitor.show(ui, workspace, id, locale);
+                                });
+                            }
+                            Advanced::Files => terminals
+                                .entry(id)
+                                .or_default()
+                                .configuration_ui(ui, workspace, id, locale),
                         }
-                        if is_ap {
+                    } else {
+                        cfg.show(ui, workspace, id, locale);
+                    }
+                    return;
+                }
+                if supports_cli && mode == 1 {
+                    terminals.entry(id).or_default().prompt_ui(
+                        ui,
+                        workspace,
+                        id,
+                        locale,
+                        probe.as_deref(),
+                    );
+                    return;
+                }
+                if supports_cli {
+                    let terminal = terminals.entry(id).or_default();
+                    let discovery = discovery_drafts.entry(id).or_default();
+                    let draft = is_switch.then(|| vlan_drafts.entry(id).or_default());
+                    let tree = is_switch.then(|| tree_drafts.entry(id).or_default());
+                    let mut aggregation =
+                        is_switch.then(|| aggregation_drafts.entry(id).or_default());
+                    let mut draft = draft;
+                    let mut tree = tree;
+                    let mut security =
+                        is_switch.then(|| port_security_drafts.entry(id).or_default());
+                    let mut subifs =
+                        (!is_switch).then(|| subinterface_drafts.entry(id).or_default());
+                    let mut svis = supports_svi.then(|| svi_drafts.entry(id).or_default());
+                    let mut tab = if subifs.as_ref().is_some_and(|p| p.open)
+                        || svis.as_ref().is_some_and(|p| p.open)
+                    {
+                        7
+                    } else if security.as_ref().is_some_and(|p| p.open) {
+                        6
+                    } else if discovery.open {
+                        5
+                    } else if aggregation.as_ref().is_some_and(|panel| panel.open) {
+                        4
+                    } else if tree.as_ref().is_some_and(|tree| tree.open) {
+                        3
+                    } else if draft.as_ref().is_some_and(|draft| draft.open) {
+                        2
+                    } else {
+                        1
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut tab, 1, locale.get(Text::ConfigTab));
+                        if is_switch {
+                            ui.selectable_value(&mut tab, 2, locale.get(Text::VlanTab));
+                            ui.selectable_value(&mut tab, 3, locale.get(Text::TreeTab));
+                            ui.selectable_value(&mut tab, 4, locale.get(Text::AggTab));
+                            ui.selectable_value(&mut tab, 6, locale.get(Text::PortSecTab));
+                        }
+                        if !is_switch || supports_svi {
+                            ui.selectable_value(&mut tab, 7, locale.get(Text::SubifTab));
+                        }
+                        ui.selectable_value(&mut tab, 5, locale.get(Text::DiscoveryTab));
+                    });
+                    ui.separator();
+                    terminal.config_open = tab == 1;
+                    discovery.open = tab == 5;
+                    if let Some(panel) = svis.as_mut() {
+                        panel.open = tab == 7;
+                        if panel.open {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                wireless_editors
-                                    .entry(id)
-                                    .or_default()
-                                    .show(ui, workspace, id, locale);
-                            });
-                            return;
-                        }
-                        if is_pc {
-                            let computer = computers.entry(id).or_default();
-                            if mode == 2 {
-                                computer.show_ip_tab(ui, workspace, id, locale);
-                            } else {
-                                computer.show(
+                                panel.show(
                                     ui,
                                     workspace,
                                     id,
                                     locale,
-                                    probe.as_deref(),
-                                    voip_editors.entry(id).or_default(),
-                                    wireless_editors.entry(id).or_default(),
+                                    probe.as_deref().or(completed_probe.as_deref()),
                                 );
-                            }
-                            return;
-                        }
-                        if is_server {
-                            let server = servers.entry(id).or_default();
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                if mode == 2 {
-                                    server.show_network(ui, workspace, id, locale);
-                                } else {
-                                    server.show(ui, workspace, id, locale);
-                                }
                             });
                             return;
                         }
-                        if is_router && mode == 3 {
+                    }
+                    if let Some(panel) = subifs.as_mut() {
+                        panel.open = tab == 7;
+                        if panel.open {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                router_configs
-                                    .entry(id)
-                                    .or_default()
-                                    .show_voice(ui, workspace, id, locale);
-                                wireless_editors
+                                panel.show(ui, workspace, id, locale);
+                            });
+                            return;
+                        }
+                    }
+                    if let Some(draft) = draft.as_mut() {
+                        draft.open = tab == 2;
+                    }
+                    if let Some(tree) = tree.as_mut() {
+                        tree.open = tab == 3;
+                    }
+                    if let Some(security) = security.as_mut() {
+                        security.open = tab == 6;
+                        if security.open {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                dhcp_snooping_drafts
                                     .entry(id)
                                     .or_default()
                                     .show(ui, workspace, id, locale);
+                                dhcp_snooping_ui::show_leases(ui, workspace, id, locale);
+                                ui.separator();
+                                security.show(
+                                    ui,
+                                    workspace,
+                                    id,
+                                    locale,
+                                    probe.as_deref_mut().or(completed_probe.as_deref_mut()),
+                                );
                             });
                             return;
                         }
-                        if is_router && mode == 2 {
-                            use router_config_ui::{Advanced, Page};
-                            let cfg = router_configs.entry(id).or_default();
-                            cfg.navigation(ui, workspace, id, locale);
-                            ui.add_space(6.0);
-                            if cfg.page == Page::Advanced {
-                                cfg.advanced_navigation(ui, locale);
-                                match cfg.advanced {
-                                    Advanced::Protocols => cfg.show(ui, workspace, id, locale),
-                                    Advanced::Subinterfaces => {
-                                        egui::ScrollArea::vertical().show(ui, |ui| {
-                                            subinterface_drafts
-                                                .entry(id)
-                                                .or_default()
-                                                .show(ui, workspace, id, locale);
-                                        });
-                                    }
-                                    Advanced::Discovery => {
-                                        egui::ScrollArea::vertical().show(ui, |ui| {
-                                            discovery_drafts
-                                                .entry(id)
-                                                .or_default()
-                                                .show(ui, workspace, id, locale);
-                                            discovery_monitor.show(ui, workspace, id, locale);
-                                        });
-                                    }
-                                    Advanced::Files => terminals
-                                        .entry(id)
-                                        .or_default()
-                                        .configuration_ui(ui, workspace, id, locale),
-                                }
-                            } else {
-                                cfg.show(ui, workspace, id, locale);
-                            }
-                            return;
-                        }
-                        if supports_cli && mode == 1 {
-                            terminals.entry(id).or_default().prompt_ui(
-                                ui,
-                                workspace,
-                                id,
-                                locale,
-                                probe.as_deref(),
-                            );
-                            return;
-                        }
-                        if supports_cli {
-                            let terminal = terminals.entry(id).or_default();
-                            let discovery = discovery_drafts.entry(id).or_default();
-                            let draft = is_switch.then(|| vlan_drafts.entry(id).or_default());
-                            let tree = is_switch.then(|| tree_drafts.entry(id).or_default());
-                            let mut aggregation =
-                                is_switch.then(|| aggregation_drafts.entry(id).or_default());
-                            let mut draft = draft;
-                            let mut tree = tree;
-                            let mut security =
-                                is_switch.then(|| port_security_drafts.entry(id).or_default());
-                            let mut subifs =
-                                (!is_switch).then(|| subinterface_drafts.entry(id).or_default());
-                            let mut svis = supports_svi.then(|| svi_drafts.entry(id).or_default());
-                            let mut tab = if subifs.as_ref().is_some_and(|p| p.open)
-                                || svis.as_ref().is_some_and(|p| p.open)
-                            {
-                                7
-                            } else if security.as_ref().is_some_and(|p| p.open) {
-                                6
-                            } else if discovery.open {
-                                5
-                            } else if aggregation.as_ref().is_some_and(|panel| panel.open) {
-                                4
-                            } else if tree.as_ref().is_some_and(|tree| tree.open) {
-                                3
-                            } else if draft.as_ref().is_some_and(|draft| draft.open) {
-                                2
-                            } else {
-                                1
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.selectable_value(&mut tab, 1, locale.get(Text::ConfigTab));
-                                if is_switch {
-                                    ui.selectable_value(&mut tab, 2, locale.get(Text::VlanTab));
-                                    ui.selectable_value(&mut tab, 3, locale.get(Text::TreeTab));
-                                    ui.selectable_value(&mut tab, 4, locale.get(Text::AggTab));
-                                    ui.selectable_value(&mut tab, 6, locale.get(Text::PortSecTab));
-                                }
-                                if !is_switch || supports_svi {
-                                    ui.selectable_value(&mut tab, 7, locale.get(Text::SubifTab));
-                                }
-                                ui.selectable_value(&mut tab, 5, locale.get(Text::DiscoveryTab));
-                            });
-                            ui.separator();
-                            terminal.config_open = tab == 1;
-                            discovery.open = tab == 5;
-                            if let Some(panel) = svis.as_mut() {
-                                panel.open = tab == 7;
-                                if panel.open {
-                                    egui::ScrollArea::vertical().show(ui, |ui| {
-                                        panel.show(
-                                            ui,
-                                            workspace,
-                                            id,
-                                            locale,
-                                            probe.as_deref().or(completed_probe.as_deref()),
-                                        );
-                                    });
-                                    return;
-                                }
-                            }
-                            if let Some(panel) = subifs.as_mut() {
-                                panel.open = tab == 7;
-                                if panel.open {
-                                    egui::ScrollArea::vertical().show(ui, |ui| {
-                                        panel.show(ui, workspace, id, locale);
-                                    });
-                                    return;
-                                }
-                            }
-                            if let Some(draft) = draft.as_mut() {
-                                draft.open = tab == 2;
-                            }
-                            if let Some(tree) = tree.as_mut() {
-                                tree.open = tab == 3;
-                            }
-                            if let Some(security) = security.as_mut() {
-                                security.open = tab == 6;
-                                if security.open {
-                                    egui::ScrollArea::vertical().show(ui, |ui| {
-                                        dhcp_snooping_drafts
-                                            .entry(id)
-                                            .or_default()
-                                            .show(ui, workspace, id, locale);
-                                        dhcp_snooping_ui::show_leases(ui, workspace, id, locale);
-                                        ui.separator();
-                                        security.show(
-                                            ui,
-                                            workspace,
-                                            id,
-                                            locale,
-                                            probe.as_deref_mut().or(completed_probe.as_deref_mut()),
-                                        );
-                                    });
-                                    return;
-                                }
-                            }
-                            if let Some(aggregation) = aggregation.as_mut() {
-                                aggregation.open = tab == 4;
-                                if aggregation.open {
-                                    egui::ScrollArea::vertical().show(ui, |ui| {
-                                        aggregation.show(ui, workspace, id, locale);
-                                        aggregation_monitor.show(ui, workspace, id, locale);
-                                    });
-                                    return;
-                                }
-                            }
-                            if discovery.open {
-                                egui::ScrollArea::vertical().show(ui, |ui| {
-                                    discovery.show(ui, workspace, id, locale);
-                                    discovery_monitor.show(ui, workspace, id, locale);
-                                });
-                                return;
-                            }
-                            if let Some(tree) = tree.filter(|tree| tree.open) {
-                                egui::ScrollArea::vertical().show(ui, |ui| {
-                                    tree.show(ui, workspace, id, locale);
-                                    tree_monitor.show(ui, workspace, id, locale);
-                                });
-                                return;
-                            }
-                            if let Some(draft) = draft.filter(|draft| draft.open) {
-                                egui::ScrollArea::vertical().show(ui, |ui| {
-                                    draft.show(ui, workspace, id, locale);
-                                });
-                                return;
-                            }
-                            if terminal.config_open {
-                                terminal.configuration_ui(ui, workspace, id, locale);
-                            }
-                        }
-                    };
-                    if class == egui::ViewportClass::Embedded {
-                        egui::Window::new(&name).show(dialog, content);
-                    } else {
-                        egui::CentralPanel::default().show(dialog, &mut content);
                     }
-                    close
-                },
-            )
-        });
+                    if let Some(aggregation) = aggregation.as_mut() {
+                        aggregation.open = tab == 4;
+                        if aggregation.open {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                aggregation.show(ui, workspace, id, locale);
+                                aggregation_monitor.show(ui, workspace, id, locale);
+                            });
+                            return;
+                        }
+                    }
+                    if discovery.open {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            discovery.show(ui, workspace, id, locale);
+                            discovery_monitor.show(ui, workspace, id, locale);
+                        });
+                        return;
+                    }
+                    if let Some(tree) = tree.filter(|tree| tree.open) {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            tree.show(ui, workspace, id, locale);
+                            tree_monitor.show(ui, workspace, id, locale);
+                        });
+                        return;
+                    }
+                    if let Some(draft) = draft.filter(|draft| draft.open) {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            draft.show(ui, workspace, id, locale);
+                        });
+                        return;
+                    }
+                    if terminal.config_open {
+                        terminal.configuration_ui(ui, workspace, id, locale);
+                    }
+                }
+            };
+            device_panels::window(&name, id, panel_area, preferred)
+                .open(&mut shown)
+                .show(ctx, &mut content);
+            let close = close || !shown;
+            if close {
+                self.device_windows.remove(&id);
+                if let Some(computer) = computers.get_mut(&id) {
+                    computer.cancel_transfers();
+                }
+            }
+        }
+        if let Some(id) = focus.filter(|id| self.device_windows.contains(id)) {
+            if !activation_drawn {
+                self.focus_device_window = Some(id);
+            }
+            ctx.move_to_top(device_panels::layer(id));
+            ctx.request_repaint();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn panel_frame(
+        app: &mut Desktop,
+        ctx: &Context,
+        area: egui::Rect,
+        events: Vec<egui::Event>,
+        focused: bool,
+        time: f64,
+    ) {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 850.0),
+                )),
+                events,
+                focused,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| app.show_device_panels(ctx, area),
+        );
+        assert_eq!(
+            out.viewport_output.len(),
+            1,
+            "device panels must never allocate native child viewports"
+        );
+        assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
+    }
+
+    fn panel_rect(ctx: &Context, id: NodeId) -> egui::Rect {
+        ctx.memory(|m| m.area_rect(device_panels::id(id))).unwrap()
+    }
+
+    fn pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn multiple_device_panels_stay_open_move_resize_and_focus_without_child_surfaces() {
+        let ctx = Context::default();
+        let mut app = Desktop::with_recovery(
+            &ctx,
+            "managed panels test".into(),
+            recovery::Recovery::at(None),
+        );
+        assert!(app.workspace.add(Kind::Pc));
+        let a = app.workspace.selected.unwrap();
+        assert!(app.workspace.add(Kind::Pc));
+        let b = app.workspace.selected.unwrap();
+        let base = app.workspace.topology.clone();
+        let area = egui::Rect::from_min_max(egui::pos2(0.0, 75.0), egui::pos2(1280.0, 810.0));
+        app.open_device_panel(a);
+        panel_frame(&mut app, &ctx, area, vec![], true, 0.1);
+        app.open_device_panel(b);
+        panel_frame(&mut app, &ctx, area, vec![], true, 0.2);
+        panel_frame(&mut app, &ctx, area, vec![], true, 0.3);
+        assert_eq!(ctx.top_layer_id(), Some(device_panels::layer(b)));
+        assert_eq!(app.device_windows.len(), 2);
+        let a_before = panel_rect(&ctx, a);
+        let b_before = panel_rect(&ctx, b);
+        assert_ne!(a_before.min, b_before.min, "new panels are offset");
+        assert!(area.contains_rect(a_before) && area.contains_rect(b_before));
+
+        // Simulate native pointer drag on the active panel's title bar.
+        let start = egui::pos2(b_before.center().x, b_before.top() + 11.0);
+        let end = start + egui::vec2(135.0, 30.0);
+        panel_frame(
+            &mut app,
+            &ctx,
+            area,
+            vec![egui::Event::PointerMoved(start), pointer(start, true)],
+            true,
+            1.0,
+        );
+        panel_frame(
+            &mut app,
+            &ctx,
+            area,
+            vec![egui::Event::PointerMoved(end)],
+            true,
+            1.1,
+        );
+        panel_frame(&mut app, &ctx, area, vec![pointer(end, false)], true, 1.2);
+        let moved = panel_rect(&ctx, b);
+        assert!(
+            moved.min.x > b_before.min.x + 60.0,
+            "title bar must move the panel: {moved:?}"
+        );
+        assert_eq!(
+            panel_rect(&ctx, a),
+            a_before,
+            "drag must not move the other PC"
+        );
+
+        // Resize the same window using its lower-right edge.
+        let start = moved.max - egui::vec2(2.0, 2.0);
+        let end = start - egui::vec2(100.0, 70.0);
+        panel_frame(
+            &mut app,
+            &ctx,
+            area,
+            vec![egui::Event::PointerMoved(start), pointer(start, true)],
+            true,
+            1.3,
+        );
+        panel_frame(
+            &mut app,
+            &ctx,
+            area,
+            vec![egui::Event::PointerMoved(end)],
+            true,
+            1.4,
+        );
+        panel_frame(&mut app, &ctx, area, vec![pointer(end, false)], true, 1.5);
+        let resized = panel_rect(&ctx, b);
+        assert!(
+            resized.width() < moved.width() - 40.0,
+            "bottom-right drag must resize: {moved:?} -> {resized:?}"
+        );
+        assert_eq!(panel_rect(&ctx, a), a_before);
+
+        // Explicit reopening/switcher activation raises an already-open panel.
+        app.open_device_panel(a);
+        panel_frame(&mut app, &ctx, area, vec![], true, 1.6);
+        assert_eq!(ctx.top_layer_id(), Some(device_panels::layer(a)));
+        assert_eq!(app.device_windows.len(), 2);
+        // Simulate minutes idle and root OS focus loss. No disappearing panels.
+        panel_frame(&mut app, &ctx, area, vec![], false, 240.0);
+        panel_frame(&mut app, &ctx, area, vec![], true, 241.0);
+        assert_eq!(app.device_windows.len(), 2);
+        assert_eq!(
+            app.workspace.topology, base,
+            "panel operations never edit network topology"
+        );
+
+        app.close_device_panel(b);
+        panel_frame(&mut app, &ctx, area, vec![], true, 242.0);
+        assert!(!app.device_windows.contains(&b));
+        assert!(app.device_windows.contains(&a));
+        app.open_device_panel(b);
+        panel_frame(&mut app, &ctx, area, vec![], true, 243.0);
+        assert_eq!(ctx.top_layer_id(), Some(device_panels::layer(b)));
+        assert_eq!(app.device_windows.len(), 2);
+    }
+
+    #[test]
+    fn device_panel_switcher_raises_from_real_menu_click() {
+        let ctx = Context::default();
+        let mut app = Desktop::with_recovery(
+            &ctx,
+            "managed menu test".into(),
+            recovery::Recovery::at(None),
+        );
+        assert!(app.workspace.add(Kind::Pc));
+        let a = app.workspace.selected.unwrap();
+        assert!(app.workspace.add(Kind::Pc));
+        let b = app.workspace.selected.unwrap();
+        let caption = format!(
+            "{} · #{}",
+            app.workspace.topology.node(a).unwrap().name,
+            a.get()
+        );
+        let area = egui::Rect::from_min_max(egui::pos2(0.0, 75.0), egui::pos2(1280.0, 810.0));
+        let frame = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 850.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("device-switcher-test").show(ctx, |ui| {
+                        app.device_panel_switcher(ui);
+                    });
+                    app.show_device_panels(ctx, area);
+                },
+            )
+        };
+        // Topmost text comes from the menu, not the similarly named
+        // device-window title painted in a lower layer.
+        let text_position = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().rev().find_map(|clipped| {
+                if let egui::Shape::Text(shape) = &clipped.shape
+                    && shape.galley.text() == text
+                {
+                    return Some(shape.visual_bounding_rect().center());
+                }
+                None
+            })
+        };
+        app.open_device_panel(a);
+        let _ = frame(&mut app, vec![]);
+        app.open_device_panel(b);
+        let _ = frame(&mut app, vec![]);
+        let initial = frame(&mut app, vec![]);
+        assert_eq!(ctx.top_layer_id(), Some(device_panels::layer(b)));
+        let menu = text_position(&initial, "Device panels (2)").unwrap();
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(menu), pointer(menu, true)],
+        );
+        let _ = frame(&mut app, vec![pointer(menu, false)]);
+        let opened = frame(&mut app, vec![]);
+        let target = text_position(&opened, &caption).unwrap();
+        assert!(
+            target.y < area.min.y + 30.0,
+            "the selector item must be in the actual opened menu"
+        );
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(target), pointer(target, true)],
+        );
+        let _ = frame(&mut app, vec![pointer(target, false)]);
+        let _ = frame(&mut app, vec![]);
+        assert_eq!(ctx.top_layer_id(), Some(device_panels::layer(a)));
+        assert_eq!(app.device_windows.len(), 2);
+    }
+
+    #[test]
+    fn switching_managed_cli_panels_keeps_independent_keyboard_targets() {
+        let ctx = Context::default();
+        let mut app = Desktop::with_recovery(
+            &ctx,
+            "managed CLI test".into(),
+            recovery::Recovery::at(None),
+        );
+        assert!(app.workspace.add(Kind::Switch));
+        let a = app.workspace.selected.unwrap();
+        assert!(app.workspace.add(Kind::Switch));
+        let b = app.workspace.selected.unwrap();
+        let area = egui::Rect::from_min_max(egui::pos2(0.0, 75.0), egui::pos2(1280.0, 810.0));
+        app.open_device_panel(a);
+        panel_frame(&mut app, &ctx, area, vec![], true, 0.1);
+        panel_frame(
+            &mut app,
+            &ctx,
+            area,
+            vec![egui::Event::Text("first".into())],
+            true,
+            0.2,
+        );
+        assert_eq!(app.terminals[&a].input, "first");
+        assert!(device_panels::owns_keyboard(&ctx, &app.device_windows));
+        app.open_device_panel(b);
+        panel_frame(&mut app, &ctx, area, vec![], true, 0.3);
+        panel_frame(
+            &mut app,
+            &ctx,
+            area,
+            vec![egui::Event::Text("second".into())],
+            true,
+            0.4,
+        );
+        assert_eq!(app.terminals[&b].input, "second");
+        assert_eq!(app.terminals[&a].input, "first");
+        app.open_device_panel(a);
+        panel_frame(&mut app, &ctx, area, vec![], true, 0.5);
+        panel_frame(
+            &mut app,
+            &ctx,
+            area,
+            vec![egui::Event::Text(" again".into())],
+            true,
+            0.6,
+        );
+        assert_eq!(app.terminals[&a].input, "first again");
+        assert_eq!(app.terminals[&b].input, "second");
+        assert_eq!(ctx.top_layer_id(), Some(device_panels::layer(a)));
+        assert!(device_panels::owns_keyboard(&ctx, &app.device_windows));
+    }
+
     #[test]
     fn device_page_defaults_and_type_reconciliation_are_profile_aware() {
         for (profile, model, expected) in [
