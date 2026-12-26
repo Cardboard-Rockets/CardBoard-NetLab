@@ -80,6 +80,31 @@ pub fn exchange(
     send: tcp::Send<'_>,
     respond: &tcp::ExternalResponder<'_>,
 ) -> Result<tcp::Report, Error> {
+    exchange_mode(project, gateway, send, respond, false)
+}
+
+/// GET-only adapter may return bounded multiple TCP segments. The callback
+/// still runs only after the actual simulated request reaches the boundary;
+/// the response/ACK sequence traverses virtual routing, NAT and ACLs.
+pub fn exchange_streamed(
+    project: &Project,
+    gateway: NodeId,
+    send: tcp::Send<'_>,
+    respond: &tcp::ExternalResponder<'_>,
+) -> Result<tcp::Report, Error> {
+    if !matches!(send.port.get(), 80 | 443) {
+        return Err(Error::InvalidDestination);
+    }
+    exchange_mode(project, gateway, send, respond, true)
+}
+
+fn exchange_mode(
+    project: &Project,
+    gateway: NodeId,
+    send: tcp::Send<'_>,
+    respond: &tcp::ExternalResponder<'_>,
+    stream: bool,
+) -> Result<tcp::Report, Error> {
     let boundary = boundary(project, gateway).ok_or(Error::InvalidBinding)?;
     let hosts = project_hosts(project);
     if send.from.host.node == gateway
@@ -102,6 +127,7 @@ pub fn exchange(
         tcp::ExternalListener {
             gateway: boundary.gateway,
             respond,
+            stream,
         },
         send,
     )
@@ -269,6 +295,67 @@ mod tests {
                 .nat_hits
                 .get(&router)
                 .is_some_and(|c| c.outbound > 0 && c.inbound > 0)
+        );
+    }
+
+    #[test]
+    fn streamed_real_page_uses_segmented_virtual_tcp_and_keeps_boundary_policy() {
+        let (mut project, [client, router, gateway]) = fixture();
+        let data = (0..16_384).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let request = |destination: &str, port| tcp::Send {
+            from: tcp::Socket {
+                host: Endpoint {
+                    node: client,
+                    port: 0,
+                },
+                port: NonZeroU16::new(53001).unwrap(),
+            },
+            destination: ip(destination),
+            port: NonZeroU16::new(port).unwrap(),
+            data: b"GET /index.css HTTP/1.1",
+        };
+        let calls = Cell::new(0);
+        let reply = |request: &[u8]| {
+            assert_eq!(request, b"GET /index.css HTTP/1.1");
+            calls.set(calls.get() + 1);
+            Ok(data.clone())
+        };
+        let report = exchange_streamed(&project, gateway, request("8.8.8.8", 443), &reply).unwrap();
+        assert_eq!(report.outcome, tcp::Outcome::Received(data.clone()));
+        let received: Vec<_> = report
+            .trace
+            .iter()
+            .filter_map(|row| match row.action {
+                crate::Action::TcpAccepted { at, bytes, .. } if at.node == client && bytes > 0 => {
+                    Some(bytes)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(received.len() > 5);
+        assert!(received.iter().all(|&bytes| bytes <= tcp::MAX_PAYLOAD));
+        assert_eq!(received.iter().sum::<usize>(), data.len());
+        assert!(
+            report
+                .nat_hits
+                .get(&router)
+                .is_some_and(|c| c.outbound > 0 && c.inbound > 0)
+        );
+        assert_eq!(calls.get(), 1);
+        for blocked in ["127.0.0.1", "169.254.169.254", "10.0.0.1", "192.168.1.1"] {
+            assert!(exchange_streamed(&project, gateway, request(blocked, 443), &reply).is_err());
+        }
+        assert!(exchange_streamed(&project, gateway, request("8.8.8.8", 22), &reply).is_err());
+        assert_eq!(calls.get(), 1);
+        project
+            .set_running_static_routes(router, Table::default())
+            .unwrap();
+        let failed = exchange_streamed(&project, gateway, request("8.8.8.8", 443), &reply).unwrap();
+        assert!(matches!(failed.outcome, tcp::Outcome::Failed(_)));
+        assert_eq!(
+            calls.get(),
+            1,
+            "disconnected path must not invoke host callback"
         );
     }
 

@@ -37,7 +37,7 @@ impl Workspace {
     }
 }
 
-mod render;
+pub(crate) mod render;
 
 #[derive(Default)]
 pub(crate) struct SiteEditor {
@@ -435,6 +435,7 @@ impl Browser {
     pub(crate) fn cancel(&mut self) {
         self.worker = None;
         self.render.reset();
+        self.wan.cancel();
     }
 
     fn start(&mut self, workspace: &Workspace, node: NodeId) {

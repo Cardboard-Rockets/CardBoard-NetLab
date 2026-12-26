@@ -37,6 +37,7 @@ enum Failure {
     Cancelled,
     Connect,
     Transfer,
+    PageLimit,
     Timeout,
     DnsMalformed,
     DnsNoAddress,
@@ -60,6 +61,7 @@ impl Failure {
             Self::Cancelled => tr("Request cancelled.", "Запрос отменён.").into(),
             Self::Connect => tr("Real socket connection failed.", "Не удалось установить реальное TCP-соединение.").into(),
             Self::Transfer => tr("Real socket transfer failed.", "Ошибка передачи через реальное TCP-соединение.").into(),
+            Self::PageLimit => tr("The visual page exceeded its response, resource or redirect budget.", "Визуальная страница превысила лимит ответа, ресурсов или перенаправлений.").into(),
             Self::Timeout => tr("Real connection timed out.", "Истекло время ожидания реального соединения.").into(),
             Self::DnsMalformed => tr("Invalid or oversized external DNS response.", "Некорректный или слишком большой внешний DNS-ответ.").into(),
             Self::DnsNoAddress => tr("No permitted IPv4 answer in the external DNS reply.", "Во внешнем DNS-ответе нет разрешённого IPv4.").into(),
@@ -151,7 +153,7 @@ impl Request {
             .unwrap_or(host);
         let address = Address::parse(host)?;
         let path = if path.is_empty() { "/" } else { path };
-        if path.len() > 256
+        if path.len() > 768
             || !path.bytes().all(|ch| (0x21..=0x7e).contains(&ch))
             || path.contains(['#', '\\'])
             || path.starts_with("//")
@@ -190,8 +192,13 @@ struct ResultPage {
     nat_in: u64,
 }
 
+mod web_page;
+pub(crate) use web_page::WebUrl;
+
 pub(crate) struct Runtime {
     permit: Option<Permit>,
+    page_job: Option<web_page::Job>,
+    page_last: Option<(NodeId, Result<web_page::Page, Failure>)>,
     job: Option<Job>,
     resolver: String,
     last: Option<Result<ResultPage, Failure>>,
@@ -202,6 +209,8 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             permit: None,
+            page_job: None,
+            page_last: None,
             job: None,
             resolver: "1.1.1.1".into(),
             last: None,
@@ -220,6 +229,10 @@ impl Runtime {
     pub(crate) fn revoke(&mut self) {
         self.permit = None;
         self.last = None;
+        self.page_last = None;
+        if let Some(job) = &self.page_job {
+            job.cancelled.store(true, Ordering::Release);
+        }
         if let Some(job) = &self.job {
             job.cancelled.store(true, Ordering::Release);
         }
@@ -240,7 +253,7 @@ impl Runtime {
         if !wan::public_ipv4(resolver) {
             return Err(Failure::Policy);
         }
-        if self.job.is_some() {
+        if self.job.is_some() || self.page_job.is_some() {
             return Err(Failure::Busy);
         }
         self.permit = Some(Permit {
@@ -258,6 +271,19 @@ impl Runtime {
             .is_some_and(|permit| permit.revision != revision)
         {
             self.revoke();
+        }
+        if let Some(job) = &self.page_job {
+            let result = match job.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(Failure::Transfer)),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                if !job.cancelled.load(Ordering::Acquire) {
+                    self.page_last = Some((job.client, result));
+                }
+                self.page_job = None;
+            }
         }
         let Some(job) = &self.job else {
             return;
@@ -282,7 +308,7 @@ impl Runtime {
     ) -> Result<(), Failure> {
         self.poll(revision);
         let permit = self.permit.ok_or(Failure::Disabled)?;
-        if self.job.is_some() {
+        if self.job.is_some() || self.page_job.is_some() {
             return Err(Failure::Busy);
         }
         if self
@@ -411,6 +437,18 @@ fn https_command(
     path: &str,
     route: &SystemRoute,
 ) -> Result<std::process::Command, Failure> {
+    curl_command(ip, address, path, route, true, true)
+}
+
+#[cfg(target_os = "macos")]
+fn curl_command(
+    ip: Ipv4Addr,
+    address: &Address,
+    path: &str,
+    route: &SystemRoute,
+    tls: bool,
+    preview: bool,
+) -> Result<std::process::Command, Failure> {
     use std::process::{Command, Stdio};
     if !wan::public_ipv4(ip)
         || matches!(address, Address::Ip(literal) if *literal != ip)
@@ -419,17 +457,24 @@ fn https_command(
         return Err(Failure::Policy);
     }
     let host = address.to_host();
-    let url = format!("https://{host}{path}");
+    let scheme = if tls { "https" } else { "http" };
+    let protocol = if tls { "=https" } else { "=http" };
+    let url = format!("{scheme}://{host}{path}");
     if Request::http(&url)?
         != (Request::Http {
             address: address.clone(),
             path: path.into(),
-            tls: true,
+            tls,
         })
     {
         return Err(Failure::Policy);
     }
-    let resolved = format!("{host}:443:{ip}");
+    let resolved = format!("{host}:{}:{ip}", if tls { 443 } else { 80 });
+    let maximum = if preview {
+        "4096".into()
+    } else {
+        tcp::MAX_STREAM_PAYLOAD.to_string()
+    };
     let mut command = Command::new("/usr/bin/curl");
     command
         // First argument is essential: never load ~/.curlrc.
@@ -444,9 +489,9 @@ fn https_command(
             "--proxy",
             "",
             "--proto",
-            "=https",
+            protocol,
             "--proto-redir",
-            "=https",
+            protocol,
             "--no-location",
             "--max-redirs",
             "0",
@@ -457,17 +502,19 @@ fn https_command(
             "--max-time",
             "6",
             "--max-filesize",
-            "4096",
+            &maximum,
             "--request",
             "GET",
             "--user-agent",
             "CardBoard-NetLab",
             "--header",
-            "Accept: text/plain, text/html",
+            if preview {
+                "Accept: text/plain, text/html"
+            } else {
+                "Accept: text/html,text/css,image/*,*/*;q=0.1"
+            },
             "--header",
             "Accept-Encoding: identity",
-            "--range",
-            "0-999",
             "--include",
             "--output",
             "-",
@@ -481,6 +528,9 @@ fn https_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if preview {
+        command.args(["--range", "0-999"]);
+    }
     Ok(command)
 }
 
@@ -493,8 +543,20 @@ fn https_exchange(
     token: &AtomicBool,
     deadline: Instant,
 ) -> Result<(Vec<u8>, bool), Failure> {
+    let command = https_command(ip, address, path, route)?;
+    curl_exchange(command, ip, route, token, deadline, READ_LIMIT)
+}
+
+#[cfg(target_os = "macos")]
+fn curl_exchange(
+    mut command: std::process::Command,
+    ip: Ipv4Addr,
+    route: &SystemRoute,
+    token: &AtomicBool,
+    deadline: Instant,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), Failure> {
     use std::process::Child;
-    let mut command = https_command(ip, address, path, route)?;
     check_cancel(token, deadline)?;
     // If route changed while preparing the command, do not launch it.
     if &system_default_route(ip, None)? != route {
@@ -515,8 +577,8 @@ fn https_exchange(
     let reader = match std::thread::Builder::new()
         .name("netlab-https-bounded".into())
         .spawn(move || {
-            let mut bytes = Vec::with_capacity(READ_LIMIT + 1);
-            let result = stdout.take((READ_LIMIT + 1) as u64).read_to_end(&mut bytes);
+            let mut bytes = Vec::with_capacity(limit + 1);
+            let result = stdout.take((limit + 1) as u64).read_to_end(&mut bytes);
             let _ = tx.send(result.map(|_| bytes));
         }) {
         Ok(reader) => reader,
@@ -534,12 +596,12 @@ fn https_exchange(
         }
         if output.is_none() {
             match rx.try_recv() {
-                Ok(Ok(bytes)) if bytes.len() > READ_LIMIT => {
+                Ok(Ok(bytes)) if bytes.len() > limit => {
                     // An oversized body cannot continue downloading in the
                     // background. Kill/reap, and report a visibly clipped result.
                     stop(&mut child);
                     break if http_header_valid(&bytes) {
-                        Ok((bytes[..READ_LIMIT].to_vec(), true))
+                        Ok((bytes[..limit].to_vec(), true))
                     } else {
                         Err(Failure::Transfer)
                     };
@@ -1306,8 +1368,8 @@ fn gateway_controls(
         return;
     }
     ui.weak(tr(
-        "External requests are sent via this Mac ONLY after you explicitly open a real URL or request DNS. The remote peer sees the Mac's egress IP. HTTPS uses host-verified TLS, not simulated TLS frames. Requests follow the system default route, including VPN if active on that route. LAN, inbound connections and ICMP are blocked. Permission resets on network edits or project close.",
-        "Внешние запросы отправляются через этот Mac ТОЛЬКО при явном открытии реального URL или DNS-запросе. Внешний сервер увидит исходящий IP Mac. HTTPS использует TLS с проверкой на хосте, не симуляцию TLS-кадров. Запросы идут по системному маршруту по умолчанию, в том числе через VPN, если он выбран системой для этого маршрута. LAN, входящие соединения и ICMP запрещены. Разрешение сбрасывается при изменении сети или закрытии проекта."));
+        "External requests are sent via this Mac ONLY after you explicitly open a real URL or request DNS. The visual page action loads bounded public linked assets and redirects. The remote peer sees the Mac's egress IP. HTTPS uses host-verified TLS, not simulated TLS frames. Requests follow the system default route, including VPN if active on that route. LAN, inbound connections and ICMP are blocked. Permission resets on network edits or project close.",
+        "Внешние запросы отправляются через этот Mac ТОЛЬКО при явном открытии реального URL или DNS-запросе. Визуальный режим загружает ограниченные публичные ресурсы и перенаправления. Внешний сервер увидит исходящий IP Mac. HTTPS использует TLS с проверкой на хосте, не симуляцию TLS-кадров. Запросы идут по системному маршруту по умолчанию, в том числе через VPN, если он выбран системой для этого маршрута. LAN, входящие соединения и ICMP запрещены. Разрешение сбрасывается при изменении сети или закрытии проекта."));
     let candidates: Vec<_> = project
         .nodes()
         .filter_map(|(node, _)| wan::boundary(project, node))
@@ -1373,7 +1435,7 @@ fn gateway_controls(
             ));
             if ui
                 .add_enabled(
-                    workspace.wan.job.is_none() && default,
+                    workspace.wan.job.is_none() && workspace.wan.page_job.is_none() && default,
                     egui::Button::new(tr(
                         "Allow real Internet for this session",
                         "Разрешить реальный Интернет в этом сеансе",
@@ -1397,9 +1459,20 @@ fn gateway_controls(
 pub(crate) struct Browser {
     http: String,
     dns: String,
+    render: crate::web::render::RenderState,
+    seen_page: Option<String>,
+    page_token: Option<Arc<AtomicBool>>,
 }
 
 impl Browser {
+    pub(crate) fn cancel(&mut self) {
+        if let Some(token) = self.page_token.take() {
+            token.store(true, Ordering::Release);
+        }
+        self.render.reset();
+        self.seen_page = None;
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -1411,10 +1484,15 @@ impl Browser {
         egui::CollapsingHeader::new(tr("Real WAN • explicit requests only","Реальный WAN • только явные запросы"))
             .id_salt(("wan-browser",client.get())).show(ui,|ui|{
                 gateway_controls(ui,workspace,None,locale);
-                let active=workspace.wan.permit.is_some() && workspace.wan.job.is_none();
+                let active=workspace.wan.permit.is_some() && workspace.wan.job.is_none() && workspace.wan.page_job.is_none();
                 let mut request=None;
+                let mut open_page=None;
+                ui.label(tr("Experimental visual GET browser: HTML, basic CSS and bounded image assets. No JavaScript, cookies, login, POST or WebSocket. A page load may fetch public linked resources and redirects through the virtual WAN.", "Экспериментальный визуальный GET-браузер: HTML, базовый CSS и ограниченные изображения. Без JavaScript, cookie, входа, POST и WebSocket. Загрузка страницы может получать публичные связанные ресурсы и перенаправления через виртуальный WAN."));
                 ui.horizontal_wrapped(|ui|{
-                    ui.add(egui::TextEdit::singleline(&mut self.http).char_limit(320).desired_width(180.0).hint_text("https://example.org/"));
+                    ui.add(egui::TextEdit::singleline(&mut self.http).char_limit(1024).desired_width(180.0).hint_text("https://example.org/"));
+                    if ui.add_enabled(active,egui::Button::new(tr("Open real page + assets","Открыть реальную страницу + ресурсы"))).clicked(){
+                        open_page=Some(self.http.trim().to_owned());
+                    }
                     if ui.add_enabled(active,egui::Button::new(tr("Real HTTP(S) GET","Реальный HTTP(S) GET"))).clicked(){
                         request=Some(Request::http(self.http.trim()));
                     }
@@ -1427,6 +1505,45 @@ impl Browser {
                         }));
                     }
                 });
+                if let Some((owner, result))=&workspace.wan.page_last && *owner == client {
+                        match result {
+                            Ok(page) => {
+                                let key=page.url.as_string();
+                                if self.seen_page.as_ref()!=Some(&key) { self.render.reset(); self.seen_page=Some(key.clone()); }
+                                ui.strong(format!("{} {} · {} · {} TCP · NAT {}/{}", tr("REAL PAGE","РЕАЛЬНАЯ СТРАНИЦА"),page.status,key,page.transactions,page.nat_out,page.nat_in));
+                                ui.label(format!("{}: {} · {}",tr("System route","Системный маршрут"),page.interface,page.ip));
+                                if let Some(document)=&page.document {
+                                    if let Some(target)=document.show(ui,&mut self.render,locale) { open_page=Some(target); }
+                                } else {
+                                    ui.label(format!("{} · {} B",page.mime,page.bytes.len()));
+                                    if page.mime.starts_with("text/") {
+                                        ui.label(String::from_utf8_lossy(&page.bytes).as_ref());
+                                    }
+                                }
+                            }
+                            Err(error)=>{ui.colored_label(ui.visuals().error_fg_color,error.message(locale));}
+                        }
+                }
+                if let Some(target)=open_page {
+                    self.http=target.clone();
+                    self.render.reset();
+                    self.seen_page=None;
+                    let snapshot=workspace.service_project();
+                    match workspace.wan.start_page(snapshot,client,&target,workspace.revision) {
+                        Ok(token)=>self.page_token=Some(token),
+                        Err(error)=>workspace.wan.page_last=Some((client,Err(error))),
+                    }
+                }
+                if let Some(job)=&workspace.wan.page_job {
+                    ui.horizontal(|ui|{
+                        ui.spinner();
+                        ui.label(tr("Loading page and public assets through virtual WAN…","Загрузка страницы и публичных ресурсов через виртуальный WAN…"));
+                        if ui.button(tr("Cancel page", "Отменить страницу")).clicked(){
+                            job.cancelled.store(true,Ordering::Release);
+                        }
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
                 if let Some(request)=request {
                     let snapshot=workspace.leased_project();
                     if let Err(error)=request.and_then(|request|workspace.wan.start(snapshot,client,request,workspace.revision)){

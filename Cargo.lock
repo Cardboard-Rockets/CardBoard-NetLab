@@ -1751,6 +1751,7 @@ dependencies = [
  "rfd",
  "rustix 1.1.6",
  "tempfile",
+ "url",
  "wgpu",
 ]
 

@@ -110,6 +110,7 @@ pub type ExternalResponder<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, Drop> + 'a;
 pub(super) struct ExternalListener<'a> {
     pub gateway: Endpoint,
     pub respond: &'a ExternalResponder<'a>,
+    pub stream: bool,
 }
 
 pub(super) fn external_exchange(
@@ -399,7 +400,12 @@ impl Flow<'_> {
                     self.outcome = Some(Outcome::Failed(Drop::TcpTimeout));
                     return None;
                 };
-                let limit = if self.listeners.as_ref().is_some_and(|group| group.stream) {
+                let limit = if self.listeners.as_ref().is_some_and(|group| group.stream)
+                    || self
+                        .external
+                        .as_ref()
+                        .is_some_and(|external| external.stream)
+                {
                     MAX_STREAM_PAYLOAD
                 } else {
                     MAX_PAYLOAD
