@@ -1,5 +1,6 @@
 use super::{Endpoint, Locale, Text, Tick, Workspace};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::spanning_tree::{Error, HELLO_TICKS, Phase, Role, Session};
 use netlab_topology::{
     Medium, NodeId,
@@ -48,7 +49,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_spanning_tree(node, self.candidate.clone())
+            .cli_set_running_spanning_tree(node, self.candidate.clone())
             .is_err()
         {
             return false;

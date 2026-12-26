@@ -1,5 +1,6 @@
 use super::{Locale, Text, Workspace};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Endpoint, Medium, NodeId,
     vlan::{Allowed, Id, Port, SwitchConfig},
@@ -53,7 +54,7 @@ fn save(workspace: &mut Workspace, switch: NodeId, config: SwitchConfig) -> bool
     let previous = workspace.topology.clone();
     if workspace
         .topology
-        .set_running_switch_vlan(switch, config)
+        .cli_set_running_switch_vlan(switch, config)
         .is_err()
     {
         return false;

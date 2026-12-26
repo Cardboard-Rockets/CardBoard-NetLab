@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Endpoint, Medium, Project,
     nat::{self, Config, Dynamic, Mapping, Side},
@@ -237,7 +238,7 @@ impl Draft {
         }
         let previous = ws.topology.clone();
         ws.topology
-            .set_running_nat(node, candidate)
+            .cli_set_running_nat(node, candidate)
             .map_err(|_| Problem::Interface)?;
         ws.record_if_changed(previous);
         self.reload(ws, node);

@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, NodeId, Profile, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     Drop, Host, UdpBinding,
     tftp::{self, ErrorCode, Outcome, Phase, Report, Request, TransferError},
@@ -136,7 +137,7 @@ fn finish(
         let before = workspace.topology.clone();
         workspace
             .topology
-            .set_running_tftp_config(server, Some(config))
+            .cli_set_running_tftp_config(server, Some(config))
             .map_err(|_| Problem::CannotStore)?;
         workspace.record_history(before);
     }

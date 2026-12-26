@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, NodeId, Project, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::dhcp_relay::Relay;
 
 #[derive(Default)]
@@ -91,7 +92,11 @@ impl Draft {
             return false;
         }
         let previous = workspace.topology.clone();
-        if workspace.topology.set_running_dhcp_relay(at, next).is_err() {
+        if workspace
+            .topology
+            .cli_set_running_dhcp_relay(at, next)
+            .is_err()
+        {
             return false;
         }
         workspace.record_if_changed(previous);

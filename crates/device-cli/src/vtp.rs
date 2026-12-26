@@ -1,5 +1,6 @@
 //! Commands for the offline classroom VLAN distribution model.
 use super::{Error, ErrorKind, Op, Reply, Session, Token};
+use crate::settings::SettingEditor as _;
 use netlab_packet_core::vtp::{Preview, State};
 use netlab_topology::{
     NodeId, Project,
@@ -122,7 +123,7 @@ impl Session {
                         _ => return Err(reject()),
                     };
                 project
-                    .set_running_vtp(device, next)
+                    .cli_set_running_vtp(device, next)
                     .map_err(|_| reject())?;
                 Ok(Reply::default())
             }

@@ -3,6 +3,7 @@ use super::{
     vlan::{Admit, parse_allowed},
 };
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::dtp::Session;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
@@ -283,7 +284,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_dtp(target.node, config)
+            .cli_set_running_dtp(target.node, config)
             .is_err()
         {
             return false;

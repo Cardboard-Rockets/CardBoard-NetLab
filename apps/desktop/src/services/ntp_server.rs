@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Profile, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::ntp::Config;
 
 use super::label;
@@ -64,7 +65,7 @@ impl Draft {
         let before = workspace.topology.clone();
         workspace
             .topology
-            .set_running_ntp_config(self.node, next)
+            .cli_set_running_ntp_config(self.node, next)
             .map_err(|_| Problem::Server)?;
         workspace.record_history(before);
         Ok(())

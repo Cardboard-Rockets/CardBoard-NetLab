@@ -1,5 +1,6 @@
 use super::label;
 use crate::{Locale, NodeId, Profile, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::aaa::{Journal, Reason, Service};
 use netlab_topology::aaa::Config;
 
@@ -52,7 +53,7 @@ impl Draft {
             let before = workspace.topology.clone();
             if workspace
                 .topology
-                .set_running_aaa_config(self.node, Some(self.value))
+                .cli_set_running_aaa_config(self.node, Some(self.value))
                 .is_err()
             {
                 return Status::WrongDevice;

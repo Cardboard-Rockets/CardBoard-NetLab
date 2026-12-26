@@ -1760,6 +1760,8 @@ version = "0.1.0"
 dependencies = [
  "netlab-packet-core",
  "netlab-topology",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

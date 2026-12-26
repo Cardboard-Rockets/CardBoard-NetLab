@@ -1,5 +1,6 @@
 //! Configuration-only console for the simulated access-port policy.
 use super::{Error, ErrorKind, Mode, Op, Reply, Session, Token};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     Medium, NodeId, Project,
     port_security::{Port, Violation},
@@ -162,7 +163,7 @@ impl Session {
         };
         next.set_port(id, setting);
         project
-            .set_running_port_security(device, next)
+            .cli_set_running_port_security(device, next)
             .map_err(|_| rejected)?;
         Ok(Reply::default())
     }

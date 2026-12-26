@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, NodeId, Profile, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     Host,
     ftp::{self, Access, Command, DataOperation, LabToken, Reply, TransferOutcome},
@@ -294,7 +295,7 @@ impl Editor {
                 let before = workspace.topology.clone();
                 if workspace
                     .topology
-                    .set_running_ftp_config(server, Some(config))
+                    .cli_set_running_ftp_config(server, Some(config))
                     .is_err()
                 {
                     self.problem = Some(Problem::File);
