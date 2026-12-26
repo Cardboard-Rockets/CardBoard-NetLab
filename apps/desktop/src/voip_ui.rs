@@ -80,7 +80,7 @@ impl Draft {
             }),
         };
         let before = ws.topology.clone();
-        ws.topology
+        ws.gui_console()
             .cli_set_running_voip(node, desired)
             .map_err(|_| ConfigError::Device)?;
         ws.record_if_changed(before);
@@ -403,7 +403,7 @@ impl Editor {
         {
             let before = ws.topology.clone();
             self.error = ws
-                .topology
+                .gui_console()
                 .cli_copy_running_to_startup(node)
                 .err()
                 .map(|_| ConfigError::Device);
@@ -459,11 +459,7 @@ fn phone_power(ui: &mut egui::Ui, ws: &mut Workspace, phone: NodeId, locale: Loc
     });
     if source != old {
         let before = ws.topology.clone();
-        if ws
-            .topology
-            .cli_set_phone_power_source(phone, source)
-            .is_ok()
-        {
+        if ws.topology.set_phone_power_source(phone, source).is_ok() {
             ws.record_if_changed(before);
         }
     }

@@ -71,7 +71,7 @@ impl Draft {
         if desired != self.original {
             let before = workspace.topology.clone();
             if workspace
-                .topology
+                .gui_console()
                 .cli_set_running_remote_console(self.node, desired)
                 .is_err()
             {

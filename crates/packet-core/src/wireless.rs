@@ -32,6 +32,7 @@ pub enum JoinError {
 #[derive(Clone, Debug)]
 struct Association {
     access_point: NodeId,
+    session: u64,
     client_config: Config,
     ap_config: Config,
 }
@@ -125,6 +126,7 @@ impl Associations {
             client,
             Association {
                 access_point,
+                session: self.revision.wrapping_add(1),
                 client_config: client_config.clone(),
                 ap_config: ap_config.clone(),
             },
@@ -238,7 +240,22 @@ impl Associations {
                     .set_running_copper(endpoint(cell, 0), settings)
                     .map_err(|_| RoutedError::InvalidTopology)?;
             }
+            let uplink = (project.link_state(endpoint(ap, 0)) == Some(LinkState::Up))
+                .then(|| project.link_at(endpoint(ap, 0)).map(|(id, _)| id))
+                .flatten();
             for (index, client) in members.into_iter().enumerate() {
+                let association = self
+                    .by_client
+                    .get(&client)
+                    .ok_or(RoutedError::InvalidTopology)?;
+                snapshot.note_probe_radio_attachment(
+                    client,
+                    netlab_topology::wireless::PacketAttachment {
+                        ap,
+                        session: association.session,
+                        uplink,
+                    },
+                );
                 snapshot
                     .wireless_packet_host(client)
                     .map_err(|_| RoutedError::InvalidTopology)?;

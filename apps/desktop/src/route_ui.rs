@@ -189,7 +189,7 @@ impl Draft {
         if changed {
             let previous = workspace.topology.clone();
             if workspace
-                .topology
+                .gui_console()
                 .cli_set_running_static_routes(node, table)
                 .is_ok()
             {

@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "netlab"
-version = "0.1.0"
+version = "3.3.0"
 dependencies = [
  "netlab-device-cli",
  "netlab-packet-core",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "netlab-desktop"
-version = "0.1.0"
+version = "3.3.0"
 dependencies = [
  "eframe",
  "image",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "netlab-device-cli"
-version = "0.1.0"
+version = "3.3.0"
 dependencies = [
  "netlab-packet-core",
  "netlab-topology",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "netlab-packet-core"
-version = "0.1.0"
+version = "3.3.0"
 dependencies = [
  "netlab-simulation-core",
  "netlab-topology",
@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "netlab-project-format"
-version = "0.1.0"
+version = "3.3.0"
 dependencies = [
  "cmac",
  "ctr",
@@ -1853,11 +1853,11 @@ dependencies = [
 
 [[package]]
 name = "netlab-simulation-core"
-version = "0.1.0"
+version = "3.3.0"
 
 [[package]]
 name = "netlab-topology"
-version = "0.1.0"
+version = "3.3.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -239,7 +239,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_ospf_interface(port, version, candidate)
             .is_err()
         {

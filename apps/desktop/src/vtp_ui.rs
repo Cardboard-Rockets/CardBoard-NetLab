@@ -84,7 +84,11 @@ impl Draft {
             return false;
         };
         let previous = workspace.topology.clone();
-        if workspace.topology.cli_set_running_vtp(node, next).is_err() {
+        if workspace
+            .gui_console()
+            .cli_set_running_vtp(node, next)
+            .is_err()
+        {
             return false;
         }
         workspace.record_if_changed(previous);

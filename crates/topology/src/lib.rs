@@ -44,7 +44,7 @@ pub mod voip;
 pub mod vtp;
 pub use project::{
     COPPER_SPEEDS, ConfigurationSnapshot, CopperSettings, Duplex, HostIpv4, LinkState, Project,
-    SERIAL_CLOCK_RATES, SerialRole, SerialStatus,
+    SERIAL_CLOCK_RATES, SchematicClipboard, SerialRole, SerialStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,6 +56,13 @@ impl NodeId {
     pub fn get(self) -> u64 {
         self.0
     }
+}
+
+/// Canonical locally administered identity of a virtual node. Shared by
+/// the packet engine and persisted MAC-reference remapping during paste.
+pub fn virtual_mac_address(node: NodeId) -> Option<[u8; 6]> {
+    let bytes = node.get().to_be_bytes();
+    (bytes[..3] == [0; 3]).then_some([2, bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -175,12 +182,26 @@ pub struct Ports {
     base: &'static [PortDescriptor],
     modules: NimModules,
     custom: Option<(Profile, CustomLayout)>,
+    is_4331: bool,
 }
+
+// Endpoint IDs 2 (console) and 3–6 (NIM bays) already exist in CNL files.
+// Put the third integrated GE at the next unused stable ID.
+const ISR4331_THIRD_GE_ID: u16 = 7;
+const ISR4331_THIRD_GE: PortDescriptor = port(
+    Medium::Copper,
+    "GigabitEthernet0/0/2",
+    Some("g0/0/2"),
+    &["gi0/0/2"],
+);
 
 impl Ports {
     pub fn get(self, id: u16) -> Option<&'static PortDescriptor> {
         if let Some((profile, layout)) = self.custom {
             return layout.descriptor(profile, id);
+        }
+        if self.is_4331 && id == ISR4331_THIRD_GE_ID {
+            return Some(&ISR4331_THIRD_GE);
         }
         if let Some(port) = self.base.get(usize::from(id)) {
             return Some(port);
@@ -196,6 +217,8 @@ impl Ports {
     pub fn iter(self) -> impl Iterator<Item = (u16, &'static PortDescriptor)> {
         let span = if self.custom.is_some() {
             CustomLayout::FIRST_FAST + u16::from(CustomLayout::MAX_FAST)
+        } else if self.is_4331 {
+            ISR4331_THIRD_GE_ID + 1
         } else if nim_modules_empty(&self.modules) {
             self.base.len() as u16
         } else {
@@ -307,6 +330,7 @@ impl Profile {
             base: self.port_descriptors(),
             modules: NO_NIM_MODULES,
             custom: None,
+            is_4331: false,
         }
     }
 
@@ -363,7 +387,7 @@ const ACCESS_POINT: [PortDescriptor; 1] = [port(
     Some("fa0"),
     &["Port0"],
 )];
-const LAPTOP: [PortDescriptor; 1] = [ge!(0)];
+const LAPTOP: [PortDescriptor; 2] = [ge!(0), port(Medium::Console, "RS232", None, &["Console"])];
 const IP_PHONE: [PortDescriptor; 2] = [
     port(Medium::Copper, "Switch", Some("eth0"), &["Network"]),
     port(Medium::Copper, "PC", Some("eth1"), &[]),
@@ -708,6 +732,7 @@ impl Node {
             ),
             modules: self.modules,
             custom: self.custom_layout.map(|layout| (self.profile, layout)),
+            is_4331: self.model == Some(EquipmentModel::Router4331),
         }
     }
 
@@ -1600,6 +1625,8 @@ mod tests {
         assert_eq!(node.port(1).unwrap().name, "GigabitEthernet0/0/1");
         assert_eq!(node.port(2).unwrap().medium, Medium::Console);
         assert!(node.port(3).is_none());
+        assert_eq!(node.port(7).unwrap().name, "GigabitEthernet0/0/2");
+        assert_eq!(node.max_copper_speed(7), Some(1000));
         assert_eq!(node.max_copper_speed(0), Some(1000));
         assert_eq!(node.max_copper_speed(2), None);
         assert!(project.permits_interface_ipv4(end(router, 1)));

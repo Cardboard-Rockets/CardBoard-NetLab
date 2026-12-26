@@ -122,6 +122,14 @@ fn stage(
     {
         next.cli_set_running_switch_interfaces(device, Default::default())
             .map_err(rejected)?;
+        let descriptions: Vec<_> = next
+            .svi_descriptions(device, false)
+            .map(|(id, _)| id)
+            .collect();
+        for vlan in descriptions {
+            next.set_running_svi_description(device, vlan, None)
+                .map_err(rejected)?;
+        }
     }
     if kind == Profile::Switch {
         next.cli_set_running_vtp(device, None).map_err(rejected)?;
@@ -145,6 +153,8 @@ fn stage(
         .ports();
     for (port, ..) in interfaces(ports) {
         let endpoint = Endpoint { node: device, port };
+        next.set_running_interface_description(endpoint, None)
+            .map_err(rejected)?;
         next.cli_set_running_port(endpoint, true)
             .map_err(rejected)?;
         if next.copper_settings(endpoint, false).is_some() {
@@ -219,7 +229,8 @@ fn stage(
     };
     let incomplete_switch_interface = |session: &Session, candidate: &Project| {
         matches!(session.mode, Mode::SwitchInterface(vlan) if candidate
-            .switch_interfaces(device, false).and_then(|cfg| cfg.get(vlan)).is_none())
+            .switch_interfaces(device, false).and_then(|cfg| cfg.get(vlan)).is_none()
+            && candidate.svi_description(device,vlan,false).is_none())
     };
     let mut configured = false;
     for (offset, line) in source.lines().enumerate() {
@@ -316,6 +327,7 @@ fn stage(
             | Op::EnterSwitchInterface
             | Op::RemoveSwitchInterface
             | Op::Hostname
+            | Op::Description(_)
             | Op::Address
             | Op::ClearAddress
             | Op::Dot1q

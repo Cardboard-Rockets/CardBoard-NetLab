@@ -213,7 +213,7 @@ pub(super) fn show_dns_config(
         draft.invalid = desired
             .and_then(|desired| {
                 workspace
-                    .topology
+                    .gui_console()
                     .cli_set_running_host_dns(id, desired)
                     .map_err(|_| ())
             })
@@ -296,7 +296,7 @@ pub(crate) fn show_ip_config(
             .map_err(|_| ())
             .and_then(|value| {
                 workspace
-                    .topology
+                    .gui_console()
                     .cli_set_running_host_gateway(id, value)
                     .map_err(|_| ())
             })
@@ -311,7 +311,7 @@ fn set_ip(workspace: &mut Workspace, id: NodeId, input: &str) -> Result<(), ()> 
     let value = parse_ipv4(input)?;
     let previous = workspace.topology.clone();
     workspace
-        .topology
+        .gui_console()
         .cli_set_running_host_ipv4(id, value)
         .map_err(|_| ())?;
     workspace.record_if_changed(previous);
@@ -558,7 +558,7 @@ fn set_ipv6_configuration(
     let unicast = parse_ipv6_field(unicast, false)?;
     let link_local = parse_ipv6_field(link_local, true)?;
     let gateway = parse_gateway_ipv6(gateway, port.port)?;
-    let mut candidate = workspace.topology.clone();
+    let mut candidate = workspace.console_draft();
     candidate
         .cli_set_running_interface_ipv6(port, InterfaceV6::new(unicast, link_local))
         .map_err(|_| Ipv6ConfigError::Apply)?;
@@ -568,7 +568,8 @@ fn set_ipv6_configuration(
     candidate
         .cli_set_running_ipv6_discovery(port, automatic.then_some(Discovery::Automatic {}))
         .map_err(|_| Ipv6ConfigError::Apply)?;
-    let previous = std::mem::replace(&mut workspace.topology, candidate);
+    let previous = workspace.topology.clone();
+    workspace.commit_console_draft(candidate);
     workspace.record_if_changed(previous);
     Ok(())
 }
@@ -1289,7 +1290,7 @@ impl ComputerDesktop {
                     Tab::Snmp,
                     Tab::Aaa,
                 ];
-                let mobile = [
+                let mut mobile = vec![
                     Tab::Wireless,
                     Tab::Ip,
                     Tab::Prompt,
@@ -1305,6 +1306,9 @@ impl ComputerDesktop {
                     Tab::Snmp,
                     Tab::Aaa,
                 ];
+                if model == Some(EquipmentModel::Laptop) {
+                    mobile.insert(3, Tab::Console);
+                }
                 let apps = if model.is_some_and(EquipmentModel::is_mobile_client) {
                     mobile.as_slice()
                 } else {
@@ -2433,6 +2437,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn direct_console_cable_requires_line_and_enable_passwords() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(crate::Kind::Pc));
+        let pc = ws.selected.unwrap();
+        assert!(ws.add(crate::Kind::Router));
+        let router = ws.selected.unwrap();
+        let mut setup = netlab_device_cli::Session::default();
+        for command in [
+            "enable",
+            "configure terminal",
+            "enable password test-enable",
+            "line con 0",
+            "password test-console",
+            "login",
+            "end",
+        ] {
+            setup.execute(&mut ws.topology, router, command).unwrap();
+        }
+        assert!(ws.change(Command::Connect {
+            a: Endpoint { node: pc, port: 1 },
+            b: Endpoint {
+                node: router,
+                port: 4
+            },
+            cable: Some(Medium::Console)
+        }));
+        let mut desktop = ComputerDesktop::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                desktop.console_ui(ui, &mut ws, pc, Locale::En, None);
+            });
+        });
+        let terminal = &mut desktop.console.as_mut().unwrap().terminal;
+        assert!(terminal.session.secret_input());
+        for command in ["wrong", "test-console"] {
+            terminal.input = command.into();
+            terminal.execute(&mut ws, router, Locale::En, None);
+        }
+        assert_eq!(terminal.session.mode(), netlab_device_cli::Mode::User);
+        terminal.input = "enable".into();
+        terminal.execute(&mut ws, router, Locale::En, None);
+        assert!(terminal.session.secret_input());
+        terminal.input = "test-enable".into();
+        terminal.execute(&mut ws, router, Locale::En, None);
+        assert_eq!(terminal.session.mode(), netlab_device_cli::Mode::Privileged);
+        assert!(
+            terminal
+                .transcript
+                .iter()
+                .all(|line| !line.contains("test-console") && !line.contains("test-enable"))
+        );
+        // The authenticated cable session does not elevate the local CLI tab.
+        assert!(
+            ws.local_console
+                .session(&ws.topology, router)
+                .secret_input()
+        );
     }
 
     #[test]

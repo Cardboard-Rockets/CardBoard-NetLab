@@ -2,6 +2,7 @@
 //! this bounded flow boundary; there are no listeners, OS config writes,
 //! redirects, shell commands or hostname-based host connects.
 use crate::{Locale, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{Drop as PacketDrop, tcp, wan};
 use netlab_topology::{Endpoint, NodeId, Project};
 use std::{
@@ -1505,7 +1506,7 @@ fn configure_blank_cloud(workspace: &mut Workspace, router: NodeId, cloud: NodeI
         return false;
     };
     let before = workspace.topology.clone();
-    let mut next = before.clone();
+    let mut next = workspace.console_draft();
     let mut routes = next
         .static_routes(router, false)
         .cloned()
@@ -1517,19 +1518,19 @@ fn configure_blank_cloud(workspace: &mut Workspace, router: NodeId, cloud: NodeI
         })
         .is_err()
         || next
-            .set_running_interface_ipv4(wan, Some(HostIpv4::new(router_ip, 30).unwrap()))
+            .cli_set_running_interface_ipv4(wan, Some(HostIpv4::new(router_ip, 30).unwrap()))
             .is_err()
         || next
-            .set_running_host_ipv4(cloud, Some(HostIpv4::new(cloud_ip, 30).unwrap()))
+            .cli_set_running_host_ipv4(cloud, Some(HostIpv4::new(cloud_ip, 30).unwrap()))
             .is_err()
         || next
-            .set_running_host_gateway(cloud, Some(router_ip))
+            .cli_set_running_host_gateway(cloud, Some(router_ip))
             .is_err()
-        || next.set_running_static_routes(router, routes).is_err()
+        || next.cli_set_running_static_routes(router, routes).is_err()
     {
         return false;
     }
-    workspace.topology = next;
+    workspace.commit_console_draft(next);
     workspace.record_if_changed(before);
     true
 }

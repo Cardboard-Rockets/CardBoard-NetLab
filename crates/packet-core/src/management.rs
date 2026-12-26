@@ -1,6 +1,6 @@
 //! Virtual management transactions: TCP reaches the actual configured device; no host sockets.
 use super::*;
-use netlab_topology::management::{Config, LineKind, Protocol as ManagementProtocol};
+use netlab_topology::management::{Config, Protocol as ManagementProtocol};
 
 pub fn endpoint(id: svi::InterfaceId) -> Endpoint {
     Endpoint {
@@ -117,7 +117,7 @@ pub fn connect(
         return Err(format!("Connection failed: {:?}", report.outcome));
     }
     policy(project, target)
-        .authenticate(LineKind::Vty, username, password)
+        .authenticate_remote(protocol, username, password)
         .ok_or_else(|| "Access denied".into())
 }
 /// Resolve a management destination through the same virtual TCP/ARP path as
@@ -178,7 +178,7 @@ pub fn connect_address(
                 address,
             };
             let privilege = policy(project, target)
-                .authenticate(LineKind::Vty, username, password)
+                .authenticate_remote(protocol, username, password)
                 .ok_or(ConnectFailure::Authentication)?;
             Ok((target, privilege))
         }
@@ -208,11 +208,16 @@ impl Lab<'_> {
             }
             return false;
         }
-        if let Some(name) = self
-            .project
-            .management(at.node, false)
-            .and_then(|cfg| cfg.access_class.as_deref())
-        {
+        let management_protocol = match header.destination.get() {
+            22 => Some(ManagementProtocol::Ssh),
+            23 => Some(ManagementProtocol::Telnet),
+            _ => None,
+        };
+        let access_class = self.project.management(at.node, false).and_then(|cfg| {
+            cfg.selected_vty(management_protocol?)
+                .and_then(|(_, policy)| policy.access_class)
+        });
+        if let Some(name) = access_class.as_deref() {
             let packet = netlab_topology::acl::Packet {
                 source: frame.source,
                 destination: frame.target,

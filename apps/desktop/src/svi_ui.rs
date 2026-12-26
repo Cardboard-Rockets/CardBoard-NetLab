@@ -92,7 +92,7 @@ impl Draft {
         }
         let previous = ws.topology.clone();
         if ws
-            .topology
+            .gui_console()
             .cli_set_running_switch_interfaces(node, self.candidate.clone())
             .is_err()
         {

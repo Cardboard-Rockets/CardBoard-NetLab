@@ -194,7 +194,7 @@ fn mode_label(locale: Locale, mode: Option<Mode>) -> &'static str {
 fn apply_mode(workspace: &mut Workspace, at: Endpoint, mode: Option<Mode>) -> bool {
     let before = workspace.topology.clone();
     if workspace
-        .topology
+        .gui_console()
         .cli_set_running_ripng_mode(at, mode)
         .is_err()
     {

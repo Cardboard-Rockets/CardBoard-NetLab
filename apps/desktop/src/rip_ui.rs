@@ -135,9 +135,7 @@ impl Draft {
                     if !enabled {
                         if enabled_changed {
                             let previous = workspace.topology.clone();
-                            if workspace
-                                .topology
-                                .cli_set_running_rip_config(node, None)
+                            if workspace.gui_console().cli_set_running_rip_config(node, None)
                                 .is_ok()
                             {
                                 workspace.record_if_changed(previous);
@@ -261,9 +259,7 @@ impl Draft {
                         self.invalid =
                             Config::with_version(version, networks, passive).is_none_or(|config| {
                                 let previous = workspace.topology.clone();
-                                if workspace
-                                    .topology
-                                    .cli_set_running_rip_config(node, Some(config))
+                                if workspace.gui_console().cli_set_running_rip_config(node, Some(config))
                                     .is_err()
                                 {
                                     return true;

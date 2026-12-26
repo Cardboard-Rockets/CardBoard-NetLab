@@ -7,7 +7,7 @@ impl Workspace {
     fn update_site(&mut self, id: NodeId, config: Config) -> bool {
         let previous = self.topology.clone();
         if self
-            .topology
+            .gui_console()
             .cli_set_running_http_config(id, Some(config.clone()))
             .is_err()
         {
@@ -27,7 +27,7 @@ impl Workspace {
     }
 
     #[cfg(test)]
-    fn visit(&self, id: NodeId, url: &http::Url) -> http::Visit {
+    pub(crate) fn visit(&self, id: NodeId, url: &http::Url) -> http::Visit {
         let client = Endpoint { node: id, port: 0 };
         let project = self.service_project();
         let resolver = self

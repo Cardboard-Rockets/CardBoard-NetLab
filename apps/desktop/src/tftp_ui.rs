@@ -68,7 +68,7 @@ fn update(
     }
     let before = workspace.topology.clone();
     workspace
-        .topology
+        .gui_console()
         .cli_set_running_tftp_config(id, Some(next))
         .map_err(|why| match why {
             TopologyError::TftpProjectStorageFull => Problem::Quota,
