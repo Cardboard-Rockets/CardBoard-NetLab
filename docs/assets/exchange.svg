@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="310" viewBox="0 0 680 310" role="img" aria-labelledby="title desc">
+<title id="title">ARP and ICMP exchange</title><desc id="desc">PC-01 requests and resolves PC-02's MAC address, sends an ICMP Echo Request and receives the Echo Reply.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z" fill="#19374b"/></marker><marker id="green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z" fill="#3a703b"/></marker></defs>
+<rect width="680" height="310" fill="#e7eeea"/>
+<g stroke="#9caeaa" stroke-width="2" stroke-dasharray="5 8"><path d="M90 62v218M590 62v218"/></g>
+<g fill="#101d2e" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="18" font-weight="700" text-anchor="middle"><text x="90" y="39">PC-01</text><text x="590" y="39">PC-02</text></g>
+<g fill="none" stroke-width="2.5"><path d="M90 82 590 100" stroke="#19374b" marker-end="url(#arrow)"/><path d="M590 135 90 153" stroke="#19374b" marker-end="url(#arrow)"/><path d="M90 188 590 206" stroke="#3a703b" marker-end="url(#green)"/><path d="M590 241 90 259" stroke="#3a703b" marker-end="url(#green)"/></g>
+<g fill="#19374b" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="18" text-anchor="middle"><text x="340" y="81">ARP Request</text><text x="340" y="134">ARP Reply</text><text x="340" y="187" fill="#315d32">ICMP Echo Request</text><text x="340" y="240" fill="#315d32">ICMP Echo Reply</text></g>
+</svg>
