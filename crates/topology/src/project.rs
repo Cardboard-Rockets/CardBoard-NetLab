@@ -143,6 +143,9 @@ where
     deserializer.deserialize_map(Unique(std::marker::PhantomData))
 }
 
+mod clipboard;
+pub use clipboard::SchematicClipboard;
+
 /// Persisted configuration only. No socket, timer, or learning-table state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

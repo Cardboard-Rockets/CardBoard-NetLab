@@ -43,6 +43,7 @@ mod rip_ui;
 mod ripng_ui;
 mod route_ui;
 mod router_config_ui;
+mod schematic_clipboard;
 mod service_visibility;
 mod services;
 mod snmp_client_ui;
@@ -481,6 +482,12 @@ enum Text {
     Quit,
     Undo,
     Redo,
+    CanvasCopied,
+    CanvasCut,
+    CanvasDeleted,
+    CanvasPasted,
+    CanvasPasteCursor,
+    CanvasClipboardFailed,
     Open,
     Save,
     SaveAs,
@@ -850,6 +857,21 @@ impl Locale {
             Quit => ("Quit NetLab", "Выйти из NetLab"),
             Undo => ("Undo", "Отменить"),
             Redo => ("Redo", "Повторить"),
+            CanvasCopied => (
+                "Selected devices copied",
+                "Выбранные устройства скопированы",
+            ),
+            CanvasCut => ("Selected devices cut", "Выбранные устройства вырезаны"),
+            CanvasDeleted => ("Selected devices deleted", "Выбранные устройства удалены"),
+            CanvasPasted => ("Schematic pasted", "Схема вставлена"),
+            CanvasPasteCursor => (
+                "Move the cursor over the workspace to paste",
+                "Переместите курсор на рабочее поле для вставки",
+            ),
+            CanvasClipboardFailed => (
+                "Schematic edit rejected; no changes made",
+                "Изменение схемы отклонено; данные не изменены",
+            ),
             Open => ("Open…", "Открыть…"),
             Save => ("Save", "Сохранить"),
             SaveAs => ("Save as…", "Сохранить как…"),
@@ -2660,6 +2682,7 @@ struct Desktop {
     native_pkt_path: String,
     drag: Option<DeviceDrag>,
     diagram: canvas_ui::DiagramEdit,
+    clipboard: schematic_clipboard::Clipboard,
     camera: canvas_ui::Camera,
     appearance_settings: appearance::Preference,
     topology_search: topology_search::Controls,
@@ -2758,6 +2781,7 @@ impl Desktop {
             native_pkt_path: String::new(),
             drag: None,
             diagram: Default::default(),
+            clipboard: Default::default(),
             camera: Default::default(),
             appearance_settings: Default::default(),
             topology_search: Default::default(),
@@ -4335,6 +4359,7 @@ impl Desktop {
         self.echo_invalid_destination = false;
         self.drag = None;
         self.diagram = Default::default();
+        self.clipboard.cancel_pending_paste();
         self.camera = Default::default();
         self.camera.fit_next = self.workspace.topology.nodes().next().is_some();
         self.path = path;
@@ -4424,6 +4449,7 @@ impl Desktop {
     }
 
     fn canvas(&mut self, ctx: &Context) {
+        self.prepare_schematic_input(ctx);
         let repeat_click = ctx.input(|input| self.shift_click.observe(input));
         self.cable_tool.reconcile(&self.workspace.topology);
         let now = ctx.input(|i| i.time);
@@ -4460,7 +4486,8 @@ impl Desktop {
             self.drag = None;
         }
         let mut place_at = None;
-        let tr = |key| self.locale.get(key);
+        let locale = self.locale;
+        let tr = |key| locale.get(key);
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(tr(Text::Workspace));
@@ -4596,8 +4623,7 @@ impl Desktop {
                 .inner_margin(8)
                 .show(ui, |ui| {
                     let mut move_to = None;
-                    let mut nodes = self.workspace.topology.nodes().peekable();
-                    let empty = nodes.peek().is_none() && self.workspace.topology.notes().next().is_none();
+
                     let available = ui.available_size().max(Vec2::splat(24.0));
                     let (response, painter) = ui.allocate_painter(available, Sense::hover());
                     let rect = response.rect;
@@ -4623,6 +4649,9 @@ impl Desktop {
                         rect,
                         self.pending_file.is_none() && self.drag.is_none() && self.diagram.marquee.is_none() && self.diagram.note_drag.is_none() && self.diagram.bend_drag.is_none() && !self.cable_tool.picking(),
                     );
+                    self.schematic_shortcuts(ui.ctx(), ui.layer_id(), rect, clipped);
+                    let mut nodes = self.workspace.topology.nodes().peekable();
+                    let empty = nodes.peek().is_none() && self.workspace.topology.notes().next().is_none();
                     let camera = self.camera;
                     let scale = camera.zoom;
                     let tile_size = canvas_ui::CANVAS_TILE * scale;
@@ -5505,6 +5534,7 @@ fn archive_completed_pdu(
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.prepare_schematic_input(ctx);
         if self.workspace.dirty
             && !self.allow_close
             && ctx.input(|i| i.viewport().close_requested())
@@ -5515,12 +5545,6 @@ impl eframe::App for Desktop {
         }
 
         if !device_panels::owns_keyboard(ctx, &self.device_windows) {
-            let redo = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-            if ctx.input_mut(|input| input.consume_key(redo, Key::Z)) {
-                self.history(true);
-            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
-                self.history(false);
-            }
             if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
                 self.save(false);
             }
