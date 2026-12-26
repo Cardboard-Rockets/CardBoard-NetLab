@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 . /etc/os-release
 [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 24.04 ] || { echo "Use Ubuntu 24.04 LTS." >&2; exit 2; }
 case "$(uname -m)" in
-  x86_64) arch=amd64 ;;
-  aarch64) arch=arm64 ;;
+  x86_64) arch=amd64; rust_target=x86_64-unknown-linux-gnu ;;
+  aarch64) arch=arm64; rust_target=aarch64-unknown-linux-gnu ;;
   *) echo "Unsupported architecture." >&2; exit 2 ;;
 esac
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
@@ -30,6 +30,12 @@ install -Dm644 packaging/linux/org.cardboardrockets.netlab.xml "$root/usr/share/
 install -Dm644 packaging/linux/org.cardboardrockets.netlab.png "$root/usr/share/icons/hicolor/256x256/apps/org.cardboardrockets.netlab.png"
 install -Dm644 LICENSE "$root/usr/share/doc/cardboard-netlab/copyright"
 install -Dm644 README.md "$root/usr/share/doc/cardboard-netlab/README.md"
+doc="$root/usr/share/doc/cardboard-netlab"
+install -Dm644 NOTICE "$doc/NOTICE"
+cargo metadata --locked --offline --format-version 1 --filter-platform "$rust_target" | python3 scripts/collect-release-notices.py "$doc/Third-party-notices" "Ubuntu-$arch"
+revision=${NETLAB_SOURCE_COMMIT:-$(git rev-parse HEAD 2>/dev/null || printf unknown)}
+printf "%s\n" "$revision" | grep -Eq "^([0-9a-f]{40}|unknown)$"
+printf "version=%s\nsource_commit=%s\ntarget=%s\n" "$version" "$revision" "$rust_target" > "$doc/build-info.txt"
 mkdir -p "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: cardboard-netlab
@@ -53,7 +59,8 @@ dpkg-deb --root-owner-group --build "$root" "$output/$name.deb"
 portable="$staging/cardboard-netlab-$version-$arch"
 mkdir -p "$portable"
 cp "$root/usr/bin/netlab" "$root/usr/bin/netlab-desktop" "$portable/"
-cp README.md LICENSE "$portable/"
+cp README.md LICENSE NOTICE "$doc/build-info.txt" "$portable/"
+cp -R "$doc/Third-party-notices" "$portable/"
 tar -C "$staging" -czf "$output/$name.tar.gz" "$(basename "$portable")"
 (cd "$output" && sha256sum "$name.deb" "$name.tar.gz" > "$name.sha256")
 printf '%s\n' "$output/$name.deb" "$output/$name.tar.gz" "$output/$name.sha256"
