@@ -981,6 +981,7 @@ pub struct DhcpReport {
 #[derive(Clone, Copy)]
 enum DhcpFlow {
     Acquire,
+    AcquirePreferred(Ipv4Addr),
     Renew {
         address: Ipv4Addr,
         requested_at: Tick,
@@ -991,14 +992,14 @@ enum DhcpFlow {
 impl DhcpFlow {
     fn existing(self) -> Option<Ipv4Addr> {
         match self {
-            Self::Acquire => None,
+            Self::Acquire | Self::AcquirePreferred(_) => None,
             Self::Renew { address, .. } | Self::Release(address) => Some(address),
         }
     }
 
     fn first(self) -> dhcp::Message {
         match self {
-            Self::Acquire => dhcp::Message::Discover,
+            Self::Acquire | Self::AcquirePreferred(_) => dhcp::Message::Discover,
             Self::Renew { .. } => dhcp::Message::Renew,
             Self::Release(_) => dhcp::Message::Release,
         }
@@ -1099,6 +1100,7 @@ pub struct DhcpSession<'a> {
     pool: dhcp::Pool,
     book: dhcp::LeaseBook,
     in_use: BTreeSet<Ipv4Addr>,
+    island: BTreeSet<netlab_topology::NodeId>,
     acknowledged: BTreeMap<Endpoint, ClientLease>,
     switch_leases: BTreeMap<Endpoint, SwitchDhcpLease>,
     require_client_mode: bool,
@@ -1156,8 +1158,10 @@ impl<'a> DhcpSession<'a> {
             return Err(Error::InvalidDhcpService);
         }
         let snapshot = project.as_ref();
+        let island = snapshot.data_island(receiver.node);
         let in_use = snapshot
             .nodes()
+            .filter(|(node, _)| island.contains(node))
             .flat_map(|(node, device)| {
                 snapshot
                     .host_ipv4(node, false)
@@ -1180,6 +1184,7 @@ impl<'a> DhcpSession<'a> {
             ),
             pool,
             in_use,
+            island,
             acknowledged: BTreeMap::new(),
             switch_leases: BTreeMap::new(),
             require_client_mode: false,
@@ -1399,9 +1404,6 @@ impl<'a> DhcpSession<'a> {
         if previous.dhcp_snooping(switch, false) != current.dhcp_snooping(switch, false) {
             return false;
         }
-        if previous.dhcp_snooping(switch, false).is_none() {
-            return true;
-        }
         previous.switch_vlan(switch, false) == current.switch_vlan(switch, false)
             && previous.aggregation(switch, false) == current.aggregation(switch, false)
             && previous.dtp(switch, false) == current.dtp(switch, false)
@@ -1512,6 +1514,58 @@ impl<'a> DhcpSession<'a> {
             .collect()
     }
 
+    pub fn lease_hints(&self) -> Vec<netlab_topology::lease_hints::Ipv4Hint> {
+        let mut hints: Vec<_> = self
+            .all_scopes()
+            .flat_map(|scope| {
+                scope
+                    .acknowledged
+                    .iter()
+                    .filter_map(move |(&client, lease)| {
+                        (lease.address.lease.expires > scope.now).then_some(
+                            netlab_topology::lease_hints::Ipv4Hint {
+                                client,
+                                service: scope.receiver,
+                                relay: scope.relay_ingress(),
+                                address: lease.address.lease.address,
+                            },
+                        )
+                    })
+            })
+            .collect();
+        hints.sort();
+        hints
+    }
+
+    /// Revalidate a saved preference through the exact current service path.
+    /// The server sends a real OFFER and ACK; if the address or path is no
+    /// longer valid the hint never becomes an active lease.
+    pub fn reacquire_hint(
+        &mut self,
+        hint: netlab_topology::lease_hints::Ipv4Hint,
+        transaction: u32,
+    ) -> Result<DhcpReport, Error> {
+        if !self.project.dhcp_client(hint.client.node, false) || self.address(hint.client).is_some()
+        {
+            return Err(Error::InvalidDhcpService);
+        }
+        let index = self
+            .all_scopes()
+            .position(|scope| {
+                scope.receiver == hint.service
+                    && scope.relay_ingress() == hint.relay
+                    && scope.island.contains(&hint.client.node)
+            })
+            .ok_or(Error::InvalidDhcpService)?;
+        self.run_scope(index, |scope| {
+            scope.exchange(
+                hint.client,
+                transaction,
+                DhcpFlow::AcquirePreferred(hint.address),
+            )
+        })
+    }
+
     /// Schedule one same-segment acquisition and retain only an acknowledged
     /// address as client state. Traces use a single monotonic virtual timeline.
     pub fn acquire(&mut self, source: Endpoint, transaction: u32) -> Result<DhcpReport, Error> {
@@ -1556,7 +1610,7 @@ impl<'a> DhcpSession<'a> {
             .ok_or(Error::InvalidDhcpService)?;
         let occupied: BTreeSet<_> = self
             .all_scopes()
-            .filter(|other| !other.same_book(scope))
+            .filter(|other| !other.same_book(scope) && scope.island.contains(&other.receiver.node))
             .flat_map(|other| other.book.bindings().map(|(_, lease)| lease.address))
             .collect();
         let scope = if index == 0 {
@@ -1868,6 +1922,33 @@ impl DhcpSession<'static> {
                     project.link_state(ingress) == Some(netlab_topology::LinkState::Up)
                 });
             if scope_up {
+                let path_changed = !old
+                    .project
+                    .as_ref()
+                    .same_except_application_services(project);
+                // A direct link is not enough: a remote relay return route,
+                // VLAN trunk, ACL or intermediate cable may have changed.
+                // Verify a changed path on a disposable real DORA exchange,
+                // without renewing an unaffected lease or editing topology.
+                let path_valid = |client: Endpoint, address: Ipv4Addr| {
+                    if !path_changed {
+                        return true;
+                    }
+                    let probe = if let Some(ingress) = scope.relay_ingress() {
+                        DhcpSession::configured_relay(project, ingress, scope.receiver)
+                    } else {
+                        DhcpSession::configured(project, scope.receiver)
+                    };
+                    probe.is_ok_and(|mut probe| {
+                        probe
+                            .exchange(client, 1, DhcpFlow::AcquirePreferred(address))
+                            .is_ok_and(|report| {
+                                report
+                                    .address
+                                    .is_some_and(|lease| lease.lease.address == address)
+                            })
+                    })
+                };
                 scope.acknowledged = old
                     .acknowledged
                     .iter()
@@ -1876,6 +1957,7 @@ impl DhcpSession<'static> {
                             && project.link_state(client) == Some(netlab_topology::LinkState::Up)
                             && old.access_unchanged(project, client)
                             && !scope.in_use.contains(&lease.address.lease.address)
+                            && path_valid(client, lease.address.lease.address)
                     })
                     .map(|(&client, &lease)| (client, lease))
                     .collect();
@@ -1896,6 +1978,48 @@ impl DhcpSession<'static> {
         copy_scope(self);
         for scope in &mut self.scopes {
             copy_scope(scope);
+        }
+        // Two formerly independent namespaces may have been cabled together.
+        // Never preserve both identical active addresses in the new island.
+        let mut owners: BTreeMap<(netlab_topology::NodeId, Ipv4Addr), BTreeSet<Endpoint>> =
+            BTreeMap::new();
+        for scope in self.all_scopes() {
+            let namespace = scope.island.first().copied().unwrap_or(scope.receiver.node);
+            for (&client, lease) in &scope.acknowledged {
+                owners
+                    .entry((namespace, lease.address.lease.address))
+                    .or_default()
+                    .insert(client);
+            }
+        }
+        let conflicts: BTreeSet<_> = owners
+            .into_iter()
+            .filter_map(|(key, clients)| (clients.len() > 1).then_some(key))
+            .collect();
+        let revoke = |scope: &mut Self| {
+            let namespace = scope.island.first().copied().unwrap_or(scope.receiver.node);
+            let stale: Vec<_> = scope
+                .acknowledged
+                .iter()
+                .filter_map(|(&client, lease)| {
+                    conflicts
+                        .contains(&(namespace, lease.address.lease.address))
+                        .then_some((client, lease.address.lease.address))
+                })
+                .collect();
+            for (client, address) in stale {
+                scope.acknowledged.remove(&client);
+                scope.switch_leases.remove(&client);
+                if let Ok(mac) = Mac::for_node(client.node) {
+                    scope
+                        .book
+                        .forget_conflicting(dhcp::ClientId(mac.0), address);
+                }
+            }
+        };
+        revoke(self);
+        for scope in &mut self.scopes {
+            revoke(scope);
         }
         Ok(())
     }
@@ -2959,7 +3083,16 @@ impl Lab<'_> {
         let result = match msg {
             Discover => exchange
                 .book
-                .offer(client, exchange.transaction, now, exchange.in_use)
+                .offer_preferred(
+                    client,
+                    exchange.transaction,
+                    now,
+                    exchange.in_use,
+                    match exchange.flow {
+                        DhcpFlow::AcquirePreferred(address) => Some(address),
+                        _ => None,
+                    },
+                )
                 .map(|offer| {
                     exchange.candidate = Some(offer.address);
                     Some(Offer)

@@ -1812,6 +1812,7 @@ dependencies = [
  "rfd",
  "rustix 1.1.6",
  "tempfile",
+ "url",
  "wgpu",
 ]
 
@@ -1821,6 +1822,8 @@ version = "0.1.0"
 dependencies = [
  "netlab-packet-core",
  "netlab-topology",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

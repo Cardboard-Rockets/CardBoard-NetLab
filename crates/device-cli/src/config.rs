@@ -1,5 +1,6 @@
 //! Preview and apply the supported subset of a virtual device configuration.
 use super::{Error, ErrorKind, Mode, Op, Session, config_text, interfaces, parse, tokens};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{Endpoint, NodeId, Profile, Project};
 
 const MAX_CONFIG_BYTES: usize = 512 * 1024;
@@ -109,33 +110,34 @@ fn stage(
     }
     let rejected = |_| ConfigError::Device(ErrorKind::ConfigurationRejected);
     let mut next = project.clone();
-    next.set_running_hostname(device, None).map_err(rejected)?;
-    next.set_running_management(device, Default::default())
+    next.cli_set_running_hostname(device, None)
         .map_err(rejected)?;
-    next.set_running_discovery(device, Default::default())
+    next.cli_set_running_management(device, Default::default())
+        .map_err(rejected)?;
+    next.cli_set_running_discovery(device, Default::default())
         .map_err(rejected)?;
     if project
         .node(device)
         .is_some_and(|node| node.supports_management_svi())
     {
-        next.set_running_switch_interfaces(device, Default::default())
+        next.cli_set_running_switch_interfaces(device, Default::default())
             .map_err(rejected)?;
     }
     if kind == Profile::Switch {
-        next.set_running_vtp(device, None).map_err(rejected)?;
-        next.set_running_port_security(device, Default::default())
+        next.cli_set_running_vtp(device, None).map_err(rejected)?;
+        next.cli_set_running_port_security(device, Default::default())
             .map_err(rejected)?;
-        next.set_running_dtp(device, Default::default())
+        next.cli_set_running_dtp(device, Default::default())
             .map_err(rejected)?;
-        next.set_running_switch_vlan(device, Default::default())
+        next.cli_set_running_switch_vlan(device, Default::default())
             .map_err(rejected)?;
-        next.set_running_spanning_tree(device, None)
+        next.cli_set_running_spanning_tree(device, None)
             .map_err(rejected)?;
-        next.set_running_aggregation(device, Default::default())
+        next.cli_set_running_aggregation(device, Default::default())
             .map_err(rejected)?;
     }
     if kind == Profile::Router {
-        next.set_running_nat(device, None).map_err(rejected)?;
+        next.cli_set_running_nat(device, None).map_err(rejected)?;
     }
     let ports = project
         .node(device)
@@ -143,9 +145,10 @@ fn stage(
         .ports();
     for (port, ..) in interfaces(ports) {
         let endpoint = Endpoint { node: device, port };
-        next.set_running_port(endpoint, true).map_err(rejected)?;
+        next.cli_set_running_port(endpoint, true)
+            .map_err(rejected)?;
         if next.copper_settings(endpoint, false).is_some() {
-            next.set_running_copper(endpoint, Default::default())
+            next.cli_set_running_copper(endpoint, Default::default())
                 .map_err(rejected)?;
         }
         // Preserve previously configured clocks on unplugged ports until a
@@ -154,59 +157,60 @@ fn stage(
             .serial_status(endpoint)
             .is_some_and(|status| status.role == netlab_topology::SerialRole::Dce)
         {
-            next.set_running_clock(endpoint, None).map_err(rejected)?;
+            next.cli_set_running_clock(endpoint, None)
+                .map_err(rejected)?;
         }
         if next.permits_eigrp(endpoint) {
-            next.set_running_eigrp_interface(endpoint, None)
+            next.cli_set_running_eigrp_interface(endpoint, None)
                 .map_err(rejected)?;
         }
         if next.permits_ospf(endpoint) {
             for version in [super::ospf::Version::V2, super::ospf::Version::V3] {
-                next.set_running_ospf_interface(endpoint, version, None)
+                next.cli_set_running_ospf_interface(endpoint, version, None)
                     .map_err(rejected)?;
             }
         }
         if next.permits_ripng(endpoint) {
-            next.set_running_ripng_mode(endpoint, None)
+            next.cli_set_running_ripng_mode(endpoint, None)
                 .map_err(rejected)?;
         }
         if next.permits_hsrp(endpoint) {
-            next.set_running_hsrp_interface(endpoint, None)
+            next.cli_set_running_hsrp_interface(endpoint, None)
                 .map_err(rejected)?;
         }
         if next.permits_dhcp_relay(endpoint) {
-            next.set_running_dhcp_relay(endpoint, None)
+            next.cli_set_running_dhcp_relay(endpoint, None)
                 .map_err(rejected)?;
         }
         if next.permits_interface_ipv6(endpoint) {
-            next.set_running_interface_ipv6(endpoint, None)
+            next.cli_set_running_interface_ipv6(endpoint, None)
                 .map_err(rejected)?;
         }
         if next.permits_interface_ipv4(endpoint) {
-            next.set_running_interface_ipv4(endpoint, None)
+            next.cli_set_running_interface_ipv4(endpoint, None)
                 .map_err(rejected)?;
         }
     }
-    next.set_running_acl(device, Default::default())
+    next.cli_set_running_acl(device, Default::default())
         .map_err(rejected)?;
     if kind == Profile::Router {
-        next.set_running_subinterfaces(device, Default::default())
+        next.cli_set_running_subinterfaces(device, Default::default())
             .map_err(rejected)?;
-        next.set_running_inspection(device, Default::default())
+        next.cli_set_running_inspection(device, Default::default())
             .map_err(rejected)?;
-        next.set_running_ipv6_routes(device, Default::default())
+        next.cli_set_running_ipv6_routes(device, Default::default())
             .map_err(rejected)?;
-        next.set_running_static_routes(device, Default::default())
+        next.cli_set_running_static_routes(device, Default::default())
             .map_err(rejected)?;
-        next.set_running_rip_config(device, None)
+        next.cli_set_running_rip_config(device, None)
             .map_err(rejected)?;
         if matches!(
             next.voip(device, false),
             Some(netlab_topology::voip::Config::Cme { .. })
         ) {
-            next.set_running_voip(device, None).map_err(rejected)?;
+            next.cli_set_running_voip(device, None).map_err(rejected)?;
         }
-        next.set_running_router_dhcp(device, Default::default())
+        next.cli_set_running_router_dhcp(device, Default::default())
             .map_err(rejected)?;
     }
     let mut session = Session {

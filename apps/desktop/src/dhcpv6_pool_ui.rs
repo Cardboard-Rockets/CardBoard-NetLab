@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, Text, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::ipv6::{DhcpPool, Network, is_unicast};
 use std::net::Ipv6Addr;
 
@@ -129,7 +130,7 @@ impl PoolDraft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_dhcpv6_pool(port, next)
+            .cli_set_running_dhcpv6_pool(port, next)
             .is_err()
         {
             self.cannot_apply = true;

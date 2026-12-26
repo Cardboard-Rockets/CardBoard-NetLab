@@ -1,4 +1,5 @@
 use super::{Endpoint, Error, ErrorKind, Project, Token};
+use crate::settings::SettingEditor as _;
 use netlab_topology::ospf::Interface;
 pub(super) use netlab_topology::ospf::{Mode, Version};
 use std::{fmt::Write as _, num::NonZeroU16};
@@ -39,7 +40,7 @@ pub(super) fn configure(
         None
     };
     project
-        .set_running_ospf_interface(port, version, settings)
+        .cli_set_running_ospf_interface(port, version, settings)
         .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, column))
 }
 

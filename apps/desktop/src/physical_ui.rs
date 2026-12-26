@@ -43,7 +43,34 @@ pub(crate) fn show(ui: &mut egui::Ui, ws: &mut Workspace, id: NodeId, locale: Lo
     egui::ScrollArea::vertical()
         .id_salt(("physical", id.get()))
         .show(ui, |ui| {
-            if node.model == Some(EquipmentModel::WirelessAccessPoint) {
+            if node.model.is_some_and(EquipmentModel::is_mobile_client) {
+                ui.label(if node.model == Some(EquipmentModel::Smartphone) {
+                    tr(
+                        "Smartphone • built-in Wi-Fi • no Ethernet socket",
+                        "Смартфон • встроенный Wi-Fi • без Ethernet",
+                    )
+                } else {
+                    tr(
+                        "Laptop • built-in Wi-Fi • GigabitEthernet",
+                        "Ноутбук • встроенный Wi-Fi • GigabitEthernet",
+                    )
+                });
+                let (response, painter) =
+                    ui.allocate_painter(egui::vec2(220.0, 140.0), egui::Sense::hover());
+                crate::canvas_ui::device_glyph(
+                    &painter,
+                    response.rect,
+                    crate::Kind::Pc,
+                    node.model,
+                    if power { GREEN } else { AMBER },
+                    ui.visuals().dark_mode,
+                );
+                ui.label(if ws.wireless.access_point(&ws.topology, id).is_some() {
+                    tr("Wi-Fi associated", "Wi-Fi подключён")
+                } else {
+                    tr("Wi-Fi not associated", "Wi-Fi не подключён")
+                });
+            } else if node.model == Some(EquipmentModel::WirelessAccessPoint) {
                 ui.label(tr(
                     "Layer 2 wireless access point • Ethernet uplink",
                     "Точка доступа Wi-Fi уровня L2 • порт Ethernet",

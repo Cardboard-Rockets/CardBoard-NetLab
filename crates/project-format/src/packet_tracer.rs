@@ -250,6 +250,12 @@ pub fn export_plan(project: &Project) -> Result<Value, String> {
                 node.name
             ));
         }
+        if node.model.is_some_and(EquipmentModel::is_mobile_client) {
+            return Err(format!(
+                "{}: autonomous Packet Tracer export does not yet support Wi-Fi laptops and smartphones",
+                node.name
+            ));
+        }
         if !names.insert(node.name.clone()) {
             return Err(format!("Duplicate display name: {}", node.name));
         }
@@ -376,7 +382,17 @@ pub fn export_plan(project: &Project) -> Result<Value, String> {
         let declared = (0u16..=32).filter_map(|p|node.port(p).filter(|d|d.medium==Medium::Copper).map(|d|json!({"id":p,"name":d.name,"medium":d.medium,"speed":node.max_copper_speed(p)}))).collect::<Vec<_>>();
         nodes.push(json!({"id":id.get(),"name":node.name,"position":node.position,"kind":kind,"models":models,"ports":descriptors,"declared":declared,"config":running,"startup":startup}));
     }
-    Ok(json!({"nodes":nodes,"links":links,"warnings":normalized.into_values().collect::<Vec<_>>()}))
+    let mut warnings = normalized.into_values().collect::<Vec<_>>();
+    if project.notes().next().is_some() {
+        warnings.push("Заметки не переносятся в Packet Tracer; сохраните CNL или SVG. / Diagram text annotations are not transferred to Packet Tracer. Keep the CNL or SVG.".into());
+    }
+    if project
+        .links()
+        .any(|(id, _)| project.cable_bend(id).is_some())
+    {
+        warnings.push("Изгибы кабелей не переносятся в Packet Tracer, порты сохраняются. / manual cable bends are not transferred to Packet Tracer; endpoints remain unchanged.".into());
+    }
+    Ok(json!({"nodes":nodes,"links":links,"warnings":warnings}))
 }
 
 /// Render the validated plan for the official app-assisted bridge.
@@ -435,6 +451,27 @@ mod tests {
         let error = export_plan(&project).unwrap_err();
         assert!(error.contains("wireless access points"));
         assert!(crate::native_pkt::preview(&project).is_err());
+    }
+
+    #[test]
+    fn unsupported_mobile_clients_are_never_silently_exported_as_pc() {
+        use netlab_topology::{Command, Position};
+        for model in [EquipmentModel::Laptop, EquipmentModel::Smartphone] {
+            let mut project = Project::default();
+            project
+                .apply(Command::AddModel {
+                    model,
+                    name: model.name().into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap();
+            assert!(
+                export_plan(&project)
+                    .unwrap_err()
+                    .contains("Wi-Fi laptops and smartphones")
+            );
+            assert!(crate::native_pkt::preview(&project).is_err());
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ use super::{
     Error, ErrorKind, Mode, Op, Reply, RuntimeView, Session, Token, device_interface_name,
     resolve_interface,
 };
+use crate::settings::SettingEditor as _;
 use netlab_packet_core::ipv6::{DirectError, HostObservations, IcmpError};
 use netlab_topology::{Endpoint, NodeId, Project, ipv6};
 use std::{fmt::Write as _, net::Ipv6Addr, num::NonZeroU8};
@@ -74,7 +75,7 @@ impl Session {
                     link = None;
                 }
                 project
-                    .set_running_interface_ipv6(at, ipv6::Interface::new(global, link))
+                    .cli_set_running_interface_ipv6(at, ipv6::Interface::new(global, link))
                     .map_err(|_| rejected())?;
             }
             Op::Ipv6Route(add) => {
@@ -110,7 +111,7 @@ impl Session {
                     table.remove(destination);
                 }
                 project
-                    .set_running_ipv6_routes(device, table)
+                    .cli_set_running_ipv6_routes(device, table)
                     .map_err(|_| rejected())?;
             }
             _ => return Err(rejected()),

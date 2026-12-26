@@ -4,6 +4,7 @@ use super::{
     Error, ErrorKind, Mode, Op, Reply, RuntimeView, Session, Token, device_interface_name,
     interfaces, parse_ipv4, resolve_interface,
 };
+use crate::settings::SettingEditor as _;
 use netlab_packet_core::{Action, Entry, device_diagnostics};
 use netlab_topology::{
     Duplex, Endpoint, LinkState, Medium, NodeId, Profile, Project, SerialRole, vlan::Port,
@@ -178,7 +179,7 @@ impl Session {
                     _ => unreachable!(),
                 }
                 project
-                    .set_running_copper(endpoint, cfg)
+                    .cli_set_running_copper(endpoint, cfg)
                     .map_err(|_| reject())?;
             }
             Op::ClockRate(set) => {
@@ -201,7 +202,7 @@ impl Session {
                 // DCE clock. Setting a new clock still requires a DCE cable.
                 if project.port_clock(endpoint, false) != rate {
                     project
-                        .set_running_clock(endpoint, rate)
+                        .cli_set_running_clock(endpoint, rate)
                         .map_err(|_| reject())?;
                 }
             }

@@ -2,6 +2,7 @@
 use super::{
     Error, ErrorKind, Mode, Op, Reply, Session, Token, interfaces, parse_ipv4, resolve_interface,
 };
+use crate::settings::SettingEditor as _;
 use netlab_topology::{Endpoint, NodeId, Project, eigrp, hsrp, ospf};
 use std::{
     fmt::Write as _,
@@ -123,7 +124,7 @@ impl Session {
                             mode: existing.map_or(ospf::Mode::Active, |c| c.mode),
                         });
                         staged
-                            .set_running_ospf_interface(at, ospf::Version::V2, cfg)
+                            .cli_set_running_ospf_interface(at, ospf::Version::V2, cfg)
                             .map_err(|_| rejected())?;
                     } else if let Mode::EigrpProcess(asn) = self.mode {
                         let old = staged.eigrp_interface(at, false);
@@ -136,7 +137,7 @@ impl Session {
                                 .map_or(NonZeroU32::new(100).unwrap(), |c| c.delay_tens_us),
                         });
                         staged
-                            .set_running_eigrp_interface(at, cfg)
+                            .cli_set_running_eigrp_interface(at, cfg)
                             .map_err(|_| rejected())?;
                     }
                 }
@@ -165,7 +166,11 @@ impl Session {
                                     ospf::Mode::Active
                                 };
                                 staged
-                                    .set_running_ospf_interface(at, ospf::Version::V2, Some(config))
+                                    .cli_set_running_ospf_interface(
+                                        at,
+                                        ospf::Version::V2,
+                                        Some(config),
+                                    )
                                     .map_err(|_| rejected())?;
                                 count += 1;
                             }
@@ -180,7 +185,7 @@ impl Session {
                                     eigrp::Mode::Active
                                 };
                                 staged
-                                    .set_running_eigrp_interface(at, Some(config))
+                                    .cli_set_running_eigrp_interface(at, Some(config))
                                     .map_err(|_| rejected())?;
                                 count += 1;
                             }
@@ -229,7 +234,7 @@ impl Session {
                     _ => return Err(rejected()),
                 };
                 project
-                    .set_running_hsrp_interface(at, cfg)
+                    .cli_set_running_hsrp_interface(at, cfg)
                     .map_err(|_| rejected())?;
             }
             Op::ShowStandby => {

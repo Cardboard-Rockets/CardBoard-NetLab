@@ -39,6 +39,10 @@ struct Association {
 impl Association {
     fn is_current(&self, project: &Project, client: NodeId) -> bool {
         ready(project, client, Role::Client) == Some(&self.client_config)
+            && (!project.node(client).is_some_and(|n| {
+                n.model
+                    .is_some_and(netlab_topology::EquipmentModel::is_mobile_client)
+            }) || project.wireless_client_available(client))
             && ready(project, self.access_point, Role::AccessPoint) == Some(&self.ap_config)
     }
 }
@@ -69,6 +73,13 @@ impl Associations {
         proof: ExampleProof,
     ) -> Result<(), JoinError> {
         self.reconcile(project);
+        if project.node(client).is_some_and(|n| {
+            n.model
+                .is_some_and(netlab_topology::EquipmentModel::is_mobile_client)
+        }) && !project.wireless_client_available(client)
+        {
+            return Err(JoinError::ClientUnavailable);
+        }
         let client_config =
             ready(project, client, Role::Client).ok_or(JoinError::ClientUnavailable)?;
         let ap_config = ready(project, access_point, Role::AccessPoint)
@@ -205,7 +216,7 @@ impl Associations {
                 .copied()
                 .filter(|&client| {
                     self.access_point(project, client) == Some(ap)
-                        && project.is_port_free(endpoint(client, 0))
+                        && project.wireless_client_available(client)
                 })
                 .collect::<Vec<_>>();
             if members.is_empty() {
@@ -228,6 +239,9 @@ impl Associations {
                     .map_err(|_| RoutedError::InvalidTopology)?;
             }
             for (index, client) in members.into_iter().enumerate() {
+                snapshot
+                    .wireless_packet_host(client)
+                    .map_err(|_| RoutedError::InvalidTopology)?;
                 if !project.dhcp_client(client, false)
                     && project.host_ipv4(client, false).is_none()
                     && let Some(ip) = ready(project, client, Role::Client).and_then(|c| c.ipv4)
@@ -301,10 +315,7 @@ impl Associations {
             .node(ap)
             .is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint))
         {
-            if !project.is_port_free(Endpoint {
-                node: client,
-                port: 0,
-            }) {
+            if !project.wireless_client_available(client) {
                 return Err(RoutedError::WiredClient);
             }
             let snapshot = self.bridge_snapshot(project)?;
@@ -323,7 +334,7 @@ impl Associations {
             .and_then(|c| c.ipv4)
             .ok_or(RoutedError::MissingRadioAddress)?;
         let endpoint = |node, port| Endpoint { node, port };
-        if !project.is_port_free(endpoint(client, 0)) {
+        if !project.wireless_client_available(client) {
             return Err(RoutedError::WiredClient);
         }
         let router = project.node(ap).ok_or(RoutedError::InvalidTopology)?;
@@ -387,7 +398,7 @@ impl Associations {
         let mut n = 1;
         for &member in self.by_client.keys() {
             if self.access_point(project, member) != Some(ap)
-                || !project.is_port_free(endpoint(member, 0))
+                || !project.wireless_client_available(member)
             {
                 continue;
             }
@@ -397,6 +408,9 @@ impl Associations {
             if !radio.contains(ip.address()) || !ip.contains(radio.address()) {
                 continue;
             }
+            snapshot
+                .wireless_packet_host(member)
+                .map_err(|_| RoutedError::InvalidTopology)?;
             snapshot
                 .set_running_host_ipv4(member, Some(as_host(ip)?))
                 .map_err(|_| RoutedError::InvalidTopology)?;

@@ -116,6 +116,13 @@ impl Default for Preference {
 
 impl Preference {
     pub(super) fn system() -> Self {
+        match crate::preview_profile::PreviewProfile::resolve() {
+            crate::preview_profile::PreviewProfile::Isolated(directory) => {
+                return Self::from_path(directory.join("appearance-v1"));
+            }
+            crate::preview_profile::PreviewProfile::Disabled => return Self::default(),
+            crate::preview_profile::PreviewProfile::Standard => {}
+        }
         #[cfg(debug_assertions)]
         if let Some(directory) = std::env::var_os("NETLAB_DEV_RECOVERY_DIR").map(PathBuf::from)
             && directory.is_absolute()

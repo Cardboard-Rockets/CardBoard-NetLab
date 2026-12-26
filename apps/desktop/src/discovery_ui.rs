@@ -1,5 +1,6 @@
 use super::{Locale, Text, Tick, Workspace};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::discovery::{Error, Session};
 use netlab_simulation_core::MICROS_PER_TICK;
 use netlab_topology::{
@@ -42,7 +43,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_discovery(node, self.candidate.clone())
+            .cli_set_running_discovery(node, self.candidate.clone())
             .is_err()
         {
             return false;

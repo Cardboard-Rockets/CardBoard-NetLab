@@ -1,5 +1,6 @@
 //! CDP and LLDP administration inside the virtual device console.
 use super::{Error, ErrorKind, Mode, Op, Reply, Session, interfaces};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     Medium, NodeId, Project,
     discovery::{Config, Direction, Port, Protocol},
@@ -112,7 +113,7 @@ impl Session {
             _ => return Err(rejected),
         }
         project
-            .set_running_discovery(device, cfg)
+            .cli_set_running_discovery(device, cfg)
             .map_err(|_| rejected)?;
         Ok(Reply::default())
     }

@@ -56,6 +56,76 @@ enum Problem {
 }
 
 impl Runtime {
+    pub(super) fn lease_hints(&self, now: Tick) -> Vec<netlab_topology::lease_hints::Ipv6Hint> {
+        self.live(now)
+            .filter_map(|lease| {
+                Some(netlab_topology::lease_hints::Ipv6Hint {
+                    client: lease.endpoint(),
+                    service: lease.server(),
+                    address: lease.address_at(now)?,
+                })
+            })
+            .collect()
+    }
+
+    /// The existing IPv6 UI has one active pool. Do not silently restore a
+    /// hint from a different server or override a manual address.
+    pub(super) fn restore_hints(
+        &mut self,
+        project: &Project,
+        hints: &[netlab_topology::lease_hints::Ipv6Hint],
+        clock: &mut crate::ipv6_host::Runtime,
+    ) {
+        let mut pools = project.active_dhcpv6_pools();
+        let Some((server, _)) = pools.next() else {
+            return;
+        };
+        if pools.next().is_some() {
+            return;
+        }
+        let Ok(mut session) = AddressSession::from_snapshot(Arc::new(project.clone()), server)
+        else {
+            return;
+        };
+        for hint in hints
+            .iter()
+            .filter(|hint| hint.service == server)
+            .take(MAX_CLIENTS)
+        {
+            if project
+                .interface_ipv6(hint.client, false)
+                .is_some_and(|interface| interface.unicast().is_some())
+            {
+                continue;
+            }
+            if project.link_state(hint.client) != Some(netlab_topology::LinkState::Up) {
+                continue;
+            }
+            self.sequence = self.sequence.wrapping_add(2) & 0x00ff_ffff;
+            let xid = |value: u32| {
+                let [_, a, b, c] = value.to_be_bytes();
+                [a, b, c]
+            };
+            let Ok(report) = session.request_checked_preferred(
+                hint.client,
+                0,
+                xid(self.sequence),
+                xid(self.sequence.wrapping_add(1)),
+                Some(hint.address),
+            ) else {
+                continue;
+            };
+            if matches!(report.activation,AddressActivation::Ready(addr) if addr.address_at(report.completed)==Some(hint.address))
+            {
+                self.results.insert(hint.client, Some(Ok(report)));
+            }
+        }
+        clock.observe_time(session.now());
+        if !self.results.is_empty() {
+            self.session = Some(session);
+        }
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.session = None;
         self.results.clear();
@@ -428,6 +498,78 @@ mod tests {
             ws.dhcpv6_leases.poll(ws.revision, &mut ws.ipv6_host);
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn checked_ipv6_address_is_revalidated_after_archive_reopen() {
+        let (mut ws, client, _) = lab();
+        let ctx = egui::Context::default();
+        ws.dhcpv6_leases
+            .start(&ws.topology, ws.revision, client, &ctx, ws.ipv6_host.now())
+            .unwrap();
+        finish(&mut ws);
+        let hints = ws.lease_hints();
+        assert_eq!(hints.ipv6.len(), 1);
+        let expected = hints.ipv6[0].address;
+        let archive = netlab_project_format::write_with_lease_hints(
+            std::io::Cursor::new(Vec::new()),
+            &ws.topology,
+            &hints,
+        )
+        .unwrap();
+        let mut reopened =
+            Workspace::with_opened(netlab_project_format::read_from(archive).unwrap()).unwrap();
+        assert_eq!(
+            reopened
+                .dhcpv6_leases
+                .lease(client, reopened.ipv6_host.now())
+                .unwrap()
+                .address_at(reopened.ipv6_host.now()),
+            Some(expected)
+        );
+        assert!(!reopened.dirty);
+        reopened
+            .dhcpv6_leases
+            .start(
+                &reopened.topology,
+                reopened.revision,
+                client,
+                &ctx,
+                reopened.ipv6_host.now(),
+            )
+            .unwrap();
+        finish(&mut reopened);
+        assert_eq!(reopened.lease_hints().ipv6[0].address, expected);
+        let mut modified = reopened.topology.clone();
+        let global = Address::new("2001:db8:40::55".parse().unwrap(), 64);
+        modified
+            .set_running_interface_ipv6(
+                client,
+                Interface::new(global, Address::new("fe80::a".parse().unwrap(), 64)),
+            )
+            .unwrap();
+        let archive = netlab_project_format::write_with_lease_hints(
+            std::io::Cursor::new(Vec::new()),
+            &modified,
+            &hints,
+        )
+        .unwrap();
+        let reopened =
+            Workspace::with_opened(netlab_project_format::read_from(archive).unwrap()).unwrap();
+        assert!(
+            reopened
+                .dhcpv6_leases
+                .lease(client, reopened.ipv6_host.now())
+                .is_none()
+        );
+        assert_eq!(
+            reopened
+                .topology
+                .interface_ipv6(client, false)
+                .unwrap()
+                .unicast(),
+            global
+        );
     }
 
     #[test]

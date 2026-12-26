@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     Protocol,
     wireless::{EchoError, EchoReport, ExampleProof, JoinError, Medium},
@@ -76,7 +77,7 @@ impl Draft {
         };
         let before = ws.topology.clone();
         ws.topology
-            .set_running_wireless(node, desired)
+            .cli_set_running_wireless(node, desired)
             .map_err(|_| ConfigError::Device)?;
         ws.record_if_changed(before);
         Ok(())
@@ -187,10 +188,16 @@ impl Probe {
             && (role == Role::AccessPoint
                 || ws.wireless.access_point(&ws.topology, node).is_some());
         ui.separator();
-        ui.label(tr(
-            "Ping inside the access point",
-            "Ping внутри точки доступа",
-        ));
+        let bridged = ws
+            .wireless
+            .access_point(&ws.topology, node)
+            .and_then(|ap| ws.topology.node(ap))
+            .is_some_and(|ap| ap.model == Some(EquipmentModel::WirelessAccessPoint));
+        ui.label(if bridged {
+            tr("Network diagnostics", "Диагностика сети")
+        } else {
+            tr("Ping inside the access point", "Ping внутри точки доступа")
+        });
         if !ready {
             ui.label(tr(
                 "Set a radio IPv4 address, power on and connect first.",
@@ -210,7 +217,7 @@ impl Probe {
             {
                 self.observation = None;
             }
-            if ui
+            if !bridged && ui
                 .add_enabled(!self.target.trim().is_empty(), egui::Button::new("Ping"))
                 .clicked()
             {
@@ -315,6 +322,7 @@ pub(super) struct Editor {
     join_error: Option<JoinError>,
     probe: Probe,
     dhcp_result: Option<String>,
+    mobile_password: String,
 }
 
 impl Editor {
@@ -339,6 +347,17 @@ impl Editor {
             _ => return,
         };
         let tr = |en, ru| label(locale, en, ru);
+        if ws
+            .topology
+            .node(node)
+            .is_some_and(|n| n.model.is_some_and(EquipmentModel::is_mobile_client))
+        {
+            self.mobile_connection(ui, ws, node, locale);
+            if ws.wireless.access_point(&ws.topology, node).is_some() {
+                self.probe.show(ui, ws, node, Role::Client, locale);
+            }
+            return;
+        }
         egui::CollapsingHeader::new(wireless_header(locale))
             .id_salt(("wireless", node.get()))
             .default_open(true)
@@ -373,6 +392,224 @@ impl Editor {
                         }
                     });
             });
+    }
+
+    /// Scan existing virtual access points, configure just the selected
+    /// network, and commit its credentials only on successful association.
+    fn connect_mobile(
+        ws: &mut Workspace,
+        client: NodeId,
+        ap: NodeId,
+        password: &str,
+    ) -> Result<(), JoinError> {
+        let config = ws
+            .topology
+            .wireless(client, false)
+            .ok_or(JoinError::ClientUnavailable)?;
+        let network = ws
+            .topology
+            .wireless(ap, false)
+            .ok_or(JoinError::AccessPointUnavailable)?;
+        let proof = if network.lesson == Lesson::Open {
+            ExampleProof::NotNeeded
+        } else {
+            ExampleProof::Incorrect
+        };
+        let passphrase = if network.lesson == Lesson::Open {
+            None
+        } else {
+            Some(Passphrase::new(password).ok_or(JoinError::ExampleRejected)?)
+        };
+        let previous = ws.topology.clone();
+        let mut candidate = previous.clone();
+        candidate
+            .cli_set_running_wireless(
+                client,
+                Some(Config {
+                    role: Role::Client,
+                    network: network.network.clone(),
+                    lesson: network.lesson,
+                    passphrase,
+                    ipv4: config.ipv4,
+                }),
+            )
+            .map_err(|_| JoinError::ClientUnavailable)?;
+        ws.wireless.join(&candidate, client, ap, proof)?;
+        ws.topology = candidate;
+        ws.record_if_changed(previous);
+        ws.refresh_dhcp_runtime();
+        Ok(())
+    }
+
+    fn mobile_connection(
+        &mut self,
+        ui: &mut egui::Ui,
+        ws: &mut Workspace,
+        client: NodeId,
+        locale: Locale,
+    ) {
+        let tr = |en, ru| label(locale, en, ru);
+        ui.heading(tr("Wi-Fi networks", "Сети Wi-Fi"));
+        ui.weak(tr(
+            "Only virtual networks in this schematic. The lab password is saved in the project; do not use a real password.",
+            "Только виртуальные сети этой схемы. Учебный пароль сохраняется в проекте; не используйте настоящий пароль.",
+        ));
+        if ws.topology.powered(client) != Some(true) {
+            ui.label(tr("Device is powered off.", "Устройство выключено."));
+            return;
+        }
+        let mut enabled = ws.topology.wireless(client, false).is_some();
+        if ui
+            .checkbox(&mut enabled, tr("Wi-Fi enabled", "Wi-Fi включён"))
+            .changed()
+        {
+            let previous = ws.topology.clone();
+            let config = if enabled {
+                NetworkName::new("NetLab").map(|network| Config {
+                    role: Role::Client,
+                    network,
+                    lesson: Lesson::Open,
+                    passphrase: None,
+                    ipv4: None,
+                })
+            } else {
+                None
+            };
+            if ws.topology.cli_set_running_wireless(client, config).is_ok() {
+                ws.record_if_changed(previous);
+                self.join_error = None;
+                self.dhcp_result = None;
+            }
+        }
+        if !enabled {
+            return;
+        }
+        if !ws.topology.wireless_client_available(client) {
+            ui.label(tr(
+                "Disconnect the Ethernet cable to use the radio.",
+                "Отключите Ethernet-кабель, чтобы использовать Wi-Fi.",
+            ));
+            return;
+        }
+        if ws.wireless.access_point(&ws.topology, client).is_some() {
+            self.connection(ui, ws, client, locale);
+            return;
+        }
+        let points: Vec<_> = ws
+            .topology
+            .nodes()
+            .filter_map(|(id, node)| {
+                if ws.topology.powered(id) != Some(true) {
+                    return None;
+                }
+                let cfg = ws.topology.wireless(id, false)?;
+                (cfg.role == Role::AccessPoint).then(|| {
+                    (
+                        id,
+                        format!(
+                            "{} · {} · {}",
+                            cfg.network.as_str(),
+                            lesson_name(cfg.lesson, locale),
+                            node.name
+                        ),
+                        cfg.network.clone(),
+                        cfg.lesson,
+                    )
+                })
+            })
+            .collect();
+        if self
+            .target
+            .is_some_and(|id| !points.iter().any(|(ap, _, _, _)| *ap == id))
+        {
+            self.target = None;
+            self.mobile_password.clear();
+            self.join_error = None;
+        }
+        if points.is_empty() {
+            ui.label(tr(
+                "No active access points. Configure and enable an AP on the schematic.",
+                "Нет активных точек доступа. Настройте и включите точку доступа на схеме.",
+            ));
+            return;
+        }
+        egui::ComboBox::from_id_salt(("mobile-networks", client.get()))
+            .selected_text(
+                self.target
+                    .and_then(|id| points.iter().find(|row| row.0 == id))
+                    .map_or_else(
+                        || tr("Select network", "Выберите сеть").into(),
+                        |row| row.1.clone(),
+                    ),
+            )
+            .width(230.0)
+            .show_ui(ui, |ui| {
+                for (id, caption, network, lesson) in &points {
+                    if ui
+                        .selectable_value(&mut self.target, Some(*id), caption)
+                        .changed()
+                    {
+                        self.join_error = None;
+                        self.mobile_password = ws
+                            .topology
+                            .wireless(client, false)
+                            .filter(|cfg| cfg.network == *network && cfg.lesson == *lesson)
+                            .and_then(|cfg| cfg.passphrase.as_ref())
+                            .map_or("", Passphrase::as_str)
+                            .to_owned();
+                    }
+                }
+            });
+        if let Some((ap, _, _, lesson)) = self
+            .target
+            .and_then(|id| points.iter().find(|row| row.0 == id))
+        {
+            if *lesson != Lesson::Open {
+                ui.label(tr("Network password", "Пароль сети"));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.mobile_password)
+                            .password(true)
+                            .char_limit(63),
+                    )
+                    .changed()
+                {
+                    self.join_error = None;
+                }
+            }
+            if ui.button(tr("Connect", "Подключиться")).clicked() {
+                self.join_error =
+                    Self::connect_mobile(ws, client, *ap, &self.mobile_password).err();
+                self.dhcp_result = None;
+                if self.join_error.is_none() && ws.topology.dhcp_client(client, false) {
+                    self.dhcp_result = Some(
+                        ws.acquire_ipv4(client)
+                            .map(|_| tr("DHCP address received", "IP получен по DHCP").to_owned())
+                            .unwrap_or_else(|e| e.message(locale)),
+                    );
+                }
+            }
+        }
+        if let Some(error) = self.join_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                match error {
+                    JoinError::ExampleRejected => {
+                        tr("Incorrect network password.", "Неверный пароль сети.")
+                    }
+                    JoinError::AccessPointUnavailable => {
+                        tr("Access point unavailable.", "Точка доступа недоступна.")
+                    }
+                    JoinError::AccessPointFull | JoinError::WorkspaceFull => {
+                        tr("Association limit reached.", "Достигнут лимит подключений.")
+                    }
+                    _ => tr(
+                        "Cannot associate with this network.",
+                        "Не удалось подключиться к этой сети.",
+                    ),
+                },
+            );
+        }
     }
 
     fn configuration(
@@ -470,7 +707,7 @@ impl Editor {
                 let before = ws.topology.clone();
                 self.configuration_error = ws
                     .topology
-                    .copy_running_to_startup(node)
+                    .cli_copy_running_to_startup(node)
                     .err()
                     .map(|_| ConfigError::Device);
                 ws.record_if_changed(before);
@@ -521,10 +758,7 @@ impl Editor {
                 .node(ap)
                 .is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint))
             {
-                if !ws.topology.is_port_free(netlab_topology::Endpoint {
-                    node: client,
-                    port: 0,
-                }) {
+                if !ws.topology.wireless_client_available(client) {
                     ui.label(tr(
                         "Disconnect Ethernet to use Wi-Fi.",
                         "Отключите Ethernet, чтобы использовать Wi-Fi.",
@@ -809,6 +1043,252 @@ mod tests {
             Err(ConfigError::Stale)
         );
     }
+    #[test]
+    fn mobile_clients_scan_authenticate_and_use_real_dhcp_dns_and_icmp() {
+        use netlab_topology::{Command, DhcpPool, Endpoint, HostIpv4};
+        let mut ws = Workspace::new();
+        assert!(ws.add_model(EquipmentModel::Laptop));
+        let laptop = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::Smartphone));
+        let phone = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::WirelessAccessPoint));
+        let ap = ws.selected.unwrap();
+        assert!(ws.add(Kind::Server));
+        let server = ws.selected.unwrap();
+        assert_eq!(ws.topology.node(laptop).unwrap().ports().iter().count(), 1);
+        assert_eq!(ws.topology.node(phone).unwrap().ports().iter().count(), 0);
+        let endpoint = |node| Endpoint { node, port: 0 };
+        assert!(!ws.change(Command::Connect {
+            a: endpoint(phone),
+            b: endpoint(server),
+            cable: None
+        }));
+        assert!(ws.change(Command::Connect {
+            a: endpoint(ap),
+            b: endpoint(server),
+            cable: None
+        }));
+        for client in [laptop, phone] {
+            assert!(ws.topology.dhcp_client(client, false));
+            assert_eq!(
+                ws.topology.wireless(client, false).unwrap().role,
+                Role::Client
+            );
+            assert!(ws.wireless.access_point(&ws.topology, client).is_none());
+        }
+        let ip = |last| Ipv4Addr::new(192, 168, 71, last);
+        let before = ws.topology.clone();
+        ws.topology
+            .set_running_host_ipv4(server, Some(HostIpv4::new(ip(2), 24).unwrap()))
+            .unwrap();
+        ws.topology
+            .set_running_dhcp_pool(
+                endpoint(server),
+                Some(DhcpPool::new(ip(10), 24, 6, None, Some(ip(2)), &[]).unwrap()),
+            )
+            .unwrap();
+        let name = netlab_topology::DnsName::parse("lab.test").unwrap();
+        let record = netlab_topology::DnsRecord {
+            address: ip(2),
+            ttl: 30,
+        };
+        let mut dns = netlab_topology::DnsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(dns.zone.put(name.clone(), record));
+        ws.topology
+            .set_running_dns_config(server, Some(dns))
+            .unwrap();
+        ws.record_if_changed(before);
+        let mut draft = Draft::load(&ws, ap);
+        draft.enabled = true;
+        draft.name = "Lab Wi-Fi".into();
+        draft.lesson = Lesson::Wpa2;
+        draft.passphrase = "lab-password".into();
+        draft.apply(&mut ws, ap, Role::AccessPoint).unwrap();
+        assert!(ws.acquire_ipv4(phone).is_err());
+        assert_eq!(
+            ws.wireless
+                .join(&ws.topology, phone, ap, ExampleProof::Matching),
+            Err(JoinError::NetworkMismatch)
+        );
+        let before = ws.topology.clone();
+        assert_eq!(
+            Editor::connect_mobile(&mut ws, phone, ap, "bad-password"),
+            Err(JoinError::ExampleRejected)
+        );
+        assert_eq!(before, ws.topology);
+        Editor::connect_mobile(&mut ws, laptop, ap, "lab-password").unwrap();
+        Editor::connect_mobile(&mut ws, phone, ap, "lab-password").unwrap();
+        ws.acquire_ipv4(laptop).unwrap();
+        ws.acquire_ipv4(phone).unwrap();
+        let laptop_ip = ws.dhcp_address(laptop).unwrap().lease.address;
+        let phone_ip = ws.dhcp_address(phone).unwrap().lease.address;
+        assert_ne!(laptop_ip, phone_ip);
+        for (client, peer) in [(laptop, phone_ip), (phone, laptop_ip)] {
+            let mut pc = crate::pc::ComputerDesktop::default();
+            let ping = pc.command(&mut ws, client, &format!("ping -n 2 {peer}"), Locale::En);
+            assert!(ping.last().unwrap().contains("Received: 2"), "{ping:?}");
+            let ping = pc.command(&mut ws, client, "ping -n 2 lab.test", Locale::En);
+            assert!(ping.last().unwrap().contains("Received: 2"), "{ping:?}");
+            let config = pc.command(&mut ws, client, "ipconfig /all", Locale::En);
+            assert!(config.iter().any(|line| line.contains("Wi-Fi: associated")));
+            let route = pc.command(&mut ws, client, "route print", Locale::En);
+            assert!(route.iter().any(|line| line.contains("Wi-Fi")));
+        }
+        assert!(
+            netlab_packet_core::project_echo(&ws.bridged_project(), server, phone_ip)
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        // Projection never alters the editable model and connections.
+        assert_eq!(
+            ws.topology.node(phone).unwrap().model,
+            Some(EquipmentModel::Smartphone)
+        );
+        assert_eq!(ws.topology.links().count(), 1);
+        assert!(ws.topology.host_ipv4(phone, false).is_none());
+        assert!(ws.wireless.disconnect(phone));
+        ws.refresh_dhcp_runtime();
+        assert!(ws.dhcp_address(phone).is_none());
+        assert!(
+            ws.wireless
+                .routed_cell(&ws.leased_project(), phone)
+                .is_err()
+        );
+        let bytes = netlab_project_format::write_to(std::io::Cursor::new(Vec::new()), &ws.topology)
+            .unwrap()
+            .into_inner();
+        let reopened = netlab_project_format::read_from(std::io::Cursor::new(bytes))
+            .unwrap()
+            .project;
+        assert_eq!(reopened, ws.topology);
+        let mut reopened = Workspace::with_topology(reopened).unwrap();
+        assert!(
+            reopened
+                .wireless
+                .access_point(&reopened.topology, laptop)
+                .is_none()
+        );
+        assert!(
+            reopened
+                .topology
+                .wireless(phone, false)
+                .unwrap()
+                .passphrase
+                .is_some()
+        );
+        Editor::connect_mobile(&mut reopened, phone, ap, "lab-password").unwrap();
+        reopened.acquire_ipv4(phone).unwrap();
+        let response = crate::pc::ComputerDesktop::default().command(
+            &mut reopened,
+            phone,
+            "ping -n 2 lab.test",
+            Locale::En,
+        );
+        assert!(
+            response.last().unwrap().contains("Received: 2"),
+            "{response:?}"
+        );
+        // Optional wired laptop interface takes priority over its radio.
+        assert!(reopened.add(Kind::Pc));
+        let wired = reopened.selected.unwrap();
+        Editor::connect_mobile(&mut reopened, laptop, ap, "lab-password").unwrap();
+        assert!(reopened.change(Command::Connect {
+            a: endpoint(laptop),
+            b: endpoint(wired),
+            cable: None
+        }));
+        assert!(
+            reopened
+                .wireless
+                .access_point(&reopened.topology, laptop)
+                .is_none()
+        );
+        assert_eq!(
+            Editor::connect_mobile(&mut reopened, laptop, ap, "lab-password"),
+            Err(JoinError::ClientUnavailable)
+        );
+    }
+
+    #[test]
+    fn static_smartphone_pdu_uses_radio_and_never_invents_ethernet() {
+        use netlab_topology::{Command, Endpoint, HostIpv4};
+        let mut ws = Workspace::new();
+        assert!(ws.add_model(EquipmentModel::Smartphone));
+        let phone = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::WirelessAccessPoint));
+        let ap = ws.selected.unwrap();
+        assert!(ws.add(Kind::Pc));
+        let wired = ws.selected.unwrap();
+        let endpoint = |node| Endpoint { node, port: 0 };
+        assert!(ws.change(Command::Connect {
+            a: endpoint(ap),
+            b: endpoint(wired),
+            cable: None
+        }));
+        let before = ws.topology.clone();
+        let ip = |last| Ipv4Addr::new(192, 168, 79, last);
+        ws.topology
+            .set_running_host_ipv4(wired, Some(HostIpv4::new(ip(2), 24).unwrap()))
+            .unwrap();
+        ws.topology
+            .set_running_host_ipv4(phone, Some(HostIpv4::new(ip(3), 24).unwrap()))
+            .unwrap();
+        ws.record_if_changed(before);
+        let mut draft = Draft::load(&ws, ap);
+        draft.enabled = true;
+        draft.name = "Static Lab".into();
+        draft.apply(&mut ws, ap, Role::AccessPoint).unwrap();
+        Editor::connect_mobile(&mut ws, phone, ap, "").unwrap();
+        assert!(
+            ws.dhcp.is_none(),
+            "test must not accidentally use DHCP packet runtime"
+        );
+        for (source, dest) in [(phone, ip(2)), (wired, ip(3))] {
+            let mut session = ws.start_pdu_ipv4(source, dest).unwrap();
+            while session.step() {}
+            assert!(session.view().rtt.is_some());
+        }
+        assert_eq!(ws.topology.node(phone).unwrap().ports().iter().count(), 0);
+        ws.wireless.disconnect(phone);
+        ws.refresh_dhcp_runtime();
+        let result = ws.start_pdu_ipv4(wired, ip(3));
+        if let Ok(mut session) = result {
+            while session.step() {}
+            assert_eq!(session.view().rtt, None);
+        }
+    }
+
+    #[test]
+    fn mobile_physical_config_desktop_panels_render_both_locales() {
+        let mut ws = Workspace::new();
+        let ctx = egui::Context::default();
+        for model in [EquipmentModel::Laptop, EquipmentModel::Smartphone] {
+            assert!(ws.add_model(model));
+            let id = ws.selected.unwrap();
+            for locale in [Locale::Ru, Locale::En] {
+                let mut editor = Editor::default();
+                let mut pc = crate::pc::ComputerDesktop::default();
+                let mut voice = crate::voip_ui::Editor::default();
+                for page in [0, 1, 2] {
+                    let before = ws.topology.clone();
+                    let output = ctx.run(egui::RawInput::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| match page {
+                            0 => crate::physical_ui::show(ui, &mut ws, id, locale),
+                            1 => pc.show(ui, &mut ws, id, locale, None, &mut voice, &mut editor),
+                            _ => editor.show(ui, &mut ws, id, locale),
+                        });
+                    });
+                    assert!(!output.shapes.is_empty());
+                    assert_eq!(before, ws.topology);
+                }
+            }
+        }
+    }
+
     #[test]
     fn dedicated_ap_authentication_dhcp_and_bidirectional_packet_forwarding() {
         use netlab_topology::{Applied, Command, DhcpPool, Endpoint, HostIpv4, Position};

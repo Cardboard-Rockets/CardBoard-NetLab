@@ -2,6 +2,7 @@
 use super::{
     Error, ErrorKind, Mode, Op, Reply, SecurityView, Session, Token, interfaces, parse_ipv4,
 };
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     Endpoint, NodeId, Project,
     acl::{Address, Config, Direction, Kind, List, Port, Protocol, Rule, Verdict},
@@ -381,7 +382,7 @@ impl Session {
             _ => return Err(invalid()),
         }
         project
-            .set_running_acl(device, config)
+            .cli_set_running_acl(device, config)
             .map_err(|_| invalid())?;
         if let Some(name) = enter {
             self.acl = Some((device, name));
