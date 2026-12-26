@@ -423,7 +423,7 @@ impl Editor {
         let previous = ws.topology.clone();
         let mut candidate = previous.clone();
         candidate
-            .set_running_wireless(
+            .cli_set_running_wireless(
                 client,
                 Some(Config {
                     role: Role::Client,
@@ -451,8 +451,8 @@ impl Editor {
         let tr = |en, ru| label(locale, en, ru);
         ui.heading(tr("Wi-Fi networks", "Сети Wi-Fi"));
         ui.weak(tr(
-            "Only virtual networks in this schematic. Use a lab-specific password.",
-            "Только виртуальные сети этой схемы. Используйте учебный пароль.",
+            "Only virtual networks in this schematic. The lab password is saved in the project; do not use a real password.",
+            "Только виртуальные сети этой схемы. Учебный пароль сохраняется в проекте; не используйте настоящий пароль.",
         ));
         if ws.topology.powered(client) != Some(true) {
             ui.label(tr("Device is powered off.", "Устройство выключено."));
@@ -475,7 +475,7 @@ impl Editor {
             } else {
                 None
             };
-            if ws.topology.set_running_wireless(client, config).is_ok() {
+            if ws.topology.cli_set_running_wireless(client, config).is_ok() {
                 ws.record_if_changed(previous);
                 self.join_error = None;
                 self.dhcp_result = None;
