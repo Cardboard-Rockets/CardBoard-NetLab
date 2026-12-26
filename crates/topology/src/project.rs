@@ -491,6 +491,32 @@ impl Project {
         self
     }
 
+    /// Partition independent address namespaces by physical data connectivity.
+    /// This is deliberately not a forwarding/reachability predicate: the
+    /// packet engine still evaluates VLANs, ACLs, routes and link operation.
+    pub fn data_island(&self, origin: NodeId) -> std::collections::BTreeSet<NodeId> {
+        let mut found = std::collections::BTreeSet::from([origin]);
+        let mut pending = vec![origin];
+        while let Some(node) = pending.pop() {
+            for (_, link) in self.links().filter(|(_, l)| l.medium != Medium::Console) {
+                let [a, b] = link.ends;
+                let neighbor = if a.node == node {
+                    Some(b.node)
+                } else if b.node == node {
+                    Some(a.node)
+                } else {
+                    None
+                };
+                if let Some(neighbor) = neighbor
+                    && found.insert(neighbor)
+                {
+                    pending.push(neighbor);
+                }
+            }
+        }
+        found
+    }
+
     /// Diagnostic comparison only; archive equality also includes identifier counters.
     pub fn same_content_except_id_counters(&self, other: &Self) -> bool {
         self.configs == other.configs && self.topology.same_graph(&other.topology)

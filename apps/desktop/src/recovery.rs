@@ -1,6 +1,7 @@
 //! Separate crash-recovery copies. This module never receives a user project path.
 use eframe::egui;
-use netlab_project_format::Project;
+use netlab_project_format::{Opened, Project};
+use netlab_topology::lease_hints::LeaseHints;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,7 +16,7 @@ pub struct Recovery {
     directory: Option<PathBuf>,
     active: Option<PathBuf>,
     candidates: Vec<PathBuf>,
-    written: Option<Project>,
+    written: Option<(Project, LeaseHints)>,
     next_write: Option<Instant>,
     pending: Option<Pending>,
 }
@@ -23,6 +24,7 @@ pub struct Recovery {
 struct Pending {
     path: PathBuf,
     topology: Project,
+    leases: LeaseHints,
     worker: JoinHandle<bool>,
     retired: bool,
 }
@@ -65,13 +67,18 @@ impl Recovery {
 
     /// Probe only on explicit restore. Each attempt uses the normal bounded CNL
     /// parser; unreadable drafts remain on disk.
+    #[cfg(test)]
     pub fn restore_candidate(&self) -> Option<(PathBuf, Project)> {
+        self.restore_candidate_with_leases()
+            .map(|(path, opened)| (path, opened.project))
+    }
+    pub fn restore_candidate_with_leases(&self) -> Option<(PathBuf, Opened)> {
         self.candidates.iter().find_map(|path| {
             if !fs::symlink_metadata(path).ok()?.is_file() {
                 return None;
             }
             let opened = netlab_project_format::open(path).ok()?;
-            Some((path.clone(), opened.project))
+            Some((path.clone(), opened))
         })
     }
 
@@ -90,23 +97,48 @@ impl Recovery {
         self.next_write = None;
     }
 
+    #[cfg(test)]
     pub fn adopt(&mut self, path: PathBuf, loaded: &Project) {
+        self.adopt_with_leases(path, loaded, &LeaseHints::default());
+    }
+    pub fn adopt_with_leases(&mut self, path: PathBuf, loaded: &Project, leases: &LeaseHints) {
         self.active = Some(path);
         self.candidates.clear();
-        self.written = Some(loaded.clone());
+        self.written = Some((loaded.clone(), leases.clone()));
         self.next_write = Some(Instant::now() + INTERVAL);
     }
 
     /// Poll an off-thread, atomic write; never wait for disk on the GUI thread.
+    #[cfg(test)]
     pub fn tick(&mut self, ctx: &egui::Context, dirty: bool, topology: &Project) -> bool {
-        self.tick_at(ctx, dirty, topology, Instant::now())
+        self.tick_with_leases(ctx, dirty, topology, &LeaseHints::default())
+    }
+    pub fn tick_with_leases(
+        &mut self,
+        ctx: &egui::Context,
+        dirty: bool,
+        topology: &Project,
+        leases: &LeaseHints,
+    ) -> bool {
+        self.tick_at_with_leases(ctx, dirty, topology, leases, Instant::now())
     }
 
+    #[cfg(test)]
     fn tick_at(
         &mut self,
         ctx: &egui::Context,
         dirty: bool,
         topology: &Project,
+        now: Instant,
+    ) -> bool {
+        self.tick_at_with_leases(ctx, dirty, topology, &LeaseHints::default(), now)
+    }
+    fn tick_at_with_leases(
+        &mut self,
+        ctx: &egui::Context,
+        dirty: bool,
+        topology: &Project,
+        leases: &LeaseHints,
         now: Instant,
     ) -> bool {
         let mut failed = false;
@@ -120,7 +152,7 @@ impl Recovery {
             if job.retired {
                 let _ = fs::remove_file(job.path);
             } else if saved {
-                self.written = Some(job.topology);
+                self.written = Some((job.topology, job.leases));
             } else {
                 failed = true;
             }
@@ -129,7 +161,12 @@ impl Recovery {
             ctx.request_repaint_after(Duration::from_millis(100));
             return failed;
         }
-        if !dirty || self.written.as_ref() == Some(topology) {
+        if !dirty
+            || self
+                .written
+                .as_ref()
+                .is_some_and(|(saved, saved_leases)| saved == topology && saved_leases == leases)
+        {
             return failed;
         }
         let Some(dir) = self.directory.clone() else {
@@ -148,17 +185,25 @@ impl Recovery {
         let data = topology.clone();
         let worker_path = path.clone();
         let worker_data = data.clone();
+        let lease_data = leases.clone();
+        let worker_leases = lease_data.clone();
         match thread::Builder::new()
             .name("netlab-recovery".into())
             .spawn(move || {
                 fs::create_dir_all(dir).is_ok()
-                    && netlab_project_format::save(&worker_path, &worker_data).is_ok()
+                    && netlab_project_format::save_with_lease_hints(
+                        &worker_path,
+                        &worker_data,
+                        &worker_leases,
+                    )
+                    .is_ok()
             }) {
             Ok(worker) => {
                 self.pending = Some(Pending {
                     worker,
                     path,
                     topology: data,
+                    leases: lease_data,
                     retired: false,
                 });
                 ctx.request_repaint_after(Duration::from_millis(100));

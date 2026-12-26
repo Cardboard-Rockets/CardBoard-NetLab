@@ -1430,6 +1430,7 @@ struct Workspace {
     selected: Option<NodeId>,
     dirty: bool,
     clean_checkpoint: Option<Project>,
+    clean_leases: netlab_topology::lease_hints::LeaseHints,
     revision: u64,
     dhcp: Option<(u64, netlab_packet_core::DhcpSession<'static>)>,
     rip: Option<netlab_packet_core::rip::Session>,
@@ -1465,6 +1466,7 @@ impl Workspace {
             selected: None,
             dirty: false,
             clean_checkpoint: Some(Project::default()),
+            clean_leases: Default::default(),
             revision: 0,
             dhcp: None,
             rip: None,
@@ -1501,12 +1503,28 @@ impl Workspace {
         ws.mark_saved();
         Some(ws)
     }
+    fn with_opened(opened: netlab_project_format::Opened) -> Option<Self> {
+        let mut workspace = Self::with_topology(opened.project)?;
+        workspace.restore_lease_hints(opened.lease_hints.as_ref());
+        workspace.mark_saved();
+        Some(workspace)
+    }
+    fn update_lease_dirty(&mut self) {
+        if self.clean_leases != self.lease_hints() {
+            self.dirty = true;
+        } else if let Some(clean) = &self.clean_checkpoint {
+            self.dirty = clean != &self.topology;
+        }
+    }
+
     fn mark_saved(&mut self) {
         self.clean_checkpoint = Some(self.topology.clone());
+        self.clean_leases = self.lease_hints();
         self.dirty = false;
     }
     fn has_only_unsaved_id_counters(&self) -> bool {
         self.dirty
+            && self.clean_leases == self.lease_hints()
             && self.clean_checkpoint.as_ref().is_some_and(|saved| {
                 saved != &self.topology && saved.same_content_except_id_counters(&self.topology)
             })
@@ -1728,7 +1746,8 @@ impl Workspace {
         self.engine = engine;
         self.runtime = runtime;
         if editor_only {
-            self.dirty = self.clean_checkpoint.as_ref() != Some(&self.topology);
+            self.dirty = self.clean_checkpoint.as_ref() != Some(&self.topology)
+                || self.clean_leases != self.lease_hints();
             return true;
         }
         if self
@@ -1761,6 +1780,7 @@ impl Workspace {
             voice.replace_project(&self.topology);
         }
         self.wireless.reconcile(&self.topology);
+        self.update_lease_dirty();
         true
     }
     fn remove(&mut self, id: NodeId) {
@@ -4076,9 +4096,10 @@ impl Desktop {
         }
         match file_compat::probe(&path) {
             Ok(opened) => {
-                if let Some(workspace) = Workspace::with_topology(opened.project) {
+                let migrated = opened.migrated;
+                if let Some(workspace) = Workspace::with_opened(opened) {
                     self.file_compatibility = None;
-                    self.pending_open = Some((workspace, path, opened.migrated));
+                    self.pending_open = Some((workspace, path, migrated));
                     self.file_action(FileAction::Open);
                 } else {
                     self.file_compatibility = Some(file_compat::Assessment::InvalidNative);
@@ -4113,11 +4134,12 @@ impl Desktop {
             }
             FileAction::New => (Workspace::new(), None, None, None),
             FileAction::Recover => {
-                let Some((draft_path, topology)) = self.recovery.restore_candidate() else {
+                let Some((draft_path, opened)) = self.recovery.restore_candidate_with_leases()
+                else {
                     self.notice = Some(Text::FileError);
                     return;
                 };
-                let Some(mut ws) = Workspace::with_topology(topology) else {
+                let Some(mut ws) = Workspace::with_opened(opened) else {
                     self.notice = Some(Text::FileError);
                     return;
                 };
@@ -4136,7 +4158,8 @@ impl Desktop {
         };
         self.recovery.clear_current();
         if let Some(path) = recovered_draft {
-            self.recovery.adopt(path, &ws.topology);
+            self.recovery
+                .adopt_with_leases(path, &ws.topology, &ws.lease_hints());
         }
         self.workspace = ws;
         self.topology_search = Default::default();
@@ -4238,7 +4261,11 @@ impl Desktop {
             self.notice = Some(Text::OriginalProtected);
             return;
         }
-        match netlab_project_format::save(&path, &self.workspace.topology) {
+        match netlab_project_format::save_with_lease_hints(
+            &path,
+            &self.workspace.topology,
+            &self.workspace.lease_hints(),
+        ) {
             Ok(()) => {
                 self.workspace.mark_saved();
                 self.recovery.clear_current();
@@ -5634,10 +5661,12 @@ impl eframe::App for Desktop {
                 }
             }
         }
-        if self.recovery.tick(
+        self.workspace.update_lease_dirty();
+        if self.recovery.tick_with_leases(
             ctx,
             self.workspace.dirty && !self.allow_close,
             &self.workspace.topology,
+            &self.workspace.lease_hints(),
         ) {
             self.notice = Some(Text::RecoveryFailed);
         }

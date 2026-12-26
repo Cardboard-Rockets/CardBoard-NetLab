@@ -93,6 +93,9 @@ const MANIFEST: &str = "manifest.json";
 const TOPOLOGY: &str = "topology.json";
 const CHECKSUMS: &str = "checksums.json";
 const CONFIGS: &str = "configuration.json";
+const LEASE_HINTS: &str = "dhcp-lease-hints.json";
+const LEASE_HINTS_FEATURE: &str = "dhcp-lease-hints";
+const MAX_LEASE_HINTS: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -136,6 +139,8 @@ struct Checksums {
     topology_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     configuration_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_hints_sha256: Option<String>,
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -286,11 +291,45 @@ fn required_features(project: &Project) -> Vec<String> {
 }
 
 pub fn write_to<W: Write + Seek>(writer: W, project: &Project) -> Result<W, Error> {
+    write_project(writer, project, None)
+}
+
+/// Save address preferences separately from immutable project configuration.
+/// The empty member is meaningful: explicitly no active leases were saved.
+pub fn write_with_lease_hints<W: Write + Seek>(
+    writer: W,
+    project: &Project,
+    hints: &netlab_topology::lease_hints::LeaseHints,
+) -> Result<W, Error> {
+    write_project(writer, project, Some(hints))
+}
+
+fn write_project<W: Write + Seek>(
+    writer: W,
+    project: &Project,
+    hints: Option<&netlab_topology::lease_hints::LeaseHints>,
+) -> Result<W, Error> {
+    let lease_bytes = if let Some(hints) = hints {
+        if !hints.valid() {
+            return Err(Error::Invalid("invalid DHCP lease hints"));
+        }
+        let data = serde_json::to_vec(hints)?;
+        if data.len() as u64 > MAX_LEASE_HINTS {
+            return Err(Error::Invalid("DHCP lease hints too large"));
+        }
+        Some(data)
+    } else {
+        None
+    };
+    let mut features = required_features(project);
+    if lease_bytes.is_some() {
+        features.push(LEASE_HINTS_FEATURE.into());
+    }
     let manifest = serde_json::to_vec(&Manifest {
         format: FORMAT.into(),
         schema_version: VERSION,
         minimum_reader_version: VERSION,
-        required_features: required_features(project),
+        required_features: features,
     })?;
     let topology = serde_json::to_vec(&project.snapshot())?;
     let configs = serde_json::to_vec(&project.configuration_snapshot())?;
@@ -304,6 +343,7 @@ pub fn write_to<W: Write + Seek>(writer: W, project: &Project) -> Result<W, Erro
         manifest_sha256: sha256(&manifest),
         topology_sha256: sha256(&topology),
         configuration_sha256: Some(sha256(&configs)),
+        lease_hints_sha256: lease_bytes.as_ref().map(|bytes| sha256(bytes)),
     })?;
     let mut zip = ZipWriter::new(writer);
     for (name, data) in [
@@ -318,6 +358,13 @@ pub fn write_to<W: Write + Seek>(writer: W, project: &Project) -> Result<W, Erro
         )?;
         zip.write_all(&data)?;
     }
+    if let Some(data) = lease_bytes {
+        zip.start_file(
+            LEASE_HINTS,
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )?;
+        zip.write_all(&data)?;
+    }
     Ok(zip.finish()?)
 }
 
@@ -325,6 +372,7 @@ pub fn write_to<W: Write + Seek>(writer: W, project: &Project) -> Result<W, Erro
 pub struct Opened {
     pub project: Project,
     pub migrated: bool,
+    pub lease_hints: Option<netlab_topology::lease_hints::LeaseHints>,
 }
 
 pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
@@ -333,11 +381,12 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
     }
     reader.rewind()?;
     let mut zip = ZipArchive::new(reader)?;
-    if !matches!(zip.len(), 3 | 4) {
+    if !matches!(zip.len(), 3 | 4 | 5) {
         return Err(Error::Invalid("unexpected archive members"));
     }
     zip.validate_header_consistency()?;
-    let (mut manifest, mut topology, mut checksums, mut configs) = (None, None, None, None);
+    let (mut manifest, mut topology, mut checksums, mut configs, mut lease_bytes) =
+        (None, None, None, None, None);
     for index in 0..zip.len() {
         let mut file = zip.by_index(index)?;
         let (slot, limit) = match file.name_raw() {
@@ -345,6 +394,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
             name if name == TOPOLOGY.as_bytes() => (&mut topology, MAX_TOPOLOGY),
             name if name == CHECKSUMS.as_bytes() => (&mut checksums, MAX_META),
             name if name == CONFIGS.as_bytes() => (&mut configs, MAX_CONFIG),
+            name if name == LEASE_HINTS.as_bytes() => (&mut lease_bytes, MAX_LEASE_HINTS),
             _ => return Err(Error::Invalid("unexpected archive path")),
         };
         if !file.is_file()
@@ -391,6 +441,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | DEVICE_POWER
                     | DEVICE_CLI
                     | DHCP_SETTINGS
+                    | LEASE_HINTS_FEATURE
                     | DHCP_RESERVATIONS
                     | DHCP_OPTION_150
                     | DNS_SETTINGS
@@ -471,10 +522,33 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
         }
         _ => return Err(Error::Invalid("configuration member or checksum mismatch")),
     }
-    if required_features(&project) != manifest.required_features {
+    let lease_hints = match (migrated, lease_bytes, checksums.lease_hints_sha256) {
+        (_, None, None) => None,
+        (false, Some(data), Some(checksum)) if sha256(&data) == checksum => {
+            let hints: netlab_topology::lease_hints::LeaseHints = serde_json::from_slice(&data)?;
+            if !hints.valid() {
+                return Err(Error::Invalid("invalid DHCP lease hints"));
+            }
+            Some(hints)
+        }
+        _ => {
+            return Err(Error::Invalid(
+                "DHCP lease hints member or checksum mismatch",
+            ));
+        }
+    };
+    let mut features = required_features(&project);
+    if lease_hints.is_some() {
+        features.push(LEASE_HINTS_FEATURE.into());
+    }
+    if features != manifest.required_features {
         return Err(Error::Invalid("configuration feature mismatch"));
     }
-    Ok(Opened { project, migrated })
+    Ok(Opened {
+        project,
+        migrated,
+        lease_hints,
+    })
 }
 
 pub fn open(path: &Path) -> Result<Opened, Error> {
@@ -494,9 +568,31 @@ pub fn save(path: &Path, project: &Project) -> Result<(), Error> {
     })
 }
 
+pub fn save_with_lease_hints(
+    path: &Path,
+    project: &Project,
+    hints: &netlab_topology::lease_hints::LeaseHints,
+) -> Result<(), Error> {
+    save_project_using(path, project, Some(hints), |temporary, path| {
+        temporary
+            .persist(path)
+            .map_err(|error| error.error)
+            .map(drop)
+    })
+}
+
 fn save_using(
     path: &Path,
     project: &Project,
+    replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    save_project_using(path, project, None, replace)
+}
+
+fn save_project_using(
+    path: &Path,
+    project: &Project,
+    hints: Option<&netlab_topology::lease_hints::LeaseHints>,
     replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> std::io::Result<()>,
 ) -> Result<(), Error> {
     let parent = path
@@ -504,9 +600,10 @@ fn save_using(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    write_to(temporary.as_file_mut(), project)?;
+    write_project(temporary.as_file_mut(), project, hints)?;
     temporary.as_file_mut().sync_all()?;
-    if read_from(temporary.as_file_mut())?.project != *project {
+    let reopened = read_from(temporary.as_file_mut())?;
+    if reopened.project != *project || reopened.lease_hints.as_ref() != hints {
         return Err(Error::Invalid("round-trip mismatch"));
     }
     replace(temporary, path)?;
@@ -547,6 +644,53 @@ mod tests {
             })
             .unwrap();
         topology
+    }
+
+    #[test]
+    fn lease_hint_archive_distinguishes_legacy_empty_and_tampered_preferences() {
+        use netlab_topology::lease_hints::{Ipv4Hint, LeaseHints};
+        let project = Project::from_topology(fixture());
+        let [client, service] = project.links().next().unwrap().1.ends;
+        let hint = Ipv4Hint {
+            client,
+            service,
+            relay: None,
+            address: "192.0.2.10".parse().unwrap(),
+        };
+        let hints = LeaseHints {
+            ipv4: vec![hint],
+            ipv6: vec![],
+        };
+        let legacy = read_from(write_to(Cursor::new(Vec::new()), &project).unwrap()).unwrap();
+        assert_eq!(legacy.lease_hints, None);
+        let empty = LeaseHints::default();
+        let opened =
+            read_from(write_with_lease_hints(Cursor::new(Vec::new()), &project, &empty).unwrap())
+                .unwrap();
+        assert_eq!(opened.lease_hints, Some(empty));
+        let archive = write_with_lease_hints(Cursor::new(Vec::new()), &project, &hints).unwrap();
+        let opened = read_from(archive.clone()).unwrap();
+        assert_eq!(opened.project, project);
+        assert_eq!(opened.lease_hints, Some(hints.clone()));
+        let duplicate = LeaseHints {
+            ipv4: vec![hint, hint],
+            ipv6: vec![],
+        };
+        assert!(write_with_lease_hints(Cursor::new(Vec::new()), &project, &duplicate).is_err());
+        let mut original = ZipArchive::new(archive).unwrap();
+        let mut modified = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..original.len() {
+            let mut member = original.by_index(i).unwrap();
+            modified
+                .start_file(member.name(), SimpleFileOptions::default())
+                .unwrap();
+            if member.name() == LEASE_HINTS {
+                modified.write_all(b"{\"ipv4\":[],\"ipv6\":[]}").unwrap();
+            } else {
+                std::io::copy(&mut member, &mut modified).unwrap();
+            }
+        }
+        assert!(read_from(modified.finish().unwrap()).is_err());
     }
 
     #[test]
@@ -6301,6 +6445,7 @@ mod tests {
             let checksums = serde_json::to_vec(&Checksums {
                 manifest_sha256: sha256(&manifest),
                 configuration_sha256: None,
+                lease_hints_sha256: None,
                 topology_sha256: if valid_checksum {
                     sha256(&topology)
                 } else {
