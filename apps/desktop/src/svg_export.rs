@@ -35,8 +35,35 @@ fn accent(profile: Profile) -> &'static str {
     }
 }
 
+fn note_rows(text: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let chars: Vec<_> = line.chars().collect();
+        if chars.is_empty() {
+            rows.push(String::new());
+        } else {
+            rows.extend(chars.chunks(30).map(|part| part.iter().collect()));
+        }
+    }
+    rows
+}
+
 fn encode(project: &Project) -> Option<String> {
-    let mut positions = project.nodes().map(|(_, node)| node.position);
+    let mut positions = project
+        .nodes()
+        .map(|(_, node)| node.position)
+        .chain(project.notes().flat_map(|(_, n)| {
+            [
+                n.position,
+                Position {
+                    x: n.position.x.saturating_add(220),
+                    y: n.position
+                        .y
+                        .saturating_add(16 + 18 * note_rows(&n.text).len() as i32),
+                },
+            ]
+        }))
+        .chain(project.links().filter_map(|(id, _)| project.cable_bend(id)));
     let Position { x, y } = positions.next()?;
     let (min_x, min_y, max_x, max_y) = positions.fold(
         (x, y, x, y),
@@ -86,7 +113,18 @@ fn encode(project: &Project) -> Option<String> {
             Medium::Console => r#" stroke-dasharray="2 3""#,
         };
         let lane = lanes[&id];
-        if !lane.parallel() && (x1, y1) != (x2, y2) {
+        if let Some(bend) = project.cable_bend(id) {
+            let (bx, by) = place(bend);
+            writeln!(
+                svg,
+                r#"<path d="M{} {} L{bx} {by} L{} {}"{dash}/>"#,
+                x1 + center_x,
+                y1 + center_y,
+                x2 + center_x,
+                y2 + center_y
+            )
+            .ok()?;
+        } else if !lane.parallel() && (x1, y1) != (x2, y2) {
             writeln!(
                 svg,
                 r#"<path d="M{} {} L{} {}"{dash}/>"#,
@@ -133,6 +171,27 @@ fn encode(project: &Project) -> Option<String> {
         xml(&mut svg, chars.by_ref().take(17));
         if chars.next().is_some() {
             svg.push('…');
+        }
+        svg.push_str("</text></g>\n");
+        if svg.len() > MAX_BYTES {
+            return None;
+        }
+    }
+    for (_, note) in project.notes() {
+        let (x, y) = place(note.position);
+        let rows = note_rows(&note.text);
+        let height = 16 + 18 * rows.len();
+        write!(svg,r##"<g transform="translate({x} {y})"><rect width="220" height="{height}" rx="5" fill="#fff9e0" stroke="#a87932"/><text x="9" y="18" font-family="sans-serif" font-size="13" fill="#211e18">"##).ok()?;
+        for (index, row) in rows.iter().enumerate() {
+            let line_y = 18 + 18 * index;
+            let fit = if row.chars().count() >= 25 {
+                r#" textLength="202" lengthAdjust="spacingAndGlyphs""#
+            } else {
+                ""
+            };
+            write!(svg, r#"<tspan x="9" y="{line_y}"{fit}>"#).ok()?;
+            xml(&mut svg, row.chars());
+            svg.push_str("</tspan>");
         }
         svg.push_str("</text></g>\n");
         if svg.len() > MAX_BYTES {
@@ -206,6 +265,41 @@ mod tests {
             cable: None,
         }));
         ws
+    }
+
+    #[test]
+    fn display_annotations_and_bends_are_escaped_and_exported() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Pc));
+        let a = ws.selected.unwrap();
+        assert!(ws.add(Kind::Switch));
+        let b = ws.selected.unwrap();
+        assert!(ws.change(Change::Connect {
+            a: Endpoint { node: a, port: 0 },
+            b: Endpoint { node: b, port: 0 },
+            cable: Some(Medium::Copper)
+        }));
+        let link = ws.topology.links().next().unwrap().0;
+        assert!(ws.change(Change::SetCableBend {
+            link,
+            bend: Some(Position { x: -120, y: 220 })
+        }));
+        assert!(ws.change(Change::AddNote {
+            position: Position { x: 40, y: 20 },
+            text: "<script>&\nСеть".into()
+        }));
+        let svg = encode(&ws.topology).unwrap();
+        assert!(svg.contains("&lt;script&gt;&amp;"));
+        assert!(svg.contains("Сеть"));
+        assert!(!svg.contains("<script>"));
+        assert_eq!(
+            svg.lines()
+                .find(|line| line.starts_with("<path "))
+                .unwrap()
+                .matches(" L")
+                .count(),
+            2
+        );
     }
 
     #[test]

@@ -2504,6 +2504,7 @@ struct Desktop {
     native_pkt_status: Option<String>,
     native_pkt_path: String,
     drag: Option<DeviceDrag>,
+    diagram: canvas_ui::DiagramEdit,
     camera: canvas_ui::Camera,
     appearance_settings: appearance::Preference,
     topology_search: topology_search::Controls,
@@ -2600,6 +2601,7 @@ impl Desktop {
             native_pkt_status: None,
             native_pkt_path: String::new(),
             drag: None,
+            diagram: Default::default(),
             camera: Default::default(),
             appearance_settings: Default::default(),
             topology_search: Default::default(),
@@ -2618,6 +2620,7 @@ impl Desktop {
                 self.recovery.clear_current();
             }
             self.drag = None;
+            self.diagram = Default::default();
             self.pending_port = None;
             self.cable_tool.cancel();
             self.placement_tool = None;
@@ -2657,6 +2660,8 @@ impl Desktop {
         };
         self.placement_tool = (self.placement_tool != Some(tool)).then_some(tool);
         self.repeat_tool = false;
+        self.diagram.note_mode = false;
+        self.diagram.selected.clear();
         true
     }
 
@@ -2784,6 +2789,8 @@ impl Desktop {
                                 self.selected_cable = None;
                                 self.placement_tool = None;
                                 self.repeat_tool = false;
+                                self.diagram.note_mode = false;
+                                self.diagram.selected.clear();
                                 self.cable_tool.choose(cable);
                             }
                         }
@@ -4165,6 +4172,7 @@ impl Desktop {
         self.echo_invalid_size = false;
         self.echo_invalid_destination = false;
         self.drag = None;
+        self.diagram = Default::default();
         self.camera = Default::default();
         self.camera.fit_next = self.workspace.topology.nodes().next().is_some();
         self.path = path;
@@ -4252,12 +4260,38 @@ impl Desktop {
     fn canvas(&mut self, ctx: &Context) {
         let repeat_click = ctx.input(|input| self.shift_click.observe(input));
         self.cable_tool.reconcile(&self.workspace.topology);
+        let now = ctx.input(|i| i.time);
+        self.diagram.observe_links(&self.workspace.topology, now);
+        self.diagram
+            .selected
+            .retain(|id| self.workspace.topology.node(*id).is_some());
+        if let Some(id) = self.workspace.selected
+            && !self.diagram.selected.contains(&id)
+        {
+            self.diagram.selected.clear();
+            self.diagram.selected.insert(id);
+        }
+        let advanced = self.workspace_view.mode().advanced();
+        let mut note_change = None;
+        let mut bend_change = None;
+        let mut group_move = None;
         if self.pending_file.is_some()
-            || ((self.cable_tool.active() || self.placement_tool.is_some())
+            || ((self.cable_tool.active()
+                || self.placement_tool.is_some()
+                || self.diagram.note_mode
+                || self.diagram.bend_drag.is_some()
+                || self.diagram.marquee.is_some()
+                || !self.diagram.selected.is_empty())
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
         {
             self.cable_tool.cancel();
             self.placement_tool = None;
+            self.diagram.note_mode = false;
+            self.diagram.marquee = None;
+            self.diagram.note_drag = None;
+            self.diagram.bend_drag = None;
+            self.diagram.selected.clear();
+            self.drag = None;
         }
         let mut place_at = None;
         let tr = |key| self.locale.get(key);
@@ -4307,6 +4341,12 @@ impl Desktop {
                 {
                     self.topology_search.toggle();
                 }
+                if ui.selectable_label(self.diagram.note_mode, services::label(self.locale,"+ Note", "+ Заметка")).clicked() {
+                    self.diagram.note_mode = !self.diagram.note_mode;
+                    self.cable_tool.cancel(); self.placement_tool=None; self.diagram.selected.clear();
+                }
+                if advanced && let Some(link)=self.selected_cable && self.workspace.topology.cable_bend(link).is_some()
+                    && ui.small_button(services::label(self.locale,"Straighten cable","Выпрямить кабель")).clicked() {bend_change=Some((link,None));}
                 let caption = services::label(self.locale, "Minimap", "Мини-карта");
                 if ui.selectable_label(!self.minimap.hidden, caption).clicked() {
                     self.minimap.hidden = !self.minimap.hidden;
@@ -4316,6 +4356,7 @@ impl Desktop {
                 && let Some(id) = self.topology_search.show(ui, &self.workspace, self.locale)
             {
                 self.workspace.selected = Some(id);
+                self.diagram.selected.clear();
                 self.selected_cable = None;
                 self.drag = None;
                 self.pending_port = None;
@@ -4324,7 +4365,8 @@ impl Desktop {
                 self.topology_search.reveal = Some(id);
             }
             ui.horizontal_wrapped(|ui| {
-                if let Some(tool) = self.placement_tool {
+                if self.diagram.note_mode {ui.strong(services::label(self.locale,"Click workspace to add a plain-text note · Esc to cancel","Щёлкните на поле для заметки · Esc — отмена"));}
+                else if let Some(tool) = self.placement_tool {
                     let name = tool.model.map_or_else(|| tr(tool.kind.label()), EquipmentModel::name);
                     ui.label(RichText::new(format!("{name}  ·  {}", services::label(self.locale, "Click workspace to place · Shift: repeat", "Щёлкните на поле · Shift: повтор"))).strong());
                     ui.checkbox(&mut self.repeat_tool, services::label(self.locale, "Repeat", "Повтор")).on_hover_text(services::label(self.locale, "Keep placing the selected device until cancelled", "Размещать выбранное устройство до отмены"));
@@ -4350,6 +4392,10 @@ impl Desktop {
                         "Колесо: масштаб · средняя/правая кнопка: перемещение · два пальца: перемещение · щипок: масштаб",
                     );
                     ui.weak(tr(Text::CanvasHint)).on_hover_text(tip);
+                    if self.diagram.selected.len()>1 {ui.strong(format!("{} {}",self.diagram.selected.len(),services::label(self.locale,"selected","выбрано")));}
+                    else {ui.weak(services::label(self.locale,"Shift: multi-select · Drag blank area: select","Shift: выбор нескольких · Рамка: перетяните пустое поле"));}
+                    if advanced && self.selected_cable.is_some(){ui.weak(services::label(self.locale,"Drag cable handle to bend","Перетащите ручку кабеля для изгиба"));}
+
                 }
             });
             ui.add_space(4.0);
@@ -4357,7 +4403,9 @@ impl Desktop {
                 self.workspace
                     .topology
                     .nodes()
-                    .map(|(_, node)| node.position),
+                    .map(|(_, node)| node.position)
+                    .chain(self.workspace.topology.notes().flat_map(|(_,n)|[n.position,Position{x:n.position.x.saturating_add(220),y:n.position.y.saturating_add(180)}]))
+                    .chain(self.workspace.topology.links().filter_map(|(id,_)|self.workspace.topology.cable_bend(id))),
             );
             let jump = self.minimap.show(
                 ui,
@@ -4383,7 +4431,7 @@ impl Desktop {
                 .show(ui, |ui| {
                     let mut move_to = None;
                     let mut nodes = self.workspace.topology.nodes().peekable();
-                    let empty = nodes.peek().is_none();
+                    let empty = nodes.peek().is_none() && self.workspace.topology.notes().next().is_none();
                     let available = ui.available_size().max(Vec2::splat(24.0));
                     let (response, painter) = ui.allocate_painter(available, Sense::hover());
                     let rect = response.rect;
@@ -4407,7 +4455,7 @@ impl Desktop {
                     let navigation = self.camera.handle(
                         ui,
                         rect,
-                        self.pending_file.is_none() && self.drag.is_none() && !self.cable_tool.picking(),
+                        self.pending_file.is_none() && self.drag.is_none() && self.diagram.marquee.is_none() && self.diagram.note_drag.is_none() && self.diagram.bend_drag.is_none() && !self.cable_tool.picking(),
                     );
                     let camera = self.camera;
                     let scale = camera.zoom;
@@ -4423,84 +4471,79 @@ impl Desktop {
                         self.minimap.visible = Some(visible);
                         ui.ctx().request_repaint();
                     }
-                    if self.pending_file.is_none() && !self.cable_tool.active() && self.placement_tool.is_none() && !navigation {
-                        let events = ui.input(|input| input.events.clone());
+                    let note_rects:BTreeMap<_,_>=self.workspace.topology.notes().map(|(id,note)|{
+                        let p=self.diagram.note_drag.as_ref().filter(|drag|drag.id==id).map_or(note.position,|drag|drag.preview);
+                        (id,canvas_ui::note_card(&painter,to_screen(p),scale,&note.text,ui.visuals().text_color()).0)
+                    }).collect();
+                    let selected_handle=if advanced {self.selected_cable.and_then(|selected|{
+                        let (_,link)=self.workspace.topology.links().find(|(id,_)|*id==selected)?;
+                        let [a,b]=link.ends;
+                        let offset=tile_size*0.5-egui::vec2(0.0,9.0*scale);
+                        let ap=to_screen(self.workspace.topology.node(a.node)?.position)+offset;
+                        let bp=to_screen(self.workspace.topology.node(b.node)?.position)+offset;
+                        let lanes=canvas_ui::cable_lanes(&self.workspace.topology);
+                        let bend=self.workspace.topology.cable_bend(selected).map(to_screen);
+                        let path=canvas_ui::CablePath::bent(ap,bp,bend,lanes[&selected],scale);
+                        Some((selected,bend.unwrap_or_else(||path.at(path.length()*0.5))))
+                    })}else{None};
+                    if self.pending_file.is_none() && !self.cable_tool.active() && self.placement_tool.is_none() && !self.diagram.note_mode && self.diagram.note_editor.is_none() && !navigation {
+                        let events=ui.input(|i|i.events.clone());
                         for event in events {
                             match event {
-                                egui::Event::PointerButton {
-                                    pos,
-                                    button: egui::PointerButton::Primary,
-                                    pressed: true,
-                                    ..
-                                } if clipped.contains(pos)
-                                    && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()) =>
-                                {
-                                    self.drag = self
-                                        .workspace
-                                        .topology
-                                        .nodes()
-                                        .filter(|(_, node)| {
-                                            canvas_ui::node_hit_rect(
-                                                egui::Rect::from_min_size(
-                                                    to_screen(node.position),
-                                                    tile_size,
-                                                ),
-                                                scale,
-                                            )
-                                            .contains(pos)
-                                        })
-                                        .last()
-                                        .map(|(node, data)| DeviceDrag {
-                                            node,
-                                            origin: data.position,
-                                            pointer: pos,
-                                            preview: None,
-                                            scale,
-                                        });
-                                    if let Some(drag) = self.drag {
-                                        self.workspace.selected = Some(drag.node);
-                                        self.selected_cable = None;
+                                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers,..} if clipped.contains(pos)&&ui.ctx().layer_id_at(pos)==Some(ui.layer_id())=>{
+                                    let shift=modifiers.shift||ui.input(|i|i.modifiers.shift);
+                                    if let Some((id,_))=selected_handle.filter(|(_,p)|p.distance(pos)<=11.0){
+                                        let world=camera.world_at(rect,pos);
+                                        self.diagram.bend_drag=Some(canvas_ui::BendDrag{id,pointer:pos,preview:Position{x:world.x.round() as i32,y:world.y.round() as i32}});continue;
+                                    }
+                                    if let Some((&id,_))=note_rects.iter().rev().find(|(_,card)|card.contains(pos)) && let Some(note)=self.workspace.topology.note(id){
+                                        self.diagram.note_drag=Some(canvas_ui::NoteDrag{id,origin:note.position,pointer:pos,preview:note.position});continue;
+                                    }
+                                    let hit=self.workspace.topology.nodes().filter(|(_,node)| canvas_ui::node_hit_rect(egui::Rect::from_min_size(to_screen(node.position),tile_size),scale).contains(pos)).last();
+                                    if let Some((node,data))=hit {
+                                        if shift&&self.diagram.selected.contains(&node){
+                                            self.diagram.selected.remove(&node);self.workspace.selected=self.diagram.selected.iter().next().copied();self.drag=None;
+                                        }else{
+                                            if !shift&&!self.diagram.selected.contains(&node){self.diagram.selected.clear();}
+                                            self.diagram.selected.insert(node);self.workspace.selected=Some(node);self.selected_cable=None;
+                                            self.drag=Some(DeviceDrag{node,origin:data.position,pointer:pos,preview:None,scale});
+                                        }
+                                    }else{self.diagram.marquee=Some(canvas_ui::Marquee{start:pos,end:pos,additive:shift});}
+                                }
+                                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,..}=>{
+                                    if let Some(drag)=self.diagram.bend_drag.take(){
+                                        if drag.pointer.distance(pos)>=4.0{let world=camera.world_at(rect,pos);bend_change=Some((drag.id,Some(Position{x:world.x.round() as i32,y:world.y.round() as i32})));}
+                                    }else if let Some(drag)=self.diagram.note_drag.take(){
+                                        let position=canvas_ui::translated(drag.origin,(pos-drag.pointer)/scale);
+                                        if drag.pointer.distance(pos)>=4.0&&position!=drag.origin&&let Some(note)=self.workspace.topology.note(drag.id){note_change=Some(Change::EditNote{note:drag.id,position,text:note.text.clone()});}
+                                    }else if let Some(drag)=self.drag.take(){
+                                        if drag.pointer.distance(pos)>=4.0||drag.preview.is_some(){move_to=Some((drag.node,drag.position(pos)));group_move=Some((self.diagram.selected.clone(),(pos-drag.pointer)/drag.scale));}
+                                    }else if let Some(marquee)=self.diagram.marquee.take(){
+                                        if !marquee.additive{self.diagram.selected.clear();}
+                                        if marquee.start.distance(pos)>=4.0{
+                                            let area=egui::Rect::from_two_pos(marquee.start,pos);
+                                            self.diagram.selected.extend(self.workspace.topology.nodes().filter(|(_,node)|area.intersects(canvas_ui::node_hit_rect(egui::Rect::from_min_size(to_screen(node.position),tile_size),scale))).map(|(id,_)|id));self.selected_cable=None;
+                                        }
+                                        self.workspace.selected=self.diagram.selected.iter().next().copied();
                                     }
                                 }
-                                egui::Event::PointerButton {
-                                    pos,
-                                    button: egui::PointerButton::Primary,
-                                    pressed: false,
-                                    ..
-                                } => {
-                                    if let Some(drag) = self.drag.take()
-                                        && (drag.pointer.distance(pos) >= 4.0
-                                            || drag.preview.is_some())
-                                    {
-                                        move_to = Some((drag.node, drag.position(pos)));
-                                    }
+                                egui::Event::PointerMoved(pos)=>{
+                                    if let Some(drag)=&mut self.diagram.bend_drag{let world=camera.world_at(rect,pos);drag.preview=Position{x:world.x.round() as i32,y:world.y.round() as i32};}
+                                    else if let Some(drag)=&mut self.diagram.note_drag{drag.preview=canvas_ui::translated(drag.origin,(pos-drag.pointer)/scale);}
+                                    else if let Some(drag)=&mut self.drag&&(drag.pointer.distance(pos)>=4.0||drag.preview.is_some()){drag.preview=Some(drag.position(pos));}
+                                    else if let Some(marquee)=&mut self.diagram.marquee{marquee.end=pos;}
                                 }
-                                egui::Event::PointerMoved(pos) => {
-                                    if let Some(drag) = &mut self.drag
-                                        && (drag.pointer.distance(pos) >= 4.0
-                                            || drag.preview.is_some())
-                                    {
-                                        drag.preview = Some(drag.position(pos));
-                                    }
-                                }
-                                egui::Event::PointerGone
-                                | egui::Event::WindowFocused(false) => {
-                                    self.drag = None;
-                                }
-                                _ => {}
+                                egui::Event::PointerGone|egui::Event::WindowFocused(false)=>{self.drag=None;self.diagram.marquee=None;self.diagram.note_drag=None;self.diagram.bend_drag=None;}
+                                _=>{}
                             }
                         }
-                    } else {
-                        self.drag = None;
-                    }
-                    let position = |id, fallback| {
-                        self.drag
-                            .filter(|drag| drag.node == id)
-                            .and_then(|drag| drag.preview)
-                            .or_else(|| {
-                                move_to.filter(|(node, _)| *node == id).map(|(_, p)| p)
-                            })
-                            .unwrap_or(fallback)
+                    }else{self.drag=None;}
+                    let selected_for_preview=self.diagram.selected.clone();
+                    let position=|id,fallback:Position|{
+                        if !selected_for_preview.contains(&id){return fallback;}
+                        if let Some(drag)=self.drag&&let Some(preview)=drag.preview{return canvas_ui::translated(fallback,egui::vec2((i64::from(preview.x)-i64::from(drag.origin.x)) as f32,(i64::from(preview.y)-i64::from(drag.origin.y)) as f32));}
+                        if let Some((_,delta))=&group_move{return canvas_ui::translated(fallback,*delta);}
+                        move_to.filter(|(node,_)|*node==id).map_or(fallback,|(_,p)|p)
                     };
                     // Keep grid anchored to world coordinates at every zoom.
                     let mut step = (22.0 * scale).max(1.0);
@@ -4557,9 +4600,15 @@ impl Desktop {
                             let offset = tile_size * 0.5 - egui::vec2(0.0, 9.0 * scale);
                             let a_point = to_screen(position(a.node, from.position)) + offset;
                             let b_point = to_screen(position(b.node, to.position)) + offset;
-                            Some((id, canvas_ui::CablePath::new(a_point, b_point, lanes[&id], scale)))
+                            let bend=self.diagram.bend_drag.filter(|drag|drag.id==id).map(|drag|drag.preview).or(self.workspace.topology.cable_bend(id)).map(|p|{
+                                let p=if self.diagram.selected.contains(&a.node)&&self.diagram.selected.contains(&b.node){
+                                    let moved=position(a.node,from.position);
+                                    canvas_ui::translated(p,egui::vec2((i64::from(moved.x)-i64::from(from.position.x)) as f32,(i64::from(moved.y)-i64::from(from.position.y)) as f32))
+                                }else{p};to_screen(p)
+                            });
+                            Some((id, canvas_ui::CablePath::bent(a_point,b_point,bend,lanes[&id],scale)))
                         }).collect();
-                    let hovered_link = if navigation || over_device || self.cable_tool.active() || self.placement_tool.is_some() {
+                    let hovered_link = if navigation || over_device || self.cable_tool.active() || self.placement_tool.is_some() || self.diagram.note_mode || self.diagram.note_drag.is_some() || self.diagram.bend_drag.is_some() || pointer.is_some_and(|p|note_rects.values().any(|rect|rect.contains(p))) {
                         None
                     } else {
                         pointer.and_then(|p| canvas_ui::hovered_cable(&link_paths, p))
@@ -4570,52 +4619,35 @@ impl Desktop {
                         let Some(&path) = link_paths.get(&id) else {
                             continue;
                         };
-                        let state = self.workspace.topology.connected_state(link, a_end);
-                        let up = state == Some(netlab_topology::LinkState::Up);
-                        let selected = self.selected_cable == Some(id);
-                        let hovering = hovered_link == Some(id);
-                        let color = if up {
-                            canvas_ui::medium_color(link.medium)
-                        } else {
-                            ui.visuals().widgets.inactive.fg_stroke.color
-                        };
-                        let span = path.length();
-                        let thickness: f32 = if selected || hovering { 3.5 } else { 2.0 };
-                        for [a_point, b_point] in path.segments() {
-                            if up {
-                                painter.line_segment([a_point,b_point],Stroke::new(thickness,color));
-                            } else {
-                                canvas_ui::dashed_cable(&painter,clipped,a_point,b_point,Stroke::new(thickness,color));
-                            }
+                        let state=self.workspace.topology.connected_state(link,a_end);
+                        let up=state==Some(netlab_topology::LinkState::Up);
+                        let selected=self.selected_cable==Some(id);
+                        let hovering=hovered_link==Some(id);
+                        let health=[canvas_ui::endpoint_health(&self.workspace.topology,link,a_end),canvas_ui::endpoint_health(&self.workspace.topology,link,b_end)];
+                        let mut statuses=health.map(|healthy|if healthy{canvas_ui::ACTIVE_COLOR}else{canvas_ui::INACTIVE_COLOR});
+                        let mut colors=if health==[true,true]{[canvas_ui::medium_color(link.medium);2]}else{statuses};
+                        let connecting=self.diagram.connecting(id,now);
+                        if let Some(progress)=connecting{
+                            let fade=((progress-0.58)/0.42).clamp(0.0,1.0);
+                            let pulse=canvas_ui::mix_color(canvas_ui::CONNECTING_COLOR,Color32::from_rgb(255,218,139),(progress*std::f32::consts::TAU*3.0).sin().abs()*0.45);
+                            colors=colors.map(|color|canvas_ui::mix_color(pulse,color,fade));
+                            statuses=statuses.map(|color|canvas_ui::mix_color(pulse,color,fade));
+                            ui.ctx().request_repaint();
                         }
-                        let inset = (span * 0.30).min((40.0 * scale).max(27.0));
-                        let a_edge = path.at(inset);
-                        let b_edge = path.at(span - inset);
-                        let status = if up {
-                            Color32::from_rgb(90, 209, 133)
-                        } else {
-                            Color32::from_rgb(226, 100, 87)
-                        };
-                        for point in [a_edge, b_edge] {
-                            painter.circle_filled(point, 4.0, scene);
-                            if up {
-                                painter.circle_filled(point, 2.8, status);
-                            } else {
-                                painter.line_segment(
-                                    [
-                                        point - egui::vec2(2.8, 2.8),
-                                        point + egui::vec2(2.8, 2.8),
-                                    ],
-                                    Stroke::new(1.6_f32, status),
-                                );
-                                painter.line_segment(
-                                    [
-                                        point + egui::vec2(-2.8, 2.8),
-                                        point + egui::vec2(2.8, -2.8),
-                                    ],
-                                    Stroke::new(1.6_f32, status),
-                                );
-                            }
+                        let span=path.length();
+                        let thickness=if selected||hovering{3.5}else{2.0};
+                        if !up&&colors[0]==colors[1]&&connecting.is_none(){
+                            for [a,b] in path.segments(){canvas_ui::dashed_cable(&painter,clipped,a,b,Stroke::new(thickness,colors[0]));}
+                        }else{canvas_ui::draw_status_path(&painter,path,thickness,colors);}
+                        let inset=(span*0.30).min((40.0*scale).max(27.0));
+                        let a_edge=path.at(inset);
+                        let b_edge=path.at(span-inset);
+                        for (point,status) in [a_edge,b_edge].into_iter().zip(statuses){
+                            painter.circle_filled(point,4.0,scene);painter.circle_filled(point,2.8,status);
+                        }
+                        if advanced&&selected{
+                            let handle=self.diagram.bend_drag.filter(|drag|drag.id==id).map(|drag|to_screen(drag.preview)).or(self.workspace.topology.cable_bend(id).map(to_screen)).unwrap_or_else(||path.at(span*0.5));
+                            painter.circle_filled(handle,7.0,scene);painter.circle_stroke(handle,7.0,Stroke::new(1.7_f32,ui.visuals().text_color()));painter.circle_filled(handle,2.5,ui.visuals().text_color());
                         }
                         // Show only the hovered cable's endpoint badges, or the
                         // selected cable when idle; adjacent lanes remain unobscured.
@@ -4671,6 +4703,7 @@ impl Desktop {
                         && ui.input(|i| i.pointer.primary_clicked())
                     {
                         self.selected_cable = Some(id);
+                        self.diagram.selected.clear();
                         self.workspace.selected = None;
                     }
                     if let (Some(cable), Some(source), Some(pointer)) =
@@ -4699,7 +4732,7 @@ impl Desktop {
                             ui.id().with(("device", id.get())),
                             Sense::click_and_drag(),
                         );
-                        if navigation || self.placement_tool.is_some() {
+                        if navigation || self.placement_tool.is_some() || self.diagram.note_mode || self.diagram.note_drag.is_some() || self.diagram.bend_drag.is_some() {
                             // Navigation/placement does not select or move devices, even over their icon.
                         } else if self.cable_tool.active() {
                             if tile.hovered() {
@@ -4713,16 +4746,12 @@ impl Desktop {
                                 );
                             }
                         } else {
-                            if tile.clicked() || tile.drag_started() {
-                                self.workspace.selected = Some(id);
-                                self.selected_cable = None;
-                            }
                             if tile.double_clicked() {
                                 self.device_windows.insert(id);
                                 self.focus_device_window = Some(id);
                             }
                         }
-                        let focused = self.workspace.selected == Some(id)
+                        let focused = self.workspace.selected == Some(id) || self.diagram.selected.contains(&id)
                             || self.cable_tool.source_node() == Some(id);
                         if focused || (!navigation && tile.hovered()) {
                             painter.rect(
@@ -4754,7 +4783,32 @@ impl Desktop {
                             ui.visuals().text_color(),
                         );
                         if !navigation && !self.cable_tool.active() && self.placement_tool.is_none() {
-                            tile.on_hover_text(&node.name);
+                            tile.on_hover_ui(|ui|canvas_ui::device_hover(ui,&self.workspace,id,self.locale));
+                        }
+                    }
+                    for (id,note) in self.workspace.topology.notes(){
+                        let position=self.diagram.note_drag.as_ref().filter(|drag|drag.id==id).map_or(note.position,|drag|drag.preview);
+                        let color=ui.visuals().text_color();
+                        let (card,galley)=canvas_ui::note_card(&painter,to_screen(position),scale,&note.text,color);
+                        if !card.intersects(clipped){continue;}
+                        let fill=if ui.visuals().dark_mode{Color32::from_rgb(52,47,37)}else{Color32::from_rgb(255,249,224)};
+                        painter.rect(card,4.0,fill,Stroke::new(1.0_f32,canvas_ui::CONNECTING_COLOR.gamma_multiply(0.85)),egui::StrokeKind::Inside);
+                        painter.galley(card.min+egui::Vec2::splat((9.0*scale).max(4.0)),galley,color);
+                        let hit=ui.interact(card,ui.id().with(("note",id.get())),Sense::click_and_drag());
+                        if hit.double_clicked()&&!self.cable_tool.active()&&self.placement_tool.is_none()&&!self.diagram.note_mode{
+                            self.diagram.note_editor=Some(canvas_ui::NoteEditor{id:Some(id),position:note.position,text:note.text.clone(),failed:false});
+                        }
+                        hit.on_hover_text(services::label(self.locale,"Drag to move · Double-click to edit","Перетащите · Двойной щелчок — правка"));
+                    }
+                    if let Some(marquee)=self.diagram.marquee{
+                        painter.rect(egui::Rect::from_two_pos(marquee.start,marquee.end),0.0,Color32::from_rgba_unmultiplied(55,145,220,35),Stroke::new(1.1_f32,Color32::from_rgb(75,153,220)),egui::StrokeKind::Inside);
+                    }
+                    if self.diagram.note_mode&&let Some(point)=pointer&&!over_device{
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        if ui.input(|i|i.pointer.primary_clicked())&&!navigation{
+                            let world=camera.world_at(rect,point);
+                            self.diagram.note_editor=Some(canvas_ui::NoteEditor{id:None,position:Position{x:world.x.round() as i32,y:world.y.round() as i32},text:String::new(),failed:false});
+                            self.diagram.note_mode=false;
                         }
                     }
                     if let Some(tool) = self.placement_tool
@@ -4781,21 +4835,51 @@ impl Desktop {
                             ui.visuals().window_fill,
                         );
                     }
-                    if let Some((node, position)) = move_to
-                        && self
-                            .workspace
-                            .topology
-                            .node(node)
-                            .is_some_and(|old| old.position != position)
-                    {
-                        self.workspace.change(Change::Move { node, position });
-                    }
                 });
         });
+        if let Some((selected, delta)) = group_move {
+            let previous = self.workspace.topology.clone();
+            let positions: Vec<_> = selected
+                .iter()
+                .filter_map(|&node| {
+                    Some((
+                        node,
+                        canvas_ui::translated(previous.node(node)?.position, delta),
+                    ))
+                })
+                .collect();
+            for (node, position) in positions {
+                let _ = self
+                    .workspace
+                    .topology
+                    .apply(Change::Move { node, position });
+            }
+            for (link, cable) in previous.links() {
+                if cable.ends.iter().all(|end| selected.contains(&end.node))
+                    && let Some(bend) = previous.cable_bend(link)
+                {
+                    let _ = self.workspace.topology.apply(Change::SetCableBend {
+                        link,
+                        bend: Some(canvas_ui::translated(bend, delta)),
+                    });
+                }
+            }
+            self.workspace.record_if_changed(previous);
+        }
+        if let Some(command) = note_change {
+            self.workspace.change(command);
+        }
+        if let Some((link, bend)) = bend_change {
+            self.workspace.change(Change::SetCableBend { link, bend });
+        }
+        self.diagram
+            .show_note_editor(ctx, &mut self.workspace, self.locale);
         if let Some((position, repeat)) = place_at
             && let Some(tool) = self.placement_tool
         {
             self.selected_cable = None;
+            self.diagram.note_mode = false;
+            self.diagram.selected.clear();
             self.notice = (!tool.place(
                 &mut self.workspace,
                 position,
@@ -4811,7 +4895,9 @@ impl Desktop {
             repeat_click || self.repeat_tool,
         ) {
             self.selected_cable = Some(link);
+            self.diagram.selected.clear();
             self.workspace.selected = None;
+            ctx.request_repaint();
             self.notice = None;
         }
         if self.placement_tool.is_none() && !self.cable_tool.active() {
@@ -5376,7 +5462,8 @@ impl eframe::App for Desktop {
                     #[cfg(target_os = "macos")]
                     if ui
                         .add_enabled(
-                            self.workspace.topology.nodes().next().is_some()
+                            (self.workspace.topology.nodes().next().is_some()
+                                || self.workspace.topology.notes().next().is_some())
                                 && self.pending_file.is_none(),
                             egui::Button::new(services::label(
                                 self.locale,

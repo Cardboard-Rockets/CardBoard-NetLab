@@ -376,7 +376,17 @@ pub fn export_plan(project: &Project) -> Result<Value, String> {
         let declared = (0u16..=32).filter_map(|p|node.port(p).filter(|d|d.medium==Medium::Copper).map(|d|json!({"id":p,"name":d.name,"medium":d.medium,"speed":node.max_copper_speed(p)}))).collect::<Vec<_>>();
         nodes.push(json!({"id":id.get(),"name":node.name,"position":node.position,"kind":kind,"models":models,"ports":descriptors,"declared":declared,"config":running,"startup":startup}));
     }
-    Ok(json!({"nodes":nodes,"links":links,"warnings":normalized.into_values().collect::<Vec<_>>()}))
+    let mut warnings = normalized.into_values().collect::<Vec<_>>();
+    if project.notes().next().is_some() {
+        warnings.push("Заметки не переносятся в Packet Tracer; сохраните CNL или SVG. / Diagram text annotations are not transferred to Packet Tracer. Keep the CNL or SVG.".into());
+    }
+    if project
+        .links()
+        .any(|(id, _)| project.cable_bend(id).is_some())
+    {
+        warnings.push("Изгибы кабелей не переносятся в Packet Tracer, порты сохраняются. / manual cable bends are not transferred to Packet Tracer; endpoints remain unchanged.".into());
+    }
+    Ok(json!({"nodes":nodes,"links":links,"warnings":warnings}))
 }
 
 /// Render the validated plan for the official app-assisted bridge.
