@@ -590,11 +590,9 @@ impl Mac {
     const BROADCAST: Self = Self([255; 6]);
 
     fn for_node(node: NodeId) -> Result<Self, Error> {
-        let bytes = node.get().to_be_bytes();
-        if bytes[..3] != [0; 3] {
-            return Err(Error::InvalidHost);
-        }
-        Ok(Self([2, bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]))
+        netlab_topology::virtual_mac_address(node)
+            .map(Self)
+            .ok_or(Error::InvalidHost)
     }
 
     #[cfg(test)]

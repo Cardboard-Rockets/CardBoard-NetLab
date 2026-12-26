@@ -395,6 +395,11 @@ impl Camera {
     const MIN_ZOOM: f32 = 0.12;
     const MAX_ZOOM: f32 = 4.0;
 
+    #[cfg(test)]
+    pub(super) fn viewport_for_test(self) -> Rect {
+        self.viewport.expect("canvas initialized")
+    }
+
     pub(super) fn origin(self, viewport: Rect) -> Pos2 {
         viewport.min + self.translation
     }

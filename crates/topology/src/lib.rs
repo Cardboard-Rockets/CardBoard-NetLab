@@ -44,7 +44,7 @@ pub mod voip;
 pub mod vtp;
 pub use project::{
     COPPER_SPEEDS, ConfigurationSnapshot, CopperSettings, Duplex, HostIpv4, LinkState, Project,
-    SERIAL_CLOCK_RATES, SerialRole, SerialStatus,
+    SERIAL_CLOCK_RATES, SchematicClipboard, SerialRole, SerialStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,6 +56,13 @@ impl NodeId {
     pub fn get(self) -> u64 {
         self.0
     }
+}
+
+/// Canonical locally administered identity of a virtual node. Shared by
+/// the packet engine and persisted MAC-reference remapping during paste.
+pub fn virtual_mac_address(node: NodeId) -> Option<[u8; 6]> {
+    let bytes = node.get().to_be_bytes();
+    (bytes[..3] == [0; 3]).then_some([2, bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
