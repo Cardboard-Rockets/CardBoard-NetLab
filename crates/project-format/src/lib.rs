@@ -389,7 +389,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
     }
     reader.rewind()?;
     let mut zip = ZipArchive::new(reader)?;
-    if !matches!(zip.len(), 3 | 4 | 5) {
+    if !matches!(zip.len(), 3..=5) {
         return Err(Error::Invalid("unexpected archive members"));
     }
     zip.validate_header_consistency()?;
