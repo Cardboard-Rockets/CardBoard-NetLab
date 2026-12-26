@@ -59,7 +59,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_subinterfaces(node, self.candidate.clone())
             .is_err()
         {
@@ -102,7 +102,7 @@ impl Draft {
             return Err(Text::SubifDuplicate);
         }
         next.set(row).map_err(|_| Text::SubifConflict)?;
-        let mut proposed = workspace.topology.clone();
+        let mut proposed = netlab_device_cli::console::Draft::preview(&workspace.topology);
         proposed
             .cli_set_running_subinterfaces(node, next.clone())
             .map_err(|_| Text::SubifConflict)?;

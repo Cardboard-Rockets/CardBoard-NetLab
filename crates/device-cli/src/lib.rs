@@ -2289,6 +2289,7 @@ mod acl;
 mod aggregation;
 mod cme;
 mod config;
+pub mod console;
 mod dhcp;
 mod diagnostics;
 mod discovery;

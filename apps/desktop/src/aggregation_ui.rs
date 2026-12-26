@@ -85,7 +85,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_aggregation(node, next.clone())
             .is_err()
         {

@@ -41,7 +41,7 @@ impl Draft {
         }
         let previous = ws.topology.clone();
         if ws
-            .topology
+            .gui_console()
             .cli_set_running_port_security(node, self.next.clone())
             .is_err()
         {

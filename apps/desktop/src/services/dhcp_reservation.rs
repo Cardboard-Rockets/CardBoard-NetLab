@@ -127,7 +127,7 @@ fn apply(
         })?;
     let previous = workspace.topology.clone();
     workspace
-        .topology
+        .gui_console()
         .cli_set_running_dhcp_pool(endpoint, Some(pool))
         .map_err(|_| Problem::PoolUnavailable)?;
     workspace.record_if_changed(previous);

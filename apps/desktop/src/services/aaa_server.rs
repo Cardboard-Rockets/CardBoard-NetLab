@@ -52,7 +52,7 @@ impl Draft {
         if self.changed() {
             let before = workspace.topology.clone();
             if workspace
-                .topology
+                .gui_console()
                 .cli_set_running_aaa_config(self.node, Some(self.value))
                 .is_err()
             {

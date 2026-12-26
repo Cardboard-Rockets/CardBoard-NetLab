@@ -53,7 +53,7 @@ impl Default for Draft {
 fn save(workspace: &mut Workspace, switch: NodeId, config: SwitchConfig) -> bool {
     let previous = workspace.topology.clone();
     if workspace
-        .topology
+        .gui_console()
         .cli_set_running_switch_vlan(switch, config)
         .is_err()
     {

@@ -7,7 +7,7 @@ impl Workspace {
     fn update_site(&mut self, id: NodeId, config: Config) -> bool {
         let previous = self.topology.clone();
         if self
-            .topology
+            .gui_console()
             .cli_set_running_http_config(id, Some(config.clone()))
             .is_err()
         {

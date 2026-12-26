@@ -300,7 +300,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_eigrp_interface(at, change)
             .is_err()
         {

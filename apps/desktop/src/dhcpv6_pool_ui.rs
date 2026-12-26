@@ -129,7 +129,7 @@ impl PoolDraft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_dhcpv6_pool(port, next)
             .is_err()
         {

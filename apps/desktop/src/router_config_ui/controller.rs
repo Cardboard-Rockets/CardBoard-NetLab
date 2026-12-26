@@ -191,7 +191,7 @@ impl Draft {
         }
         let value = self.desired()?;
         let before = ws.topology.clone();
-        ws.topology
+        ws.gui_console()
             .cli_set_running_voip(node, value)
             .map_err(|_| Problem::Device)?;
         ws.record_if_changed(before);
@@ -312,7 +312,7 @@ impl Editor {
             {
                 let before = ws.topology.clone();
                 self.problem = ws
-                    .topology
+                    .gui_console()
                     .cli_copy_running_to_startup(node)
                     .err()
                     .map(|_| Problem::Device);

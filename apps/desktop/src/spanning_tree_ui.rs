@@ -48,7 +48,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_spanning_tree(node, self.candidate.clone())
             .is_err()
         {

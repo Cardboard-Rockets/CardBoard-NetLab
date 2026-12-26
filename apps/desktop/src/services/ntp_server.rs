@@ -64,7 +64,7 @@ impl Draft {
         }
         let before = workspace.topology.clone();
         workspace
-            .topology
+            .gui_console()
             .cli_set_running_ntp_config(self.node, next)
             .map_err(|_| Problem::Server)?;
         workspace.record_history(before);

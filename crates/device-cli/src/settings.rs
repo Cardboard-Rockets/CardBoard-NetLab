@@ -1,9 +1,9 @@
 //! Shared typed interpreter for device configuration controls and the NetLab
-//! CLI extension. The text frontend parses JSON into precisely the same AST
-//! constructed by a GUI form. The AST contains no host paths, device IDs,
-//! shell strings or arbitrary project mutations; all setters validate through
-//! the topology model. GUI callers can edit a powered-off device, whereas
-//! the interactive shell checks power and privilege before executing.
+//! CLI extension. The text frontend parses JSON into the typed command AST.
+//! GUI forms send canonical text through the local console bridge, not through
+//! the AST mutation interface. The AST has no host paths, foreign device IDs,
+//! shell strings or arbitrary project mutations; the topology model validates
+//! all settings and the console enforces power and authentication.
 use netlab_topology::{
     self as topo, Endpoint, NodeId, Project, aaa, acl, aggregation, dhcp_relay, dhcp_snooping,
     discovery, dtp, eigrp, firewall, ftp, hsrp, http, inspect, ipv6, mail, management, nat, ntp,
@@ -13,7 +13,10 @@ use netlab_topology::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::net::Ipv4Addr;
 
-pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+// Full virtual HTTP asset manifests can contain hexadecimal data; keep the
+// canonical interpreter bounded at the CNL storage budget, not the IOS limit.
+pub const MAX_COMMAND_BYTES: usize = 160 * 1024 * 1024;
+const MAX_READBACK_BYTES: usize = 64 * 1024;
 /// No secret values or malformed JSON are retained in error text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Problem {
@@ -29,7 +32,7 @@ fn decode<T: DeserializeOwned>(source: &str) -> Result<T, Problem> {
 }
 fn encode<T: Serialize>(value: T) -> Result<String, Problem> {
     let output = serde_json::to_string(&value).map_err(|_| Problem::InvalidValue)?;
-    if output.len() > MAX_COMMAND_BYTES {
+    if output.len() > MAX_READBACK_BYTES {
         return Err(Problem::InvalidValue);
     }
     Ok(output)
@@ -48,9 +51,9 @@ fn hidden() -> String {
     "<private configuration; use the local GUI to inspect>".into()
 }
 
-// Single descriptor list defines parser, typed dispatch, GUI adapter, help
-// and readback. The GUI constructs ASTs without a lossy stringify/reparse
-// (important for large server assets); the exact same AST is decoded by CLI.
+// Single descriptor list defines parser, typed interpreter, command encoding,
+// GUI submission adapter, help and readback. Only the CLI interpreter mutates
+// the typed model; the GUI adapter submits the encoded command to Session.
 macro_rules! registry {
     (
         node { $( $node:ident, $nkey:literal, $nmethod:ident, $nsetter:ident, $ntype:ty, $nget:ident, $nread:ident; )* }
@@ -63,6 +66,7 @@ macro_rules! registry {
             PhonePower(voip::PowerSource),
             Save,
             Restore,
+            Import(String),
         }
         impl Setting {
             pub fn apply(self, project: &mut Project, node: NodeId) -> Result<(), topo::Error> {
@@ -73,6 +77,7 @@ macro_rules! registry {
                     Self::PhonePower(value) => project.set_phone_power_source(node,value),
                     Self::Save => project.copy_running_to_startup(node),
                     Self::Restore => project.restore_startup(node),
+                    Self::Import(source)=>crate::preflight_config(project,node,&source).and_then(|plan|plan.apply(project)).map_err(|_|topo::Error::InvalidSnapshot),
                 }
             }
             pub fn parse(key: &str, value: &str) -> Result<Self, Problem> {
@@ -86,6 +91,20 @@ macro_rules! registry {
                     _ => Err(Problem::UnknownSetting),
                 }
             }
+            /// Actual command text, never for display or history.
+            pub fn text_command(&self) -> Result<String, Problem> {
+                let text = match self {
+                    $( Self::$node(value) => format!("netlab set {} {}",$nkey,serde_json::to_string(value).map_err(|_|Problem::InvalidValue)?), )*
+                    $( Self::$iface(port,value) => format!("netlab set {} {port} {}",$pkey,serde_json::to_string(value).map_err(|_|Problem::InvalidValue)?), )*
+                    Self::Ospf(port,version,value)=>format!("netlab set ospf {port} {} {}",if *version==ospf::Version::V2{2}else{3},serde_json::to_string(value).map_err(|_|Problem::InvalidValue)?),
+                    Self::PhonePower(value)=>format!("netlab set phone-power {}",serde_json::to_string(value).map_err(|_|Problem::InvalidValue)?),
+                    Self::Save=>"netlab save".into(),
+                    Self::Restore=>"netlab restore".into(),
+                    Self::Import(source)=>format!("netlab import {}",serde_json::to_string(source).map_err(|_|Problem::InvalidValue)?),
+                };
+                if text.len()>MAX_COMMAND_BYTES { return Err(Problem::InvalidValue); }
+                Ok(text)
+            }
             /// Serialize safe values as the actual CLI input syntax for GUI
             /// event reporting. Secret/material fields are always redacted.
             pub fn display_command(&self) -> String {
@@ -96,6 +115,7 @@ macro_rules! registry {
                     Self::PhonePower(value)=>format!("netlab set phone-power {}",display_value!(public,value)),
                     Self::Save=>"netlab save".into(),
                     Self::Restore=>"netlab restore".into(),
+                    Self::Import(_)=>"netlab import [redacted]".into(),
                 }
             }
         }
@@ -110,6 +130,14 @@ macro_rules! registry {
                 _=>Err(Problem::UnknownSetting)
             }
         }
+        fn private_setting(key:&str)->bool{
+            match key{
+                $( $nkey=>is_private!($nread), )*
+                $( $pkey=>is_private!($pread), )*
+                "ospf"|"phone-power"=>false,
+                _=>true,
+            }
+        }
         pub fn setting_names() -> Vec<&'static str> {
             vec![$($nkey,)* $($pkey,)* "ospf", "phone-power"]
         }
@@ -117,6 +145,7 @@ macro_rules! registry {
             let mut out = String::from(
                 "netlab help | netlab show <setting> [port] | netlab set <setting> [port] <JSON>\n\
                  netlab save | netlab restore | netlab batch [\"<setting> <value>\", ...]\n\
+                 netlab import <JSON configuration string>\n\
                  netlab schema <setting> (safe example where available)\n\
                  Port is the zero-based port index; use show interfaces on Router/Switch.\n\
                  JSON null clears optional values; use netlab show as a template.\n\
@@ -133,7 +162,8 @@ macro_rules! registry {
             out.push_str("\n  ospf <port> <2|3>\n  phone-power\n");
             out
         }
-        /// All GUI forms use this typed adapter (same Setting::apply as CLI).
+        /// Internal CLI mutations on Project; GUI calls use the console Target
+        /// or transactional Draft implementation, which submit actual text.
         pub trait SettingEditor {
             $( fn $nmethod(&mut self, node: NodeId, value: $ntype) -> Result<(), topo::Error>; )*
             $( fn $pmethod(&mut self, at:Endpoint,value:$ptype)->Result<(),topo::Error>; )*
@@ -150,9 +180,27 @@ macro_rules! registry {
             fn cli_copy_running_to_startup(&mut self,node:NodeId)->Result<(),topo::Error>{Setting::Save.apply(self,node)}
             fn cli_restore_startup(&mut self,node:NodeId)->Result<(),topo::Error>{Setting::Restore.apply(self,node)}
         }
-        /// A bounded per-device description of changed settings for the
-        /// local equivalent-command log. No private payloads are serialized.
-        pub fn diff_commands(before:&Project,after:&Project,node:NodeId)->Vec<String>{
+        // GUI forms cannot call Setting::apply: only submit command text.
+        impl SettingEditor for super::console::Target<'_> {
+            $( fn $nmethod(&mut self,node:NodeId,value:$ntype)->Result<(),topo::Error>{self.submit(node,Setting::$node(value))} )*
+            $( fn $pmethod(&mut self,at:Endpoint,value:$ptype)->Result<(),topo::Error>{self.submit(at.node,Setting::$iface(at.port,value))} )*
+            fn cli_set_running_ospf_interface(&mut self,at:Endpoint,version:ospf::Version,value:Option<ospf::Interface>)->Result<(),topo::Error>{self.submit(at.node,Setting::Ospf(at.port,version,value))}
+            fn cli_set_phone_power_source(&mut self,node:NodeId,value:voip::PowerSource)->Result<(),topo::Error>{self.submit(node,Setting::PhonePower(value))}
+            fn cli_copy_running_to_startup(&mut self,node:NodeId)->Result<(),topo::Error>{self.submit(node,Setting::Save)}
+            fn cli_restore_startup(&mut self,node:NodeId)->Result<(),topo::Error>{self.submit(node,Setting::Restore)}
+        }
+        impl SettingEditor for super::console::Draft {
+            $( fn $nmethod(&mut self,node:NodeId,value:$ntype)->Result<(),topo::Error>{self.target().submit(node,Setting::$node(value))} )*
+            $( fn $pmethod(&mut self,at:Endpoint,value:$ptype)->Result<(),topo::Error>{self.target().submit(at.node,Setting::$iface(at.port,value))} )*
+            fn cli_set_running_ospf_interface(&mut self,at:Endpoint,version:ospf::Version,value:Option<ospf::Interface>)->Result<(),topo::Error>{self.target().submit(at.node,Setting::Ospf(at.port,version,value))}
+            fn cli_set_phone_power_source(&mut self,node:NodeId,value:voip::PowerSource)->Result<(),topo::Error>{self.target().submit(node,Setting::PhonePower(value))}
+            fn cli_copy_running_to_startup(&mut self,node:NodeId)->Result<(),topo::Error>{self.target().submit(node,Setting::Save)}
+            fn cli_restore_startup(&mut self,node:NodeId)->Result<(),topo::Error>{self.target().submit(node,Setting::Restore)}
+        }
+        // Legacy diff helper retained only for old typed interpreter tests;
+        // it cannot be used to fabricate production terminal history.
+        #[cfg(test)]
+        fn diff_commands(before:&Project,after:&Project,node:NodeId)->Vec<String>{
             let mut result=Vec::new();
             if before.node(node).is_none() || after.node(node).is_none(){return result;}
             $( if before.$nget(node,false)!=after.$nget(node,false) {
@@ -177,6 +225,14 @@ macro_rules! registry {
         }
     };
 }
+macro_rules! is_private {
+    (private) => {
+        true
+    };
+    ($other:ident) => {
+        false
+    };
+}
 macro_rules! read_value {
     (private,$value:expr) => {{
         let _ = || $value;
@@ -198,6 +254,7 @@ macro_rules! display_value {
         encode($value).unwrap_or_else(|_| "<large setting>".into())
     };
 }
+#[cfg(test)]
 macro_rules! diff_value {
     (private,$name:literal,$value:expr) => {{
         let _ = || $value;
@@ -214,6 +271,7 @@ macro_rules! diff_value {
         format!("netlab set {} {}", $name, display_value!(public, $value))
     };
 }
+#[cfg(test)]
 macro_rules! diff_port {
     (private,$name:literal,$port:expr,$value:expr) => {{
         let _ = || $value;
@@ -303,12 +361,16 @@ pub fn redact(line: &str) -> Option<String> {
         return None;
     }
     let (action, rest) = word(rest);
-    if action.eq_ignore_ascii_case("batch") {
-        return Some(format!("{do_prefix}netlab batch [redacted]"));
+    if action.eq_ignore_ascii_case("batch") || action.eq_ignore_ascii_case("import") {
+        return Some(format!("{do_prefix}netlab {action} [redacted]"));
     }
     if action.eq_ignore_ascii_case("set") {
         let (key, _) = word(rest);
-        let key = if setting_names().contains(&key) {
+        let canonical = key.to_ascii_lowercase();
+        if !private_setting(&canonical) {
+            return None;
+        }
+        let key = if setting_names().contains(&canonical.as_str()) {
             key
         } else {
             "<setting>"
@@ -385,7 +447,7 @@ pub fn execute(
             *project = next;
             Ok("Configuration batch applied.\n".into())
         }
-        "set" | "save" | "restore" => {
+        "set" | "save" | "restore" | "import" => {
             if !can_edit {
                 return Err(Problem::Permission);
             }
@@ -393,6 +455,7 @@ pub fn execute(
                 "set" => Setting::parse(&key.to_ascii_lowercase(), value)?,
                 "save" if rest.is_empty() => Setting::Save,
                 "restore" if rest.is_empty() => Setting::Restore,
+                "import" => Setting::Import(decode(rest)?),
                 _ => return Err(Problem::Syntax),
             };
             setting
@@ -416,7 +479,9 @@ pub fn suggestions(line: &str, can_edit: bool) -> Vec<String> {
         [] => vec!["netlab"],
         [prefix] if prefix.eq_ignore_ascii_case("netlab") => {
             if can_edit {
-                vec!["help", "show", "schema", "set", "batch", "save", "restore"]
+                vec![
+                    "help", "show", "schema", "set", "batch", "save", "restore", "import",
+                ]
             } else {
                 vec!["help", "show", "schema"]
             }

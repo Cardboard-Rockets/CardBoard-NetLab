@@ -76,7 +76,7 @@ impl Draft {
             None
         };
         let before = ws.topology.clone();
-        ws.topology
+        ws.gui_console()
             .cli_set_running_wireless(node, desired)
             .map_err(|_| ConfigError::Device)?;
         ws.record_if_changed(before);
@@ -421,7 +421,7 @@ impl Editor {
             Some(Passphrase::new(password).ok_or(JoinError::ExampleRejected)?)
         };
         let previous = ws.topology.clone();
-        let mut candidate = previous.clone();
+        let mut candidate = ws.console_draft();
         candidate
             .cli_set_running_wireless(
                 client,
@@ -435,7 +435,7 @@ impl Editor {
             )
             .map_err(|_| JoinError::ClientUnavailable)?;
         ws.wireless.join(&candidate, client, ap, proof)?;
-        ws.topology = candidate;
+        ws.commit_console_draft(candidate);
         ws.record_if_changed(previous);
         ws.refresh_dhcp_runtime();
         Ok(())
@@ -475,7 +475,11 @@ impl Editor {
             } else {
                 None
             };
-            if ws.topology.cli_set_running_wireless(client, config).is_ok() {
+            if ws
+                .gui_console()
+                .cli_set_running_wireless(client, config)
+                .is_ok()
+            {
                 ws.record_if_changed(previous);
                 self.join_error = None;
                 self.dhcp_result = None;
@@ -706,7 +710,7 @@ impl Editor {
             {
                 let before = ws.topology.clone();
                 self.configuration_error = ws
-                    .topology
+                    .gui_console()
                     .cli_copy_running_to_startup(node)
                     .err()
                     .map(|_| ConfigError::Device);
