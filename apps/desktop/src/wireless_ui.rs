@@ -969,6 +969,10 @@ fn wireless_header(locale: Locale) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "../examples/support/bob_lab.rs"]
+mod bob_lab;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1048,6 +1052,221 @@ mod tests {
         );
     }
     #[test]
+    fn radio_lease_does_not_depend_on_which_client_joins_first() {
+        use netlab_topology::{Command, DhcpPool, Endpoint, HostIpv4};
+        let mut ws = Workspace::new();
+        assert!(ws.add_model(EquipmentModel::Laptop));
+        let laptop = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::Smartphone));
+        let phone = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::WirelessAccessPoint));
+        let ap = ws.selected.unwrap();
+        assert!(ws.add(Kind::Server));
+        let server = ws.selected.unwrap();
+        let end = |node| Endpoint { node, port: 0 };
+        let before = ws.topology.clone();
+        ws.topology
+            .apply(Command::Connect {
+                a: end(ap),
+                b: end(server),
+                cable: None,
+            })
+            .unwrap();
+        let ip = |last| Ipv4Addr::new(192, 168, 44, last);
+        ws.topology
+            .set_running_host_ipv4(server, Some(HostIpv4::new(ip(2), 24).unwrap()))
+            .unwrap();
+        ws.topology
+            .set_running_dhcp_pool(
+                end(server),
+                Some(DhcpPool::new(ip(6), 24, 8, None, None, &[]).unwrap()),
+            )
+            .unwrap();
+        ws.record_if_changed(before);
+        let mut draft = Draft::load(&ws, ap);
+        draft.enabled = true;
+        draft.name = "Order lab".into();
+        draft.apply(&mut ws, ap, Role::AccessPoint).unwrap();
+        Editor::connect_mobile(&mut ws, phone, ap, "").unwrap();
+        ws.acquire_ipv4(phone).unwrap();
+        let old = ws.dhcp_address(phone).unwrap();
+        Editor::connect_mobile(&mut ws, laptop, ap, "").unwrap();
+        assert_eq!(ws.dhcp_address(phone), Some(old));
+        ws.acquire_ipv4(laptop).unwrap();
+        let second = ws.dhcp_address(laptop).unwrap();
+        ws.wireless.disconnect(phone);
+        ws.refresh_dhcp_runtime();
+        assert!(ws.dhcp_address(phone).is_none());
+        assert_eq!(ws.dhcp_address(laptop), Some(second));
+        // Allocator high-water changes must not turn a live association into
+        // a new radio session or invalidate a valid DORA path.
+        assert!(ws.add(Kind::Pc));
+        assert_eq!(ws.dhcp_address(laptop), Some(second));
+        let (uplink, _) = ws.topology.link_at(end(ap)).unwrap();
+        assert!(ws.change(Command::Disconnect(uplink)));
+        assert!(ws.dhcp_address(laptop).is_none());
+    }
+
+    #[test]
+    fn bob_lab_dhcp_never_leases_switch_management_svi_address() {
+        use netlab_topology::{DhcpPool, Endpoint};
+        let (mut project, [_, _, _, server, _, laptop, ..]) = bob_lab::build();
+        let ip = |last| Ipv4Addr::new(192, 168, 44, last);
+        project
+            .set_running_dhcp_pool(
+                Endpoint {
+                    node: server,
+                    port: 0,
+                },
+                Some(DhcpPool::new(ip(55), 24, 2, Some(ip(5)), Some(ip(2)), &[]).unwrap()),
+            )
+            .unwrap();
+        let mut ws = Workspace::with_topology(project).unwrap();
+        ws.acquire_ipv4(laptop).unwrap();
+        assert_eq!(ws.dhcp_address(laptop).unwrap().lease.address, ip(56));
+    }
+
+    #[test]
+    fn bob_lab_wired_and_wireless_dhcp_dns_http_icmp_and_acl() {
+        use netlab_topology::acl;
+        let (
+            project,
+            [
+                router,
+                _switch,
+                internet_server,
+                _local_server,
+                admin,
+                a,
+                b,
+                c,
+                wireless_laptop,
+                phone,
+                console,
+                ap,
+            ],
+        ) = bob_lab::build();
+        let mut ws = Workspace::with_topology(project).unwrap();
+        let wired = [a, b, c];
+        let lan = |last| Ipv4Addr::new(192, 168, 44, last);
+        let external = Ipv4Addr::new(8, 8, 8, 8);
+        for client in wired {
+            ws.acquire_ipv4(client).unwrap();
+        }
+        let wired_leases = wired.map(|client| ws.dhcp_address(client).unwrap().lease.address);
+        assert_eq!(wired_leases, [lan(6), lan(7), lan(8)]);
+        assert_eq!(
+            Editor::connect_mobile(&mut ws, phone, ap, "wrong-password"),
+            Err(JoinError::ExampleRejected)
+        );
+        assert!(ws.dhcp_address(phone).is_none());
+        Editor::connect_mobile(&mut ws, wireless_laptop, ap, bob_lab::PASSWORD).unwrap();
+        ws.acquire_ipv4(wireless_laptop).unwrap();
+        Editor::connect_mobile(&mut ws, phone, ap, bob_lab::PASSWORD).unwrap();
+        ws.acquire_ipv4(phone).unwrap();
+        let wireless_ips =
+            [wireless_laptop, phone].map(|client| ws.dhcp_address(client).unwrap().lease.address);
+        assert_eq!(wireless_ips, [lan(9), lan(10)]);
+        assert_eq!(
+            wired.map(|client| ws.dhcp_address(client).unwrap().lease.address),
+            wired_leases
+        );
+        assert_eq!(
+            crate::canvas_ui::radio_links(&ws.topology, &ws.wireless),
+            vec![(wireless_laptop, ap), (phone, ap)]
+        );
+        let url = netlab_packet_core::http::Url::parse("http://google").unwrap();
+        for client in [admin, wired[0], wired[1], wired[2], wireless_laptop, phone] {
+            let mut view = crate::pc::ComputerDesktop::default();
+            let result = view.command(&mut ws, client, "ping -n 2 google", Locale::En);
+            assert!(
+                result.last().unwrap().contains("Received: 2"),
+                "{client:?}: {result:?}"
+            );
+            let svi = view.command(&mut ws, client, "ping -n 2 sw0", Locale::En);
+            assert!(
+                svi.last().unwrap().contains("Received: 2"),
+                "SVI {client:?}: {svi:?}"
+            );
+            let result = view.command(&mut ws, client, "tracert -h 4 google", Locale::En);
+            assert!(
+                result.iter().any(|line| line.contains("192.168.44.5")),
+                "{result:?}"
+            );
+            assert!(
+                result.iter().any(|line| line.contains("8.8.8.8")),
+                "{result:?}"
+            );
+            for (name, ip) in [
+                ("google", external),
+                ("r0", lan(5)),
+                ("server0", lan(2)),
+                ("sw0", lan(55)),
+            ] {
+                let lines = view.command(&mut ws, client, &format!("nslookup {name}"), Locale::En);
+                assert!(
+                    lines.iter().any(|line| line.contains(&ip.to_string())),
+                    "{lines:?}"
+                );
+            }
+            let visit = ws.visit(client, &url);
+            assert!(visit.dns.is_some() && visit.tcp.is_some(), "{visit:?}");
+            assert_eq!(visit.result.unwrap().body, "<h1>Offline lab website</h1>");
+        }
+        for (source, target) in [
+            (internet_server, wireless_ips[1]),
+            (phone, external),
+            (wired[0], wireless_ips[1]),
+            (wireless_laptop, wired_leases[0]),
+        ] {
+            let mut probe = ws.start_pdu_ipv4(source, target).unwrap();
+            while probe.step() {}
+            assert!(probe.view().rtt.is_some(), "{source:?} -> {target}");
+        }
+        // Both GUI-browser and CLI traffic must honor the same real router ACL.
+        let mut deny = acl::List::new(acl::Kind::Extended);
+        for (verdict, source) in [
+            (acl::Verdict::Deny, acl::Address::host(wireless_ips[1])),
+            (acl::Verdict::Permit, acl::Address::ANY),
+        ] {
+            deny.append(acl::Rule {
+                verdict,
+                protocol: acl::Protocol::Ip,
+                source,
+                destination: acl::Address::ANY,
+                source_port: acl::Port::Any,
+                destination_port: acl::Port::Any,
+            })
+            .unwrap();
+        }
+        let mut config = acl::Config::default();
+        config.set_list("BLOCK_PHONE".into(), deny).unwrap();
+        config
+            .assign(0, acl::Direction::In, Some("BLOCK_PHONE"))
+            .unwrap();
+        let before = ws.topology.clone();
+        ws.topology.set_running_acl(router, config).unwrap();
+        ws.record_if_changed(before);
+        let mut view = crate::pc::ComputerDesktop::default();
+        let denied = view.command(&mut ws, phone, "ping -n 2 google", Locale::En);
+        assert!(denied.last().unwrap().contains("Received: 0"), "{denied:?}");
+        assert!(ws.visit(phone, &url).result.is_err());
+        assert_eq!(ws.visit(admin, &url).result.unwrap().status, 200);
+        // No real WAN, synthetic AP ports or LAPTOP-Console IP path persisted.
+        assert_eq!(ws.topology.links().count(), 9);
+        assert_eq!(ws.topology.node(phone).unwrap().ports().iter().count(), 0);
+        assert!(ws.topology.host_ipv4(phone, false).is_none());
+        assert!(ws.dhcp_address(console).is_none());
+        ws.wireless.disconnect(phone);
+        ws.refresh_dhcp_runtime();
+        assert_eq!(
+            crate::canvas_ui::radio_links(&ws.topology, &ws.wireless),
+            vec![(wireless_laptop, ap)]
+        );
+        assert!(ws.dhcp_address(phone).is_none());
+    }
+
+    #[test]
     fn mobile_clients_scan_authenticate_and_use_real_dhcp_dns_and_icmp() {
         use netlab_topology::{Command, DhcpPool, Endpoint, HostIpv4};
         let mut ws = Workspace::new();
@@ -1059,7 +1278,7 @@ mod tests {
         let ap = ws.selected.unwrap();
         assert!(ws.add(Kind::Server));
         let server = ws.selected.unwrap();
-        assert_eq!(ws.topology.node(laptop).unwrap().ports().iter().count(), 1);
+        assert_eq!(ws.topology.node(laptop).unwrap().ports().iter().count(), 2);
         assert_eq!(ws.topology.node(phone).unwrap().ports().iter().count(), 0);
         let endpoint = |node| Endpoint { node, port: 0 };
         assert!(!ws.change(Command::Connect {

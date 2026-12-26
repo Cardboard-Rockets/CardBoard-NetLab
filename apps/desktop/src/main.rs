@@ -4791,6 +4791,22 @@ impl Desktop {
                             .contains(p)
                         })
                     });
+                    // Wi-Fi associations are live radio relationships, not
+                    // physical cables. They don't participate in cable hit-testing,
+                    // bends, saved topology or port occupancy.
+                    let radio_color = if ui.visuals().dark_mode { Color32::from_rgb(89, 200, 220) } else { Color32::from_rgb(24, 115, 145) };
+                    for (client, ap) in canvas_ui::radio_links(&self.workspace.topology, &self.workspace.wireless) {
+                        if let (Some(a), Some(b)) = (self.workspace.topology.node(client), self.workspace.topology.node(ap)) {
+                            let offset = tile_size * 0.5 - egui::vec2(0.0, 9.0 * scale);
+                            let from = to_screen(position(client, a.position)) + offset;
+                            let to = to_screen(position(ap, b.position)) + offset;
+                            canvas_ui::dashed_cable(&painter, clipped, from, to, Stroke::new(1.7_f32, radio_color));
+                            let midpoint = from.lerp(to, 0.52);
+                            if scale >= 0.65 && from.distance(to) > 85.0 && clipped.contains(midpoint) {
+                                painter.text(midpoint - egui::vec2(0.0, 10.0), Align2::CENTER_CENTER, "Wi-Fi", FontId::proportional(11.0), radio_color);
+                            }
+                        }
+                    }
                     let lanes = canvas_ui::cable_lanes(&self.workspace.topology);
                     let link_paths: BTreeMap<_, _> = self.workspace.topology.links()
                         .filter_map(|(id, link)| {

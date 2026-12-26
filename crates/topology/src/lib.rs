@@ -387,7 +387,7 @@ const ACCESS_POINT: [PortDescriptor; 1] = [port(
     Some("fa0"),
     &["Port0"],
 )];
-const LAPTOP: [PortDescriptor; 1] = [ge!(0)];
+const LAPTOP: [PortDescriptor; 2] = [ge!(0), port(Medium::Console, "RS232", None, &["Console"])];
 const IP_PHONE: [PortDescriptor; 2] = [
     port(Medium::Copper, "Switch", Some("eth0"), &["Network"]),
     port(Medium::Copper, "PC", Some("eth1"), &[]),

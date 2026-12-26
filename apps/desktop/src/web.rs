@@ -27,7 +27,7 @@ impl Workspace {
     }
 
     #[cfg(test)]
-    fn visit(&self, id: NodeId, url: &http::Url) -> http::Visit {
+    pub(crate) fn visit(&self, id: NodeId, url: &http::Url) -> http::Visit {
         let client = Endpoint { node: id, port: 0 };
         let project = self.service_project();
         let resolver = self

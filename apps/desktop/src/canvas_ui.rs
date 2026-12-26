@@ -1675,6 +1675,24 @@ pub(super) fn hovered_cable(
         .map(|(id, _)| id)
 }
 
+/// Live association overlays, independent of stored cable IDs and link tools.
+/// A disconnected or powered-off client disappears immediately; only the
+/// authenticated runtime relationship is drawn, never a guessed SSID link.
+pub(super) fn radio_links(
+    project: &Project,
+    wireless: &netlab_packet_core::wireless::Associations,
+) -> Vec<(NodeId, NodeId)> {
+    project
+        .nodes()
+        .filter_map(|(client, _)| {
+            project.wireless_client_available(client).then_some(())?;
+            wireless
+                .access_point(project, client)
+                .map(|ap| (client, ap))
+        })
+        .collect()
+}
+
 /// Dash only the potentially visible interval, not the entire world-sized link.
 pub(super) fn dashed_cable(p: &Painter, clip: Rect, a: Pos2, b: Pos2, stroke: Stroke) {
     let edge = b - a;

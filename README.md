@@ -177,7 +177,7 @@ To manage a router or switch from a PC, join their Console ports and open Deskto
 
 A dedicated Wi-Fi access point is available in the catalog. Configure its virtual SSID and protection, connect its FastEthernet uplink to a LAN, then associate a PC in Desktop → Wireless using matching lab credentials. The AP acts as a Layer-2 bridge, so DHCP, DNS and packet routing follow the wired LAN, not a separate fake network. Radio authentication is an educational association model, not an RF or WPA encryption implementation.
 
-The Laptop and Smartphone catalog models have built-in virtual Wi-Fi and automatic IPv4 enabled on placement. In Desktop → Wi-Fi (also available in Config), choose a discovered virtual SSID and enter its lab password; authenticated clients use the AP's actual packet-engine bridge and obtain IPv4/DNS from the wired LAN's DHCP server. The laptop has an optional GigabitEthernet connector; plugging in Ethernet disconnects its Wi-Fi association. The smartphone has no Ethernet jack. Their schematic and lab credentials persist in CNL; live associations do not. Rejoin Wi-Fi before acquiring a lease. Autonomous PKT export rejects both models until native compatibility has been verified; it never silently remaps them to a wired PC.
+The Laptop and Smartphone catalog models have built-in virtual Wi-Fi and automatic IPv4 enabled on placement. In Desktop → Wi-Fi (also available in Config), choose a discovered virtual SSID and enter its lab password; authenticated clients use the AP's actual packet-engine bridge and obtain IPv4/DNS from the wired LAN's DHCP server. The laptop has a GigabitEthernet connector and an RS232 console port; plugging in Ethernet disconnects its Wi-Fi association. Desktop → Terminal can use the separate console cable. The smartphone has no Ethernet jack. Active authenticated radio relationships are drawn as dashed cyan Wi-Fi overlays, not physical cables. Other station joins/leaves do not revoke unaffected DHCP leases; the actual forwarding path is revalidated. Their schematic and lab credentials persist in CNL; live associations do not. Rejoin Wi-Fi before acquiring a lease. Autonomous PKT export rejects both models until native compatibility has been verified; it never silently remaps them to a wired PC.
 
 To use the same interpreter without the editor, pass commands over stdin:
 
@@ -189,6 +189,16 @@ printf '%s\n' enable 'configure terminal' 'hostname Edge-A' end 'show running-co
 `netlab config-preview router < config.txt` shows the current and proposed
 settings of an ephemeral virtual router without writing to disk. Both commands
 also accept `switch`. Neither command reaches the Mac terminal or the network.
+
+## Synthetic routed Wi-Fi classroom lab (bob)
+
+Generate a fresh offline reproduction (not a PKT import) with the documented synthetic credentials:
+
+```sh
+cargo run -p netlab-desktop --example bob_network -- /tmp/bob-synthetic.cnl
+```
+
+The fixture has a 192.168.44.0/24 LAN, ISR4331 gateway .5, DHCP/DNS server .2, switch VLAN 1 management address .55 and an offline HTTP server 8.8.8.8. The DHCP form excludes a final subnet broadcast address (entering 250 users from .6 results in 249 usable slots); DHCP also avoids configured static addresses including SVIs. Request DHCP on the three wired laptops; on Laptop4 and Smartphone0 select the `Synthetic lab` WPA2 network and use `synthetic-password`, then obtain DHCP. `ping google`, `nslookup google` and `http://google` are wholly virtual. The RS232-only Laptop5 can open Terminal separately; live associations and leases are not invented on file open. The example uses no original PKT data or real credentials.
 
 ## Offline DHCP lab
 

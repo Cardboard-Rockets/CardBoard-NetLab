@@ -1290,7 +1290,7 @@ impl ComputerDesktop {
                     Tab::Snmp,
                     Tab::Aaa,
                 ];
-                let mobile = [
+                let mut mobile = vec![
                     Tab::Wireless,
                     Tab::Ip,
                     Tab::Prompt,
@@ -1306,6 +1306,9 @@ impl ComputerDesktop {
                     Tab::Snmp,
                     Tab::Aaa,
                 ];
+                if model == Some(EquipmentModel::Laptop) {
+                    mobile.insert(3, Tab::Console);
+                }
                 let apps = if model.is_some_and(EquipmentModel::is_mobile_client) {
                     mobile.as_slice()
                 } else {
