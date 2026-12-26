@@ -8,3 +8,9 @@
 /docs/stages/
 /NETLAB_AUDIT_*.md
 /*.app
+*.deb
+*.exe
+*.msi
+*.dmg.sha256
+*.deb.sha256
+*.exe.sha256
