@@ -1590,7 +1590,7 @@ mod tests {
     #[test]
     fn active_relay_lease_is_revoked_when_its_return_route_disappears() {
         let (project, [a, b], [_, server]) = relay_lab::build(true);
-        let mut ws = Workspace::with_topology(project);
+        let mut ws = Workspace::with_topology(project).unwrap();
         ws.acquire_ipv4(a.node).unwrap();
         ws.acquire_ipv4(b.node).unwrap();
         assert_eq!(ws.lease_hints().ipv4.len(), 2);
