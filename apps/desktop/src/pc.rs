@@ -2,6 +2,7 @@ use crate::{
     ConfigDraft, DeviceTerminal, Endpoint, LinkId, Locale, Medium, NodeId, Profile, Text,
     Workspace, egui, format_ipv4, link_state_label, parse_ipv4,
 };
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::Action;
 use netlab_topology::ipv6::{
     Address as AddressV6, Discovery, HostGateway as GatewayV6, Interface as InterfaceV6,
@@ -212,7 +213,7 @@ pub(super) fn show_dns_config(
             .and_then(|desired| {
                 workspace
                     .topology
-                    .set_running_host_dns(id, desired)
+                    .cli_set_running_host_dns(id, desired)
                     .map_err(|_| ())
             })
             .is_err();
@@ -295,7 +296,7 @@ pub(crate) fn show_ip_config(
             .and_then(|value| {
                 workspace
                     .topology
-                    .set_running_host_gateway(id, value)
+                    .cli_set_running_host_gateway(id, value)
                     .map_err(|_| ())
             })
             .is_err();
@@ -310,7 +311,7 @@ fn set_ip(workspace: &mut Workspace, id: NodeId, input: &str) -> Result<(), ()> 
     let previous = workspace.topology.clone();
     workspace
         .topology
-        .set_running_host_ipv4(id, value)
+        .cli_set_running_host_ipv4(id, value)
         .map_err(|_| ())?;
     workspace.record_if_changed(previous);
     Ok(())
@@ -558,13 +559,13 @@ fn set_ipv6_configuration(
     let gateway = parse_gateway_ipv6(gateway, port.port)?;
     let mut candidate = workspace.topology.clone();
     candidate
-        .set_running_interface_ipv6(port, InterfaceV6::new(unicast, link_local))
+        .cli_set_running_interface_ipv6(port, InterfaceV6::new(unicast, link_local))
         .map_err(|_| Ipv6ConfigError::Apply)?;
     candidate
-        .set_running_ipv6_gateway(port.node, gateway)
+        .cli_set_running_ipv6_gateway(port.node, gateway)
         .map_err(|_| Ipv6ConfigError::Apply)?;
     candidate
-        .set_running_ipv6_discovery(port, automatic.then_some(Discovery::Automatic {}))
+        .cli_set_running_ipv6_discovery(port, automatic.then_some(Discovery::Automatic {}))
         .map_err(|_| Ipv6ConfigError::Apply)?;
     let previous = std::mem::replace(&mut workspace.topology, candidate);
     workspace.record_if_changed(previous);
@@ -1285,18 +1286,19 @@ impl ComputerDesktop {
             prompt,
             &mut self.input,
             &self.history,
-            INPUT_LIMIT + 1,
+            netlab_device_cli::settings::MAX_COMMAND_BYTES + 1,
             false,
         );
         match action {
             Action::Submit(line) if self.continuous_ping.is_none() => {
-                if !line.trim().is_empty() {
+                let display = netlab_device_cli::redact_command(&line);
+                if !line.trim().is_empty() && line == display {
                     self.line_editor.remember(&line);
                 }
                 if line.trim().eq_ignore_ascii_case("cls") {
                     self.history.clear();
                 } else {
-                    self.append(format!("PC> {line}"));
+                    self.append(format!("PC> {display}"));
                     let args: Vec<_> = line.split_ascii_whitespace().collect();
                     if self.remote_console.command(&args) {
                         self.tab = Tab::RemoteConsole;
@@ -1334,7 +1336,10 @@ impl ComputerDesktop {
             Action::Interrupt => {
                 let interrupted_ping = self.continuous_ping.take().is_some();
                 let input = std::mem::take(&mut self.input);
-                self.append(format!("{prompt} {input}^C"));
+                self.append(format!(
+                    "{prompt} {}^C",
+                    netlab_device_cli::redact_command(&input)
+                ));
                 if interrupted_ping && self.continuous_stats.sent > 0 {
                     self.append(self.continuous_stats.line(locale));
                 }
@@ -1481,6 +1486,31 @@ impl ComputerDesktop {
         self.last_ping_measurement = None;
         let tr = |en, ru| word(locale, en, ru);
         let one = |text: &'static str| vec![text.into()];
+        if netlab_device_cli::settings::is_command(input) {
+            if workspace
+                .topology
+                .node(id)
+                .is_none_or(|node| node.profile != Profile::Computer)
+            {
+                return one(tr("Invalid device.", "Недопустимое устройство."));
+            }
+            let before = workspace.topology.clone();
+            return match netlab_device_cli::settings::execute(
+                &mut workspace.topology,
+                id,
+                input,
+                true,
+            ) {
+                Ok(output) => {
+                    workspace.record_cli_change(before);
+                    output.lines().map(str::to_owned).collect()
+                }
+                Err(problem) => vec![format!(
+                    "{}: {problem:?}",
+                    tr("Configuration error", "Ошибка конфигурации")
+                )],
+            };
+        }
         if input.len() > INPUT_LIMIT || input.chars().any(|c| c.is_control() && c != '\t') {
             return one(tr(
                 "Invalid or too long command.",

@@ -1,5 +1,6 @@
 use crate::{Endpoint, Locale, NodeId, Project, Tick, Workspace, egui, services::label};
 use netlab_device_cli::OspfView;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     ipv6::DirectError,
     ospf::{NetworkPrefix, Session},
@@ -239,7 +240,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_ospf_interface(port, version, candidate)
+            .cli_set_running_ospf_interface(port, version, candidate)
             .is_err()
         {
             return false;

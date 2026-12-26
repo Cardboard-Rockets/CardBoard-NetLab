@@ -1,5 +1,6 @@
 //! Offline switch configuration through the same typed settings as the inspector.
 use super::{Error, ErrorKind, Mode, Op, Reply, Session, Token, interfaces};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     Medium, NodeId, Profile, Project, dtp,
     vlan::{Allowed, Id, Port},
@@ -323,7 +324,7 @@ impl Session {
                     };
                     settings.set_voice_vlan(port, id);
                     project
-                        .set_running_switch_vlan(device, settings)
+                        .cli_set_running_switch_vlan(device, settings)
                         .map_err(|_| rejected())?;
                     return Ok(Reply { output });
                 }
@@ -349,7 +350,7 @@ impl Session {
                             }),
                         );
                         project
-                            .set_running_dtp(device, negotiation)
+                            .cli_set_running_dtp(device, negotiation)
                             .map_err(|_| rejected())?;
                         return Ok(Reply { output });
                     }
@@ -364,7 +365,7 @@ impl Session {
                         };
                         negotiation.set_port(port, setting);
                         project
-                            .set_running_dtp(device, negotiation)
+                            .cli_set_running_dtp(device, negotiation)
                             .map_err(|_| rejected())?;
                         return Ok(Reply { output });
                     }
@@ -396,7 +397,7 @@ impl Session {
                         }),
                     );
                     project
-                        .set_running_dtp(device, negotiation)
+                        .cli_set_running_dtp(device, negotiation)
                         .map_err(|_| rejected())?;
                     return Ok(Reply { output });
                 }
@@ -422,10 +423,10 @@ impl Session {
                     negotiation.set_port(port, None);
                     let mut candidate = project.clone();
                     candidate
-                        .set_running_dtp(device, negotiation)
+                        .cli_set_running_dtp(device, negotiation)
                         .map_err(|_| rejected())?;
                     candidate
-                        .set_running_switch_vlan(device, settings)
+                        .cli_set_running_switch_vlan(device, settings)
                         .map_err(|_| rejected())?;
                     *project = candidate;
                     return Ok(Reply { output });
@@ -433,7 +434,7 @@ impl Session {
             }
         }
         project
-            .set_running_switch_vlan(device, settings)
+            .cli_set_running_switch_vlan(device, settings)
             .map_err(|_| rejected())?;
         self.mode = mode;
         Ok(Reply { output })

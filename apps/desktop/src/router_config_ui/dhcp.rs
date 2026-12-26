@@ -1,6 +1,7 @@
 //! Router DHCP configuration for both historical per-interface pools and
 //! IOS named pools. The UI never silently replaces or widens an existing pool.
 use crate::{Endpoint, Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     DhcpPool, DhcpPoolError, DhcpReservation, HostIpv4, Medium, Project, RouterDhcp,
     RouterDhcpError, RouterSubnet, routing::Network,
@@ -371,7 +372,7 @@ fn commit_named(ws: &mut Workspace, node: NodeId, model: RouterDhcp) -> Result<(
     }
     let before = ws.topology.clone();
     ws.topology
-        .set_running_router_dhcp(node, model)
+        .cli_set_running_router_dhcp(node, model)
         .map_err(|_| Problem::Device)?;
     ws.record_if_changed(before);
     Ok(())
@@ -464,7 +465,7 @@ impl LegacyDraft {
         }
         let before = ws.topology.clone();
         ws.topology
-            .set_running_dhcp_pool(self.endpoint, Some(pool))
+            .cli_set_running_dhcp_pool(self.endpoint, Some(pool))
             .map_err(|_| Problem::Device)?;
         ws.record_if_changed(before);
         Ok(())
@@ -553,11 +554,11 @@ fn prepare_migration(project: &Project, node: NodeId) -> Result<Project, Problem
     let mut proposed = project.clone();
     for (end, _) in &direct {
         proposed
-            .set_running_dhcp_pool(*end, None)
+            .cli_set_running_dhcp_pool(*end, None)
             .map_err(|_| Problem::Device)?;
     }
     proposed
-        .set_running_router_dhcp(node, model)
+        .cli_set_running_router_dhcp(node, model)
         .map_err(|_| Problem::Device)?;
     for (end, _, _) in &interfaces {
         let before = direct.iter().find(|(p, _)| p == end).map(|(_, pool)| pool);
@@ -695,7 +696,7 @@ impl Editor {
                             let before = ws.topology.clone();
                             self.problem = ws
                                 .topology
-                                .set_running_dhcp_pool(*end, None)
+                                .cli_set_running_dhcp_pool(*end, None)
                                 .err()
                                 .map(|_| Problem::Device);
                             if self.problem.is_none() {

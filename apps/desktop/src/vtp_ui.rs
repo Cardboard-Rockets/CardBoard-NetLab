@@ -1,5 +1,6 @@
 use super::{Locale, Text, Workspace};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::vtp::{Preview, State};
 use netlab_topology::{
     NodeId, Profile,
@@ -83,7 +84,7 @@ impl Draft {
             return false;
         };
         let previous = workspace.topology.clone();
-        if workspace.topology.set_running_vtp(node, next).is_err() {
+        if workspace.topology.cli_set_running_vtp(node, next).is_err() {
             return false;
         }
         workspace.record_if_changed(previous);

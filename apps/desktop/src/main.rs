@@ -62,6 +62,7 @@ mod web;
 mod wireless_ui;
 mod workspace_view;
 
+use netlab_device_cli::settings::SettingEditor as _;
 use std::{
     collections::{BTreeMap, VecDeque},
     num::NonZeroUsize,
@@ -1452,6 +1453,8 @@ struct Workspace {
     transaction: u32,
     undo: VecDeque<Project>,
     redo: VecDeque<Project>,
+    // Ephemeral local equivalent-command log, never part of CNL/recovery.
+    config_commands: BTreeMap<NodeId, VecDeque<String>>,
 }
 impl Workspace {
     fn new() -> Self {
@@ -1487,6 +1490,7 @@ impl Workspace {
             transaction: 0,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
+            config_commands: BTreeMap::new(),
         }
     }
     fn with_topology(topology: Project) -> Option<Self> {
@@ -1573,7 +1577,7 @@ impl Workspace {
             return false;
         };
         if model == Some(EquipmentModel::IpPhone) {
-            let _ = self.topology.set_running_dhcp_client(id, true);
+            let _ = self.topology.cli_set_running_dhcp_client(id, true);
         }
         self.runtime.insert(id, runtime);
         self.selected = Some(id);
@@ -1689,6 +1693,29 @@ impl Workspace {
 
     fn record_if_changed(&mut self, previous: Project) {
         if self.topology != previous {
+            // GUI commands and IOS commands use the same Setting interpreter.
+            // Describe only real setting changes, never pending/rejected edits.
+            self.config_commands
+                .retain(|node, _| self.topology.node(*node).is_some());
+            for (node, _) in self.topology.nodes() {
+                let commands =
+                    netlab_device_cli::settings::diff_commands(&previous, &self.topology, node);
+                if commands.is_empty() {
+                    continue;
+                }
+                let log = self.config_commands.entry(node).or_default();
+                for command in commands {
+                    if log.len() >= 48 {
+                        log.pop_front();
+                    }
+                    log.push_back(command.chars().take(2048).collect());
+                }
+            }
+            self.record(previous);
+        }
+    }
+    fn record_cli_change(&mut self, previous: Project) {
+        if self.topology != previous {
             self.record(previous);
         }
     }
@@ -1720,6 +1747,7 @@ impl Workspace {
         };
         let target = target.historical(&self.topology);
         let previous = std::mem::replace(&mut self.topology, target);
+        self.config_commands.clear();
         let editor_only = Self::editor_only_change(&previous, &self.topology);
         let service_only =
             previous != self.topology && previous.same_except_application_services(&self.topology);
@@ -1934,6 +1962,14 @@ impl DeviceTerminal {
             self.session = netlab_device_cli::Session::console(&workspace.topology, id);
             self.initialized = true;
         }
+        if self.remote.is_none()
+            && !self.session.authentication_pending()
+            && let Some(commands) = workspace.config_commands.remove(&id)
+        {
+            for command in commands {
+                self.append(format!("[GUI] {command}"));
+            }
+        }
         let salt = ("device-terminal", id.get());
         let prompt = self
             .session
@@ -1943,6 +1979,7 @@ impl DeviceTerminal {
             ui.label(egui::RichText::new("CLI").strong())
                 .on_hover_text(locale.get(Text::TerminalOffline));
             ui.weak(locale.get(Text::TerminalHints));
+            ui.weak("netlab help");
         });
         ui.add_space(3.0);
         let action = self.editor.show(
@@ -1951,7 +1988,7 @@ impl DeviceTerminal {
             &prompt,
             &mut self.input,
             &self.transcript,
-            513,
+            netlab_device_cli::settings::MAX_COMMAND_BYTES + 1,
             true,
         );
         use terminal_ui::Action;
@@ -2254,7 +2291,7 @@ impl DeviceTerminal {
             },
         ) {
             Ok(reply) => {
-                workspace.record_if_changed(previous);
+                workspace.record_cli_change(previous);
                 for line in reply.output.lines() {
                     self.append(line.into());
                 }
@@ -2415,6 +2452,7 @@ impl DevicePage {
                         )
             }
             3 => self.profile == Profile::Router,
+            4 => !matches!(self.profile, Profile::Router | Profile::Switch),
             _ => false,
         }
     }
@@ -3770,7 +3808,7 @@ impl Desktop {
                                             draft.invalid = self
                                                 .workspace
                                                 .topology
-                                                .set_running_hostname(
+                                                .cli_set_running_hostname(
                                                     id,
                                                     (!value.is_empty()).then(|| value.to_owned()),
                                                 )
@@ -3841,7 +3879,7 @@ impl Desktop {
                                                 let _ = self
                                                     .workspace
                                                     .topology
-                                                    .set_running_port(endpoint, enabled);
+                                                    .cli_set_running_port(endpoint, enabled);
                                                 self.workspace.record_if_changed(previous);
                                             }
                                             ui.label(tr(if startup {
@@ -3887,7 +3925,7 @@ impl Desktop {
                                                         .and_then(|value| {
                                                             self.workspace
                                                                 .topology
-                                                                .set_running_interface_ipv4(
+                                                                .cli_set_running_interface_ipv4(
                                                                     endpoint, value,
                                                                 )
                                                                 .map_err(|_| ())
@@ -3927,7 +3965,9 @@ impl Desktop {
                                                         if self
                                                             .workspace
                                                             .topology
-                                                            .set_running_copper(endpoint, updated)
+                                                            .cli_set_running_copper(
+                                                                endpoint, updated,
+                                                            )
                                                             .is_ok()
                                                         {
                                                             self.workspace
@@ -3976,7 +4016,7 @@ impl Desktop {
                                                     if self
                                                         .workspace
                                                         .topology
-                                                        .set_running_clock(endpoint, rate)
+                                                        .cli_set_running_clock(endpoint, rate)
                                                         .is_ok()
                                                     {
                                                         self.workspace.record_if_changed(previous);
@@ -4037,12 +4077,13 @@ impl Desktop {
                                     ui.weak(tr(Text::StartupScope));
                                     if ui.button(tr(Text::SaveStartup)).clicked() {
                                         let previous = self.workspace.topology.clone();
-                                        let _ = self.workspace.topology.copy_running_to_startup(id);
+                                        let _ =
+                                            self.workspace.topology.cli_copy_running_to_startup(id);
                                         self.workspace.record_if_changed(previous);
                                     }
                                     if ui.button(tr(Text::RestoreStartup)).clicked() {
                                         let previous = self.workspace.topology.clone();
-                                        let _ = self.workspace.topology.restore_startup(id);
+                                        let _ = self.workspace.topology.cli_restore_startup(id);
                                         self.ipv4_edit = None;
                                         self.workspace.record_if_changed(previous);
                                     }
@@ -5812,6 +5853,10 @@ impl eframe::App for Desktop {
                                             tr("Config", "Настройка"),
                                         );
                                     }
+                                    if !supports_cli {
+                                        ui.selectable_value(&mut mode, 4, "CLI")
+                                            .on_hover_text(locale.get(Text::DeviceTerminal));
+                                    }
                                     if is_router {
                                         ui.selectable_value(
                                             &mut mode,
@@ -5848,6 +5893,16 @@ impl eframe::App for Desktop {
                                     crate::physical_ui::show(ui, workspace, id, locale);
                                 });
                             }
+                            return;
+                        }
+                        if mode == 4 && !supports_cli {
+                            terminals.entry(id).or_default().prompt_ui(
+                                ui,
+                                workspace,
+                                id,
+                                locale,
+                                probe.as_deref(),
+                            );
                             return;
                         }
                         if is_ap {
@@ -6094,6 +6149,60 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_gui_command_log_never_exposes_private_payload_and_undo_is_atomic() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Pc));
+        let Some(pc) = ws.selected else {
+            panic!("PC not added");
+        };
+        let before = ws.topology.clone();
+        let address = netlab_topology::HostIpv4::new("10.0.0.10".parse().unwrap(), 24).unwrap();
+        ws.topology
+            .cli_set_running_host_ipv4(pc, Some(address))
+            .unwrap();
+        ws.topology
+            .cli_set_running_host_gateway(pc, Some("10.0.0.1".parse().unwrap()))
+            .unwrap();
+        use netlab_topology::wireless;
+        ws.topology
+            .cli_set_running_wireless(
+                pc,
+                Some(wireless::Config {
+                    role: wireless::Role::Client,
+                    network: wireless::NetworkName::new("Lab").unwrap(),
+                    lesson: wireless::Lesson::Wpa2,
+                    passphrase: wireless::Passphrase::new("never-log-test-password"),
+                    ipv4: None,
+                }),
+            )
+            .unwrap();
+        ws.record_if_changed(before.clone());
+        let log = ws.config_commands.get(&pc).unwrap();
+        assert!(
+            log.iter()
+                .any(|line| line == "netlab set wireless [redacted]")
+        );
+        assert!(
+            !log.iter()
+                .any(|line| line.contains("never-log-test-password"))
+        );
+        assert!(log.iter().any(|line| line.contains("netlab set host-ipv4")));
+        assert!(
+            log.iter()
+                .any(|line| line.contains("netlab set host-gateway"))
+        );
+        assert!(ws.history(false));
+        assert_eq!(
+            ws.topology.host_ipv4(pc, false),
+            before.host_ipv4(pc, false)
+        );
+        assert!(ws.config_commands.is_empty());
+        let mut page = DevicePage::new(Profile::Server, None);
+        page.mode = 4;
+        assert!(page.valid_mode());
+    }
+
     #[test]
     fn device_page_defaults_and_type_reconciliation_are_profile_aware() {
         for (profile, model, expected) in [

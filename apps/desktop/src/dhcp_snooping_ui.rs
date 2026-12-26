@@ -1,5 +1,6 @@
 //! Draft settings for one offline virtual switch.
 use crate::{Locale, NodeId, Workspace, egui, port_label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Medium, Profile, Project,
     dhcp_snooping::{self, Config, VlanPolicy},
@@ -115,7 +116,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         workspace
             .topology
-            .set_running_dhcp_snooping(node, candidate)
+            .cli_set_running_dhcp_snooping(node, candidate)
             .map_err(|_| Problem::Ports)?;
         workspace.record_if_changed(previous);
         self.load(workspace, node);

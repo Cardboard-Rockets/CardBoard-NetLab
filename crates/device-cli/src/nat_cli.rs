@@ -3,6 +3,7 @@
 use super::{
     Error, ErrorKind, Mode, Op, Reply, RuntimeView, Session, Token, parse_ipv4, parse_mask,
 };
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     Endpoint, NodeId, Profile, Project, acl,
     nat::{Config, Dynamic, Mapping, Side},
@@ -53,7 +54,7 @@ impl Draft {
             None
         };
         project
-            .set_running_nat(node, config.clone())
+            .cli_set_running_nat(node, config.clone())
             .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, col))?;
         self.base = config;
         Ok(complete)

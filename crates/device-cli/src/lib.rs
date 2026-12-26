@@ -1,4 +1,5 @@
 //! An offline command interpreter. It only reads or changes a virtual project.
+use crate::settings::SettingEditor as _;
 use netlab_topology::vlan::Id as VlanId;
 use netlab_topology::{Endpoint, HostIpv4, NodeId, Profile, Project};
 use std::{fmt::Write as _, net::Ipv4Addr};
@@ -2294,6 +2295,7 @@ mod discovery;
 mod ipv6_cli;
 mod management_cli;
 mod nat_cli;
+pub mod settings;
 pub use management_cli::redact_command;
 mod physical_cli;
 mod port_security;
@@ -2405,10 +2407,16 @@ impl Session {
         let Some(node) = project.node(device) else {
             return Vec::new();
         };
-        if !matches!(node.profile, Profile::Router | Profile::Switch)
-            || project.powered(device) != Some(true)
-        {
+        if project.powered(device) != Some(true) {
             return Vec::new();
+        }
+        let managed = matches!(node.profile, Profile::Router | Profile::Switch);
+        let extension = settings::suggestions(
+            line,
+            !managed || matches!(self.mode, Mode::Privileged | Mode::Global),
+        );
+        if settings::is_command(line) || !managed {
+            return extension;
         }
         let Ok(mut input) = tokens(line) else {
             return Vec::new();
@@ -2725,6 +2733,9 @@ impl Session {
                 }
             }
         }
+        if depth == 0 {
+            matches.extend(extension);
+        }
         if depth == 0 && !matches!(self.mode, Mode::User | Mode::Privileged) {
             matches.push("do".into());
         }
@@ -2824,6 +2835,29 @@ impl Session {
                 return Ok(reply);
             }
         }
+        if settings::is_command(line) {
+            let node = project
+                .node(device)
+                .ok_or(Error::new(ErrorKind::DeviceNotSupported, 1))?;
+            let managed = matches!(node.profile, Profile::Router | Profile::Switch);
+            let can_edit = !managed || matches!(self.mode, Mode::Privileged | Mode::Global);
+            let output = settings::execute(project, device, line, can_edit).map_err(|error| {
+                Error::new(
+                    match error {
+                        settings::Problem::DeviceOff => ErrorKind::DeviceUnpowered,
+                        settings::Problem::Permission => ErrorKind::UnknownCommand,
+                        settings::Problem::UnknownSetting | settings::Problem::Syntax => {
+                            ErrorKind::UnknownCommand
+                        }
+                        settings::Problem::InvalidValue | settings::Problem::Rejected => {
+                            ErrorKind::ConfigurationRejected
+                        }
+                    },
+                    1,
+                )
+            })?;
+            return Ok(Reply { output });
+        }
         if !matches!(self.mode, Mode::User | Mode::Privileged)
             && let Some(rest) = do_tail(line)
         {
@@ -2877,6 +2911,13 @@ impl Session {
         let supports_svi = node.supports_management_svi();
         let profile = node.profile;
         let ports = node.ports();
+        if !matches!(profile, Profile::Router | Profile::Switch)
+            && (line.trim().eq_ignore_ascii_case("help") || line.trim() == "?")
+        {
+            return Ok(Reply {
+                output: settings::help(),
+            });
+        }
         if !matches!(profile, Profile::Router | Profile::Switch) {
             return Err(Error::new(ErrorKind::DeviceNotSupported, 1));
         }
@@ -3066,7 +3107,7 @@ impl Session {
                     return Err(Error::new(ErrorKind::UnsupportedInterface, input[0].column));
                 }
                 project
-                    .set_running_ripng_mode(at, mode)
+                    .cli_set_running_ripng_mode(at, mode)
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
             }
             Op::DhcpRelay(_) | Op::DhcpHelperRemove => {
@@ -3095,7 +3136,7 @@ impl Session {
                     None
                 };
                 project
-                    .set_running_dhcp_relay(at, relay)
+                    .cli_set_running_dhcp_relay(at, relay)
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
             }
             Op::ShowDhcpRelay => {
@@ -3272,7 +3313,7 @@ impl Session {
                     return Err(Error::new(ErrorKind::InvalidHostname, arg.column));
                 }
                 project
-                    .set_running_hostname(device, Some(arg.text.into()))
+                    .cli_set_running_hostname(device, Some(arg.text.into()))
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, arg.column))?;
             }
             Op::Address | Op::ClearAddress => {
@@ -3308,7 +3349,7 @@ impl Session {
                     None
                 };
                 project
-                    .set_running_interface_ipv4(end, value)
+                    .cli_set_running_interface_ipv4(end, value)
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
             }
             Op::AddRoute | Op::RemoveRoute => {
@@ -3334,7 +3375,7 @@ impl Session {
                     table.remove(destination);
                 }
                 project
-                    .set_running_static_routes(device, table)
+                    .cli_set_running_static_routes(device, table)
                     .map_err(rejected)?;
             }
             Op::ShowRoutes => {
@@ -3436,11 +3477,11 @@ impl Session {
                 }
             }
             Op::Save => project
-                .copy_running_to_startup(device)
+                .cli_copy_running_to_startup(device)
                 .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?,
             Op::Reload => {
                 project
-                    .restore_startup(device)
+                    .cli_restore_startup(device)
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
                 self.mode = Mode::User;
                 self.nat_draft = None;
@@ -3463,7 +3504,7 @@ impl Session {
                     return Err(Error::new(ErrorKind::UnknownCommand, input[0].column));
                 };
                 project
-                    .set_running_port(Endpoint { node: device, port }, op == Op::EnablePort)
+                    .cli_set_running_port(Endpoint { node: device, port }, op == Op::EnablePort)
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
             }
             Op::ShowInterfaces => {

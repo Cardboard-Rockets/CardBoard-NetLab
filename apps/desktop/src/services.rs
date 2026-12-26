@@ -1,4 +1,5 @@
 use crate::{ConfigDraft, Endpoint, Locale, NodeId, Profile, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{Action, DhcpAddress, DhcpReport, DhcpSession, Drop, UdpBinding, dns};
 use netlab_topology::{DhcpPool, DnsConfig, DnsName, DnsRecord, HostIpv4, ipv6::DhcpDns};
 use std::{
@@ -473,7 +474,7 @@ impl Workspace {
         let previous = self.topology.clone();
         if self
             .topology
-            .set_running_dns_config(id, Some(config.clone()))
+            .cli_set_running_dns_config(id, Some(config.clone()))
             .is_err()
         {
             return false;
@@ -493,7 +494,11 @@ impl Workspace {
 
     pub(crate) fn auto_ipv4(&mut self, id: NodeId, enabled: bool) -> bool {
         let previous = self.topology.clone();
-        if self.topology.set_running_dhcp_client(id, enabled).is_err() {
+        if self
+            .topology
+            .cli_set_running_dhcp_client(id, enabled)
+            .is_err()
+        {
             return false;
         }
         self.record_if_changed(previous);
@@ -731,7 +736,7 @@ impl Dhcpv6DnsDraft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_dhcpv6_dns(end, next.clone())
+            .cli_set_running_dhcpv6_dns(end, next.clone())
             .is_err()
         {
             return false;
@@ -1256,7 +1261,11 @@ impl ServerDesktop {
 
     fn remove_pool(workspace: &mut Workspace, end: Endpoint) {
         let previous = workspace.topology.clone();
-        if workspace.topology.set_running_dhcp_pool(end, None).is_ok() {
+        if workspace
+            .topology
+            .cli_set_running_dhcp_pool(end, None)
+            .is_ok()
+        {
             workspace.record_if_changed(previous);
         }
     }
@@ -1281,7 +1290,7 @@ impl ServerDesktop {
         let previous = workspace.topology.clone();
         workspace
             .topology
-            .set_running_dhcp_pool(end, Some(pool))
+            .cli_set_running_dhcp_pool(end, Some(pool))
             .map_err(|_| InvalidPool)?;
         workspace.record_if_changed(previous);
         Ok(())

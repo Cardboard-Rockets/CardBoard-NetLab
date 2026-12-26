@@ -135,6 +135,35 @@ Open a router or switch in the editor. CLI is a single terminal window: use `?` 
 or previews a pasted config before updating the running device. Only the
 supported text fields are replaced; save to startup separately.
 
+All local device Config/Services controls and the virtual CLI share the
+typed setting-command interpreter. For ordinary router/switch settings, the
+existing IOS-style commands still work. For settings without an IOS-style
+syntax (including host addresses and server services), use the NetLab
+extension in the CLI tab on any device or PC Command Prompt:
+
+```
+netlab help
+netlab set host-ipv4 {"address":"192.168.10.10","prefix":24}
+netlab set host-gateway "192.168.10.1"
+netlab show host-ipv4
+netlab schema ftp
+netlab set ftp {"enabled":true,"allow_reader":true,"allow_writer":false,"files":[]}
+netlab save
+```
+
+On managed devices, enable or enter global configuration mode before changing
+settings. `netlab set interface-ipv4 0 {"address":"192.168.10.1","prefix":24}`
+is the same typed operation as entering a router interface and setting its
+address in IOS syntax. `netlab batch ["host-ipv4 {\"address\":\"192.168.10.10\",\"prefix\":24}","host-gateway \"192.168.10.1\""]`
+accepts an array of complete setting/value entries and rolls back the full
+batch if one value or device constraint is invalid. The GUI's equivalent
+command log appears in its local CLI, with private payloads redacted.
+`netlab show` reads current values and `netlab schema` provides safe examples
+where available; private configurations intentionally omit current content.
+The JSON extension uses NetLab's own typed schema, not Cisco IOS syntax, and
+has a 64 KiB input cap. Large file assets, module installation, physical power
+switches and topology edits continue to use their dedicated GUI/runtime controls.
+
 On a PC, IP Configuration changes the same IPv4 settings as the inspector.
 Command Prompt uses four actual virtual ICMP probes by default, reports received bytes, measured simulated RTT, IPv4 TTL and loss, and shows the learned neighbor with `arp -a`. Traceroute probes successive TTLs and reports only returned hops. Duplicate IP addresses on disconnected LANs/VLANs do not conflict globally. When an IPv4 mask is omitted, the classful /8, /16 or /24 is suggested; explicit prefixes and masks are preserved.
 

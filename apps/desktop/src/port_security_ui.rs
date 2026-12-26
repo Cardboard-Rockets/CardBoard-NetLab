@@ -1,5 +1,6 @@
 use super::{Locale, Text, Workspace};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::EchoSession;
 use netlab_topology::{
     Endpoint, Medium, NodeId,
@@ -41,7 +42,7 @@ impl Draft {
         let previous = ws.topology.clone();
         if ws
             .topology
-            .set_running_port_security(node, self.next.clone())
+            .cli_set_running_port_security(node, self.next.clone())
             .is_err()
         {
             return false;

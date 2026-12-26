@@ -1,5 +1,6 @@
 use super::{Locale, Text, Workspace, format_ipv4, link_state_label, parse_ipv4};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Endpoint, Medium, NodeId, Profile, Project,
     subinterface::{Config, Id, Interface, MAX_SUBINTERFACES},
@@ -59,7 +60,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_subinterfaces(node, self.candidate.clone())
+            .cli_set_running_subinterfaces(node, self.candidate.clone())
             .is_err()
         {
             return false;
@@ -103,7 +104,7 @@ impl Draft {
         next.set(row).map_err(|_| Text::SubifConflict)?;
         let mut proposed = workspace.topology.clone();
         proposed
-            .set_running_subinterfaces(node, next.clone())
+            .cli_set_running_subinterfaces(node, next.clone())
             .map_err(|_| Text::SubifConflict)?;
         Ok(next)
     }

@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, NodeId, Project, Tick, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     ipv6::{DirectError, RipngSession},
     ripng,
@@ -192,7 +193,11 @@ fn mode_label(locale: Locale, mode: Option<Mode>) -> &'static str {
 
 fn apply_mode(workspace: &mut Workspace, at: Endpoint, mode: Option<Mode>) -> bool {
     let before = workspace.topology.clone();
-    if workspace.topology.set_running_ripng_mode(at, mode).is_err() {
+    if workspace
+        .topology
+        .cli_set_running_ripng_mode(at, mode)
+        .is_err()
+    {
         return false;
     }
     workspace.record_if_changed(before);

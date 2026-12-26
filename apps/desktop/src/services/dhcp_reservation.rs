@@ -1,4 +1,5 @@
 use super::{Endpoint, Locale, NodeId, Profile, Workspace, egui, label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::virtual_mac_address;
 use netlab_topology::{DhcpPool, DhcpPoolError, DhcpReservation};
 use std::net::Ipv4Addr;
@@ -127,7 +128,7 @@ fn apply(
     let previous = workspace.topology.clone();
     workspace
         .topology
-        .set_running_dhcp_pool(endpoint, Some(pool))
+        .cli_set_running_dhcp_pool(endpoint, Some(pool))
         .map_err(|_| Problem::PoolUnavailable)?;
     workspace.record_if_changed(previous);
     Ok(())

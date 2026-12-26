@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::syslog::Config;
 
 use super::label;
@@ -45,7 +46,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_syslog_config(self.node, proposal)
+            .cli_set_running_syslog_config(self.node, proposal)
             .is_err()
         {
             return false;

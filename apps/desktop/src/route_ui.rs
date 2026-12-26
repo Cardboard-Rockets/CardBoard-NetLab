@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::routing::{Network, Static, resolve_next_hop};
 
 #[derive(Default)]
@@ -189,7 +190,7 @@ impl Draft {
             let previous = workspace.topology.clone();
             if workspace
                 .topology
-                .set_running_static_routes(node, table)
+                .cli_set_running_static_routes(node, table)
                 .is_ok()
             {
                 workspace.record_if_changed(previous);

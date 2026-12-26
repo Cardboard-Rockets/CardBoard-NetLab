@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, NodeId, Project, Tick, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     hsrp::{Role, Session},
     ipv6::DirectError,
@@ -263,7 +264,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_hsrp_interface(at, value)
+            .cli_set_running_hsrp_interface(at, value)
             .is_err()
         {
             return false;

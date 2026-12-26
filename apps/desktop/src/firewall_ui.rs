@@ -1,5 +1,6 @@
 //! Explicitly applied draft for a virtual router's IPv4 transit zones.
 use crate::{Locale, NodeId, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Endpoint, Medium, Project,
     firewall::{self, Action, Config, Member, Protocol, Rule, Zone},
@@ -151,7 +152,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         workspace
             .topology
-            .set_running_firewall(node, candidate)
+            .cli_set_running_firewall(node, candidate)
             .map_err(|_| Problem::Interface)?;
         workspace.record_if_changed(previous);
         self.load(workspace, node);

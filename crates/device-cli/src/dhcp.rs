@@ -3,6 +3,7 @@ use super::{
     Error, ErrorKind, Mode, Op, Reply, Session, Token, dotted_mask, parse_ipv4, parse_mask,
     port_security,
 };
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     DhcpPool, DhcpReservation, HostIpv4, NodeId, Project, RouterDhcp, RouterSubnet,
 };
@@ -202,7 +203,7 @@ impl Session {
                     }
                 }
                 project
-                    .set_running_router_dhcp(device, model)
+                    .cli_set_running_router_dhcp(device, model)
                     .map_err(|_| error(ErrorKind::ConfigurationRejected))?;
             }
             _ => unreachable!(),
@@ -257,7 +258,7 @@ impl Session {
             .set_reservations(&draft.name, &draft.reservations)
             .map_err(|_| error(ErrorKind::InvalidDhcpReservation))?;
         project
-            .set_running_router_dhcp(device, model)
+            .cli_set_running_router_dhcp(device, model)
             .map_err(|_| error(ErrorKind::ConfigurationRejected))?;
         self.dhcp = None;
         Ok(())

@@ -3,6 +3,7 @@ mod controller;
 mod dhcp;
 
 use crate::{Endpoint, Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{HostIpv4, LinkState, Profile};
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
@@ -130,9 +131,9 @@ impl InterfaceDraft {
         let value = self.parse()?;
         let before = ws.topology.clone();
         let mut next = before.clone();
-        next.set_running_interface_ipv4(at, value)
+        next.cli_set_running_interface_ipv4(at, value)
             .map_err(|_| ApplyError::Rejected)?;
-        next.set_running_port(at, self.enabled)
+        next.cli_set_running_port(at, self.enabled)
             .map_err(|_| ApplyError::Rejected)?;
         ws.topology = next;
         ws.record_if_changed(before);
@@ -209,7 +210,7 @@ impl Editor {
                         .clicked()
                     {
                         let before = ws.topology.clone();
-                        if ws.topology.copy_running_to_startup(node).is_ok() {
+                        if ws.topology.cli_copy_running_to_startup(node).is_ok() {
                             ws.record_if_changed(before);
                             self.saved = Some(ws.revision);
                         }
@@ -338,7 +339,7 @@ impl Editor {
                     let text = self.hostname.input.trim();
                     self.hostname.invalid = ws
                         .topology
-                        .set_running_hostname(node, (!text.is_empty()).then(|| text.to_owned()))
+                        .cli_set_running_hostname(node, (!text.is_empty()).then(|| text.to_owned()))
                         .is_err();
                     if !self.hostname.invalid {
                         ws.record_if_changed(previous);

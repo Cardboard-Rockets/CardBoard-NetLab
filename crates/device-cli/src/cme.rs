@@ -1,5 +1,6 @@
 //! A bounded subset of classroom IOS CME commands; no host telephony.
 use super::{Error, ErrorKind, Mode, Reply, Session, Token};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     NodeId, Project,
     voip::{Cme, Config, ControllerAddress, DialPeer, Extension, MAX_CME_ENTRIES},
@@ -95,7 +96,9 @@ impl Session {
             return Ok(());
         }
         if operation == Remove {
-            project.set_running_voip(node, None).map_err(|_| reject())?;
+            project
+                .cli_set_running_voip(node, None)
+                .map_err(|_| reject())?;
             return Ok(());
         }
         let mut mode = self.mode;
@@ -176,7 +179,7 @@ impl Session {
             Show | Remove => unreachable!(),
         }
         project
-            .set_running_voip(node, Some(Config::Cme { settings: cfg }))
+            .cli_set_running_voip(node, Some(Config::Cme { settings: cfg }))
             .map_err(|_| reject())?;
         self.mode = mode;
         Ok(())

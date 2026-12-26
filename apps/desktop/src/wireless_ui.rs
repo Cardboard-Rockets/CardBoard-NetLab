@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     Protocol,
     wireless::{EchoError, EchoReport, ExampleProof, JoinError, Medium},
@@ -76,7 +77,7 @@ impl Draft {
         };
         let before = ws.topology.clone();
         ws.topology
-            .set_running_wireless(node, desired)
+            .cli_set_running_wireless(node, desired)
             .map_err(|_| ConfigError::Device)?;
         ws.record_if_changed(before);
         Ok(())
@@ -470,7 +471,7 @@ impl Editor {
                 let before = ws.topology.clone();
                 self.configuration_error = ws
                     .topology
-                    .copy_running_to_startup(node)
+                    .cli_copy_running_to_startup(node)
                     .err()
                     .map(|_| ConfigError::Device);
                 ws.record_if_changed(before);

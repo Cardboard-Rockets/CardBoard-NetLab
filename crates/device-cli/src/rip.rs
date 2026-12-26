@@ -64,7 +64,7 @@ impl Session {
         if op == Op::RipEnter {
             if old.is_none() {
                 project
-                    .set_running_rip_config(device, Some(Config::default()))
+                    .cli_set_running_rip_config(device, Some(Config::default()))
                     .map_err(|_| rejected)?;
             }
             self.mode = Mode::Rip;
@@ -72,7 +72,7 @@ impl Session {
         }
         if op == Op::RipRemove {
             return project
-                .set_running_rip_config(device, None)
+                .cli_set_running_rip_config(device, None)
                 .map_err(|_| rejected);
         }
         let old = old.ok_or(rejected)?;
@@ -113,7 +113,7 @@ impl Session {
         }
         let config = Config::with_version(version, networks, passive).ok_or(rejected)?;
         project
-            .set_running_rip_config(device, Some(config))
+            .cli_set_running_rip_config(device, Some(config))
             .map_err(|_| rejected)
     }
 }

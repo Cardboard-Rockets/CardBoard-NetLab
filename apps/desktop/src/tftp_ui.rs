@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Error as TopologyError,
     tftp::{Config, FileError, FileName, MAX_FILE_BYTES, MAX_FILES, MAX_NAME_BYTES},
@@ -68,7 +69,7 @@ fn update(
     let before = workspace.topology.clone();
     workspace
         .topology
-        .set_running_tftp_config(id, Some(next))
+        .cli_set_running_tftp_config(id, Some(next))
         .map_err(|why| match why {
             TopologyError::TftpProjectStorageFull => Problem::Quota,
             _ => Problem::Server,
