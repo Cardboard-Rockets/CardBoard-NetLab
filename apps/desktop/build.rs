@@ -49,13 +49,36 @@ fn icon_resource(ico: &[u8]) -> Vec<u8> {
 }
 fn main() {
     println!("cargo:rerun-if-changed=assets/netlab.ico");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
-    {
+    println!("cargo:rerun-if-env-changed=NETLAB_WINDRES");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let path = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output")).join("netlab.res");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output"));
+    let path = out.join("netlab.res");
     fs::write(&path, icon_resource(include_bytes!("assets/netlab.ico")))
         .expect("write local Windows icon resource");
-    println!("cargo:rustc-link-arg-bin=netlab-desktop={}", path.display());
+    let link_input = match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => path,
+        Ok("gnu") => {
+            // GNU PE linkers accept a COFF resource object, not MSVC's .res
+            // input. Use the same toolchain's windres, no external artwork.
+            let output = out.join("netlab-icon.o");
+            let windres = env::var_os("NETLAB_WINDRES")
+                .unwrap_or_else(|| "x86_64-w64-mingw32-windres".into());
+            let status = std::process::Command::new(windres)
+                .args(["-J", "res", "-O", "coff", "-i"])
+                .arg(&path)
+                .arg("-o")
+                .arg(&output)
+                .status()
+                .expect("execute MinGW-w64 windres");
+            assert!(status.success(), "convert Windows icon to COFF");
+            output
+        }
+        other => panic!("unsupported Windows target environment: {other:?}"),
+    };
+    println!(
+        "cargo:rustc-link-arg-bin=netlab-desktop={}",
+        link_input.display()
+    );
 }
