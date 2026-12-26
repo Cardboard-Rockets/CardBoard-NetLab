@@ -142,6 +142,8 @@ To manage a router or switch from a PC, join their Console ports and open Deskto
 
 A dedicated Wi-Fi access point is available in the catalog. Configure its virtual SSID and protection, connect its FastEthernet uplink to a LAN, then associate a PC in Desktop → Wireless using matching lab credentials. The AP acts as a Layer-2 bridge, so DHCP, DNS and packet routing follow the wired LAN, not a separate fake network. Radio authentication is an educational association model, not an RF or WPA encryption implementation.
 
+The Laptop and Smartphone catalog models have built-in virtual Wi-Fi and automatic IPv4 enabled on placement. In Desktop → Wi-Fi (also available in Config), choose a discovered virtual SSID and enter its lab password; authenticated clients use the AP's actual packet-engine bridge and obtain IPv4/DNS from the wired LAN's DHCP server. The laptop has an optional GigabitEthernet connector; plugging in Ethernet disconnects its Wi-Fi association. The smartphone has no Ethernet jack. Their schematic/credentials persist in CNL, not live associations or DHCP leases. Autonomous PKT export rejects both models until native compatibility has been verified; it never silently remaps them to a wired PC.
+
 To use the same interpreter without the editor, pass commands over stdin:
 
 ```sh

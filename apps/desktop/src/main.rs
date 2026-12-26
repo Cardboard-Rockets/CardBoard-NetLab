@@ -1610,6 +1610,51 @@ impl Workspace {
         true
     }
 
+    fn has_bridged_radio(&self) -> bool {
+        self.topology.nodes().any(|(id, _)| {
+            self.topology.wireless_client_available(id)
+                && self
+                    .wireless
+                    .access_point(&self.topology, id)
+                    .and_then(|ap| self.topology.node(ap))
+                    .is_some_and(|ap| ap.model == Some(EquipmentModel::WirelessAccessPoint))
+        })
+    }
+
+    fn start_pdu_ipv4(
+        &self,
+        source: NodeId,
+        destination: std::net::Ipv4Addr,
+    ) -> Result<netlab_packet_core::EchoSession, netlab_packet_core::Error> {
+        // For associated Wi-Fi, include the disposable bridged radio segment
+        // even when static IPv4 means there is no DHCP runtime at all.
+        if self.has_bridged_radio() {
+            return netlab_packet_core::start_project_echo(
+                &self.service_project(),
+                source,
+                destination,
+            );
+        }
+        let dhcp = self
+            .dhcp
+            .as_ref()
+            .filter(|(revision, _)| *revision == self.revision)
+            .map(|(_, runtime)| runtime);
+        if let Some(runtime) = &self.rip {
+            runtime.start_echo(source, destination, dhcp)
+        } else if let Some(runtime) = dhcp {
+            runtime.start_echo(
+                Endpoint {
+                    node: source,
+                    port: 0,
+                },
+                destination,
+            )
+        } else {
+            netlab_packet_core::start_project_echo(&self.topology, source, destination)
+        }
+    }
+
     fn record(&mut self, previous: Project) {
         self.record_history(previous);
     }
@@ -2475,6 +2520,7 @@ struct Desktop {
     pdu_session: Option<netlab_packet_core::EchoSession>,
     pdu_completed: Option<netlab_packet_core::EchoSession>,
     pdu_revision: u64,
+    pdu_wireless_revision: u64,
     pdu_playback: Option<pdu_playback::Run>,
     pdu_speed: pdu_playback::Speed,
     serial_result: Option<SerialResult>,
@@ -2572,6 +2618,7 @@ impl Desktop {
             pdu_session: None,
             pdu_completed: None,
             pdu_revision: 0,
+            pdu_wireless_revision: 0,
             pdu_playback: None,
             pdu_speed: Default::default(),
             serial_result: None,
@@ -2714,6 +2761,20 @@ impl Desktop {
                                 "Добавить IP-телефон",
                             ),
                             (
+                                EquipmentModel::Laptop,
+                                "Laptop",
+                                "Ноутбук",
+                                "Add laptop with Wi-Fi",
+                                "Добавить ноутбук с Wi-Fi",
+                            ),
+                            (
+                                EquipmentModel::Smartphone,
+                                "Smartphone",
+                                "Смартфон",
+                                "Add Wi-Fi smartphone",
+                                "Добавить смартфон с Wi-Fi",
+                            ),
+                            (
                                 EquipmentModel::WirelessAccessPoint,
                                 "Wi-Fi access point",
                                 "Точка доступа Wi-Fi",
@@ -2848,8 +2909,12 @@ impl Desktop {
     }
 
     fn ping_lab(&mut self, ctx: &Context) {
-        if self.pdu_revision != self.workspace.revision {
+        if self.pdu_revision != self.workspace.revision
+            || self.pdu_wireless_revision != self.workspace.wireless.revision()
+        {
             self.pdu_revision = self.workspace.revision;
+            self.pdu_wireless_revision = self.workspace.wireless.revision();
+            self.lab_report = None;
             if self.pdu_session.take().is_some() {
                 self.pdu_event = None;
                 self.pdu_playback = None;
@@ -2887,18 +2952,10 @@ impl Desktop {
                 match self.ping_mode {
                     PingMode::Simple => {
                         let topology = &self.workspace.topology;
-                        let dhcp = self
-                            .workspace
-                            .dhcp
-                            .as_ref()
-                            .filter(|(revision, _)| *revision == self.workspace.revision)
-                            .map(|(_, runtime)| runtime);
                         let address = |id| {
-                            let host = netlab_topology::Endpoint { node: id, port: 0 };
-                            dhcp.and_then(|runtime| {
-                                runtime.address(host).map(|lease| lease.lease.address)
-                            })
-                            .or_else(|| topology.host_ipv4(id, false).map(|addr| addr.address()))
+                            self.workspace
+                                .service_host_ipv4(id)
+                                .map(|addr| addr.address())
                         };
                         let devices: Vec<_> = topology
                             .nodes()
@@ -2962,19 +3019,7 @@ impl Desktop {
                             {
                                 self.pdu_event = None;
                                 self.pdu_playback = None;
-                                let started = if let Some(runtime) = &self.workspace.rip {
-                                    runtime.start_echo(source, ip, dhcp)
-                                } else if let Some(runtime) = dhcp {
-                                    runtime.start_echo(
-                                        Endpoint {
-                                            node: source,
-                                            port: 0,
-                                        },
-                                        ip,
-                                    )
-                                } else {
-                                    netlab_packet_core::start_project_echo(topology, source, ip)
-                                };
+                                let started = self.workspace.start_pdu_ipv4(source, ip);
                                 archive_completed_pdu(
                                     &mut self.pdu_session,
                                     &mut self.pdu_completed,
@@ -3097,12 +3142,11 @@ impl Desktop {
                         }
                     }
                     PingMode::Address => {
-                        if let Some((source, ip)) = self.workspace.selected.and_then(|id| {
-                            self.workspace
-                                .topology
-                                .host_ipv4(id, false)
-                                .map(|ip| (id, ip))
-                        }) {
+                        if let Some((source, ip)) = self
+                            .workspace
+                            .selected
+                            .and_then(|id| self.workspace.service_host_ipv4(id).map(|ip| (id, ip)))
+                        {
                             if let Some(node) = self.workspace.topology.node(source) {
                                 ui.label(format!("{} · {}", node.name, ip.address()));
                             }
@@ -3126,7 +3170,7 @@ impl Desktop {
                                 self.lab_report = match (target, size) {
                                     (Ok(target), Ok(size)) => {
                                         Some(netlab_packet_core::project_echo_with_size(
-                                            &self.workspace.topology,
+                                            &self.workspace.service_project(),
                                             source,
                                             target,
                                             usize::from(size),
@@ -5706,7 +5750,8 @@ impl eframe::App for Desktop {
             .retain(|id, _| workspace.topology.node(*id).is_some());
         let device_pages = &mut self.device_pages;
         let focus = self.focus_device_window.take();
-        let pdu_valid = self.pdu_revision == workspace.revision;
+        let pdu_valid = self.pdu_revision == workspace.revision
+            && self.pdu_wireless_revision == workspace.wireless.revision();
         let mut probe = self.pdu_session.as_mut().filter(|_| pdu_valid);
         let mut completed_probe = self.pdu_completed.as_mut().filter(|_| pdu_valid);
         self.device_windows.retain(|&id| {
@@ -5718,6 +5763,7 @@ impl eframe::App for Desktop {
             let is_phone = node.model == Some(EquipmentModel::IpPhone);
             let is_ap = node.model == Some(EquipmentModel::WirelessAccessPoint);
             let is_pc = node.profile == Profile::Computer && !is_phone;
+            let is_mobile = node.model.is_some_and(EquipmentModel::is_mobile_client);
             let is_router = node.profile == Profile::Router;
             let is_server = node.profile == Profile::Server;
             let is_switch = node.profile == Profile::Switch;
@@ -5862,6 +5908,13 @@ impl eframe::App for Desktop {
                         if is_pc {
                             let computer = computers.entry(id).or_default();
                             if mode == 2 {
+                                if is_mobile {
+                                    wireless_editors
+                                        .entry(id)
+                                        .or_default()
+                                        .show(ui, workspace, id, locale);
+                                    ui.separator();
+                                }
                                 computer.show_ip_tab(ui, workspace, id, locale);
                             } else {
                                 computer.show(

@@ -428,7 +428,22 @@ impl Project {
         } else {
             None
         };
+        let mobile =
+            matches!(&command, Command::AddModel { model, .. } if model.is_mobile_client());
         let result = self.topology.apply(command)?;
+        if mobile && let Applied::NodeAdded(id) = result {
+            // Wi-Fi hardware is ready from placement. Association is still
+            // explicit, and the saved project has no synthetic cable.
+            let initial = self.configs.entry(id).or_default();
+            initial.running.wireless = Some(wireless::Config {
+                role: wireless::Role::Client,
+                network: wireless::NetworkName::new("NetLab").expect("valid default SSID"),
+                lesson: wireless::Lesson::Open,
+                passphrase: None,
+                ipv4: None,
+            });
+            initial.running.dhcp_client = true;
+        }
         if let Some(id) = deleted {
             self.configs.remove(&id);
         }
@@ -482,6 +497,9 @@ impl Project {
             config.device_files = vfs::Store::default();
             self.configs.insert(id, config);
             self.prune(id);
+        } else {
+            // A disabled, unconfigured mobile clone must remain disabled.
+            self.configs.remove(&id);
         }
         Ok(id)
     }
@@ -1440,6 +1458,34 @@ impl Project {
         self.configs
             .values()
             .any(|config| config.running.voip.is_some() || config.startup.voip.is_some())
+    }
+
+    /// A client may use its virtual radio when it has no wired Ethernet
+    /// attachment. Smartphones have no physical Ethernet connector.
+    pub fn wireless_client_available(&self, node: NodeId) -> bool {
+        self.permits_wireless(node, wireless::Role::Client)
+            && (self
+                .node(node)
+                .is_some_and(|n| n.model == Some(crate::EquipmentModel::Smartphone))
+                || self.is_port_free(Endpoint { node, port: 0 }))
+    }
+
+    /// Prepare a disposable packet-engine snapshot. Radio-only smartphones
+    /// have no Ethernet jack; the shared Ethernet packet engine needs a
+    /// synthetic adapter, so only a cloned snapshot gets the generic host
+    /// manifest. Callers must never persist this projection.
+    pub fn wireless_packet_host(&mut self, node: NodeId) -> Result<(), Error> {
+        if !self.wireless_client_available(node) {
+            return Err(Error::InvalidWirelessRole);
+        }
+        if let Some(device) = self.topology.nodes.get_mut(&node)
+            && device.model == Some(crate::EquipmentModel::Smartphone)
+        {
+            device.model = None;
+        }
+        // Ethernet administrative state does not disable the independent radio.
+        self.set_running_port(Endpoint { node, port: 0 }, true)?;
+        Ok(())
     }
 
     fn permits_wireless(&self, node: NodeId, role: wireless::Role) -> bool {
