@@ -643,6 +643,8 @@ mod tests {
             flow.pin(SystemRoute {
                 interface: "test".into(),
                 gateway: None,
+                #[cfg(windows)]
+                source: Some("10.5.0.2".parse().unwrap()),
             })?;
             let reply = |mime: &str, body: &[u8]| {
                 let mut bytes = format!(

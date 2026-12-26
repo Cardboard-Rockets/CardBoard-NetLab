@@ -123,7 +123,7 @@ sh scripts/package-dev-macos.sh
 open 'target/local-ui/CardBoard NetLab.app'
 ```
 
-The development app uses Metal and works offline once dependencies are downloaded. Select a device from the catalog and click the workspace to place it; hold Shift during placement or enable Repeat to place another of the same type. Esc cancels the tool. Select existing devices to inspect, or double-click to open movable, resizable device panels within the main application. Several panels may stay open at once; the toolbar’s Device panels menu brings any opened device to the front or closes one/all panels without changing the saved topology. Device panels share the root renderer rather than creating native child windows, so the desktop window manager cannot hide a new PC window behind the main app. The separate read-only topology presentation is unchanged. Automatic cable chooses both compatible free data interfaces itself; explicit cable types always display both port pickers. Shift or Repeat keeps the cable tool selected after a completed connection. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
+The macOS development app uses Metal; the Windows build uses Direct3D 12 or Vulkan. Both work offline once dependencies are downloaded. Select a device from the catalog and click the workspace to place it; hold Shift during placement or enable Repeat to place another of the same type. Esc cancels the tool. Select existing devices to inspect, or double-click to open movable, resizable device panels within the main application. Several panels may stay open at once; the toolbar’s Device panels menu brings any opened device to the front or closes one/all panels without changing the saved topology. Device panels share the root renderer rather than creating native child windows, so the desktop window manager cannot hide a new PC window behind the main app. The separate read-only topology presentation is unchanged. Automatic cable chooses both compatible free data interfaces itself; explicit cable types always display both port pickers. Shift or Repeat keeps the cable tool selected after a completed connection. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
 
 ## Supplied classroom exercises
 
@@ -171,7 +171,7 @@ To manage a router or switch from a PC, join their Console ports and open Deskto
 
 A dedicated Wi-Fi access point is available in the catalog. Configure its virtual SSID and protection, connect its FastEthernet uplink to a LAN, then associate a PC in Desktop → Wireless using matching lab credentials. The AP acts as a Layer-2 bridge, so DHCP, DNS and packet routing follow the wired LAN, not a separate fake network. Radio authentication is an educational association model, not an RF or WPA encryption implementation.
 
-The Laptop and Smartphone catalog models have built-in virtual Wi-Fi and automatic IPv4 enabled on placement. In Desktop → Wi-Fi (also available in Config), choose a discovered virtual SSID and enter its lab password; authenticated clients use the AP's actual packet-engine bridge and obtain IPv4/DNS from the wired LAN's DHCP server. The laptop has an optional GigabitEthernet connector; plugging in Ethernet disconnects its Wi-Fi association. The smartphone has no Ethernet jack. Their schematic/credentials persist in CNL, not live associations or protocol timers; DHCP lease hints can be validated against a fresh server exchange after reopening. Autonomous PKT export rejects both models until native compatibility has been verified; it never silently remaps them to a wired PC.
+The Laptop and Smartphone catalog models have built-in virtual Wi-Fi and automatic IPv4 enabled on placement. In Desktop → Wi-Fi (also available in Config), choose a discovered virtual SSID and enter its lab password; authenticated clients use the AP's actual packet-engine bridge and obtain IPv4/DNS from the wired LAN's DHCP server. The laptop has an optional GigabitEthernet connector; plugging in Ethernet disconnects its Wi-Fi association. The smartphone has no Ethernet jack. Their schematic and lab credentials persist in CNL; live associations do not. Rejoin Wi-Fi before acquiring a lease. Autonomous PKT export rejects both models until native compatibility has been verified; it never silently remaps them to a wired PC.
 
 To use the same interpreter without the editor, pass commands over stdin:
 
@@ -182,7 +182,7 @@ printf '%s\n' enable 'configure terminal' 'hostname Edge-A' end 'show running-co
 
 `netlab config-preview router < config.txt` shows the current and proposed
 settings of an ephemeral virtual router without writing to disk. Both commands
-also accept `switch`. Neither command reaches the Mac terminal or the network.
+also accept `switch`. Neither command reaches the host terminal or the network.
 
 ## Offline DHCP lab
 
@@ -199,7 +199,7 @@ powered-off virtual server and exits unsuccessfully. No host interfaces are chan
 In the desktop app, connect a Server and at least one PC, directly or
 through a switch. Open the Server, set its IPv4/prefix, then configure a
 DHCP pool on the same subnet. In each PC's IP Configuration select
-Automatic (DHCP), then request an IPv4 address. Independent DHCP scopes deliver leases to their own LANs or relay paths. Visual edits do not clear active leases; network changes reconcile affected scopes. Saved projects retain configuration and bounded, checksum-verified DHCP lease hints; live leases, timers and packet queues are not serialized. Valid hints are revalidated when the simulation resumes.
+Automatic (DHCP), then request an IPv4 address. Independent DHCP scopes deliver leases to their own LANs or relay paths. Visual edits do not clear active leases; network changes reconcile affected scopes. Saved projects retain DHCP address preferences and reacquire them through real DHCP on reopen; stale or unreachable preferences are rejected. Live lease timers are not saved.
 
 On a Router, use the device console: configure the wired interface and
 enter `ip dhcp excluded-address` and `ip dhcp pool <name>`. Define its exact
@@ -218,8 +218,8 @@ In the Server's DNS tab enable the service and save an A record (for
 example, `lab.example` → `192.168.10.2`). After requesting the DHCP
 address, enter `nslookup lab.example` in the PC Command Prompt. An unknown
 name yields NXDOMAIN; disabling DNS yields timeout after requesting a
-fresh DHCP lease. Settings and optional lease hints save with the CNL project; live lease state does not.
-DNS lookups never use the Mac's DNS or the internet.
+fresh DHCP lease. Settings and validated DHCP address preferences save with the CNL project; live lease timers do not.
+Virtual DNS lookups never use the host's DNS or the internet.
 
 To serve a virtual page, open the server's **HTTP** tab, enable the service,
 and save `/index.html`. After the PC has a lease, open its **Web Browser**

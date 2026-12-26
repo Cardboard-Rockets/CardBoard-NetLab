@@ -719,6 +719,44 @@ mod tests {
     }
 
     #[test]
+    fn atomic_lease_hint_save_keeps_existing_project_on_failure() {
+        use netlab_topology::lease_hints::{Ipv4Hint, LeaseHints};
+        let project = Project::from_topology(fixture());
+        let [client, service] = project.links().next().unwrap().1.ends;
+        let hint = Ipv4Hint {
+            client,
+            service,
+            relay: None,
+            address: "192.0.2.10".parse().unwrap(),
+        };
+        let hints = LeaseHints {
+            ipv4: vec![hint],
+            ipv6: vec![],
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lease-hints.cnl");
+        save_with_lease_hints(&path, &project, &hints).unwrap();
+        let opened = open(&path).unwrap();
+        assert_eq!(opened.project, project);
+        assert_eq!(opened.lease_hints, Some(hints.clone()));
+        let original = std::fs::read(&path).unwrap();
+        let duplicate = LeaseHints {
+            ipv4: vec![hint, hint],
+            ipv6: vec![],
+        };
+        assert!(save_with_lease_hints(&path, &project, &duplicate).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        #[cfg(windows)]
+        for unsafe_path in [
+            r"\\server\share\lease-hints.cnl",
+            r"C:\NUL.cnl",
+            r"C:\lease-hints.cnl:stream",
+        ] {
+            assert!(save_with_lease_hints(Path::new(unsafe_path), &project, &hints).is_err());
+        }
+    }
+
+    #[test]
     fn router_tagged_interfaces_round_trip_without_changing_legacy_or_startup() {
         use netlab_topology::{
             HostIpv4,

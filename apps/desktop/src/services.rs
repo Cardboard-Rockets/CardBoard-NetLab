@@ -1753,8 +1753,8 @@ mod tests {
                 assert!(ws.auto_ipv4(node, true));
             }
         }
-        for lane in 0..2 {
-            for (slot, node) in clients[lane].into_iter().enumerate() {
+        for lane_clients in clients {
+            for (slot, node) in lane_clients.into_iter().enumerate() {
                 assert_eq!(
                     ws.acquire_ipv4(node)
                         .unwrap()
@@ -1799,11 +1799,11 @@ mod tests {
             assert!(reopened.topology.host_ipv4(node, false).is_none());
         }
         let mut pc = ComputerDesktop::default();
-        for lane in 0..2 {
+        for lane_clients in clients {
             assert!(
                 pc.command(
                     &mut reopened,
-                    clients[lane][1],
+                    lane_clients[1],
                     &format!("ping {}", ip(2)),
                     Locale::En
                 )[0]
