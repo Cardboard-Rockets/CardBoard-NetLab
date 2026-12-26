@@ -4964,10 +4964,10 @@ impl Desktop {
                 .collect();
             for (node, position) in positions {
                 let _ = self
-                            .workspace
-                            .topology
+                    .workspace
+                    .topology
                     .apply(Change::Move { node, position });
-                    }
+            }
             for (link, cable) in previous.links() {
                 if cable.ends.iter().all(|end| selected.contains(&end.node))
                     && let Some(bend) = previous.cable_bend(link)
@@ -4975,7 +4975,7 @@ impl Desktop {
                     let _ = self.workspace.topology.apply(Change::SetCableBend {
                         link,
                         bend: Some(canvas_ui::translated(bend, delta)),
-                });
+                    });
                 }
             }
             self.workspace.record_if_changed(previous);
