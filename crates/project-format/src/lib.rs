@@ -1,5 +1,7 @@
 //! Strict native CNL drafts. Projects are parsed as data; archives are never extracted.
 pub use netlab_topology::Project;
+pub mod native_pkt;
+pub mod packet_tracer;
 use netlab_topology::{Topology, TopologySnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +29,7 @@ const DNS_AAAA: &str = "dns-aaaa";
 const DNS_CNAME: &str = "dns-cname";
 const DNS_EXTRA: &str = "dns-extra-records";
 const HTTP_SETTINGS: &str = "http-settings";
+const HTTP_ASSETS: &str = "http-binary-assets";
 const FTP_SETTINGS: &str = "ftp-settings";
 const DEVICE_FILES: &str = "device-files";
 const TFTP_SETTINGS: &str = "tftp-settings";
@@ -35,6 +38,7 @@ const VIRTUAL_VOICE: &str = "virtual-voice-policy";
 const IP_PHONE_MODEL: &str = "ip-phone-model";
 const PHONE_POE: &str = "virtual-phone-poe";
 const VIRTUAL_CONSOLE: &str = "virtual-console-policy";
+const DEVICE_MANAGEMENT: &str = "device-management-policy";
 const VIRTUAL_WIRELESS: &str = "virtual-wireless-policy";
 const VIRTUAL_WIRELESS_IPV4: &str = "virtual-wireless-ipv4";
 const SNMP_SETTINGS: &str = "snmp-settings";
@@ -81,9 +85,9 @@ const IPV4_FIREWALL: &str = "ipv4-zone-firewall";
 const DHCP_SNOOPING: &str = "virtual-dhcp-snooping";
 const IPV4_NAT: &str = "ipv4-nat";
 const IPV4_INSPECTION: &str = "ipv4-inspection";
-const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
+const MAX_ARCHIVE: u64 = 80 * 1024 * 1024;
 const MAX_META: u64 = 4096;
-const MAX_CONFIG: u64 = 2 * 1024 * 1024;
+const MAX_CONFIG: u64 = 72 * 1024 * 1024;
 const MAX_TOPOLOGY: u64 = 4 * 1024 * 1024;
 const MANIFEST: &str = "manifest.json";
 const TOPOLOGY: &str = "topology.json";
@@ -156,6 +160,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_dns_extra_records(), DNS_EXTRA),
         (project.has_router_dhcp_settings(), ROUTER_DHCP),
         (project.has_http_settings(), HTTP_SETTINGS),
+        (project.has_http_assets(), HTTP_ASSETS),
         (project.has_tftp_settings(), TFTP_SETTINGS),
         (project.has_device_files(), DEVICE_FILES),
         (project.has_ftp_settings(), FTP_SETTINGS),
@@ -163,6 +168,7 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_snmp_settings(), SNMP_SETTINGS),
         (project.has_aaa_settings(), AAA_SETTINGS),
         (project.has_remote_console(), VIRTUAL_CONSOLE),
+        (project.has_management(), DEVICE_MANAGEMENT),
         (project.has_voip(), VIRTUAL_VOICE),
         (project.has_wireless(), VIRTUAL_WIRELESS),
         (project.has_wireless_ipv4(), VIRTUAL_WIRELESS_IPV4),
@@ -393,6 +399,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | DNS_EXTRA
                     | ROUTER_DHCP
                     | HTTP_SETTINGS
+                    | HTTP_ASSETS
                     | TFTP_SETTINGS
                     | DEVICE_FILES
                     | FTP_SETTINGS
@@ -401,6 +408,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | AAA_SETTINGS
                     | VIRTUAL_VOICE
                     | VIRTUAL_CONSOLE
+                    | DEVICE_MANAGEMENT
                     | VIRTUAL_WIRELESS
                     | VIRTUAL_WIRELESS_IPV4
                     | SYSLOG_SETTINGS
@@ -2633,7 +2641,58 @@ mod tests {
     }
 
     #[test]
-    fn switch_interfaces_persist_without_vlan_members_and_reject_other_models() {
+    fn management_policy_round_trips_without_cleartext_credentials() {
+        use netlab_topology::{
+            Applied, Command, Position,
+            management::{Config, Login, Secret, Transport, User},
+        };
+        let mut project = Project::default();
+        let Applied::NodeAdded(id) = project
+            .apply(Command::Add {
+                profile: Profile::Router,
+                name: "Managed router".into(),
+                position: Position { x: 0, y: 0 },
+            })
+            .unwrap()
+        else {
+            panic!("expected router")
+        };
+        let mut cfg = Config {
+            transport: Transport::Both,
+            domain: Some("example.lab".into()),
+            ssh_keys: true,
+            ..Default::default()
+        };
+        cfg.vty.login = Login::Local;
+        cfg.users.insert(
+            "lab-admin".into(),
+            User {
+                privilege: 15,
+                password: Secret::from_password("test-only-passphrase").unwrap(),
+            },
+        );
+        project.set_running_management(id, cfg.clone()).unwrap();
+        project.copy_running_to_startup(id).unwrap();
+        assert!(
+            required_features(&project)
+                .iter()
+                .any(|key| key == DEVICE_MANAGEMENT)
+        );
+        let serialized = serde_json::to_string(&project.configuration_snapshot()).unwrap();
+        assert!(!serialized.contains("test-only-passphrase"));
+        let archive = write_to(Cursor::new(Vec::new()), &project).unwrap();
+        let restored = read_from(archive).unwrap().project;
+        assert_eq!(restored.management(id, false), Some(&cfg));
+        assert_eq!(restored.management(id, true), Some(&cfg));
+        assert!(
+            restored.management(id, false).unwrap().users["lab-admin"]
+                .password
+                .matches("test-only-passphrase")
+        );
+    }
+
+    #[test]
+    fn switch_interfaces_persist_on_routing_and_management_switches_only() {
         use netlab_topology::{Applied, Command, EquipmentModel, HostIpv4, Position, svi, vlan};
         let mut project = Project::default();
         let mut add = |model, name: &str| {
@@ -2658,17 +2717,18 @@ mod tests {
             enabled: true,
         };
         let cfg = svi::Config::try_from(vec![entry]).unwrap();
-        assert!(
-            project
-                .set_running_switch_interfaces(l2, cfg.clone())
-                .is_err()
-        );
+        assert!(!project.node(l2).unwrap().supports_svi());
+        assert!(project.node(l2).unwrap().supports_management_svi());
+        project
+            .set_running_switch_interfaces(l2, cfg.clone())
+            .unwrap();
+        project.copy_running_to_startup(l2).unwrap();
         assert!(
             project
                 .set_running_switch_interfaces(router, cfg.clone())
                 .is_err()
         );
-        assert!(!project.has_switch_interfaces());
+        assert!(project.has_switch_interfaces());
 
         project
             .set_running_switch_interfaces(id, cfg.clone())
@@ -2691,6 +2751,8 @@ mod tests {
             .unwrap()
             .project;
         assert_eq!(reopened, project);
+        assert_eq!(reopened.switch_interfaces(l2, false), Some(&cfg));
+        assert_eq!(reopened.switch_interfaces(l2, true), Some(&cfg));
         assert_eq!(reopened.switch_interfaces(id, false), Some(&disabled));
         assert_eq!(reopened.switch_interfaces(id, true), Some(&cfg));
         reopened.restore_startup(id).unwrap();
@@ -2700,6 +2762,11 @@ mod tests {
             .unwrap();
         assert!(reopened.has_switch_interfaces());
         reopened.copy_running_to_startup(id).unwrap();
+        assert!(reopened.has_switch_interfaces());
+        reopened
+            .set_running_switch_interfaces(l2, svi::Config::default())
+            .unwrap();
+        reopened.copy_running_to_startup(l2).unwrap();
         assert!(!reopened.has_switch_interfaces());
         assert!(
             !required_features(&reopened)
@@ -4225,7 +4292,7 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_ip_phone_uses_only_the_modeled_port_and_declares_its_capability() {
+    fn dedicated_ip_phone_preserves_both_physical_ports_and_declares_its_capability() {
         let mut p = Project::from_topology(fixture());
         assert!(required_features(&p).is_empty());
         let Applied::NodeAdded(id) = p
@@ -4246,7 +4313,8 @@ mod tests {
             reopened.node(id).unwrap().model,
             Some(netlab_topology::EquipmentModel::IpPhone)
         );
-        assert!(reopened.node(id).unwrap().port(1).is_none());
+        assert_eq!(reopened.node(id).unwrap().port(0).unwrap().name, "Switch");
+        assert_eq!(reopened.node(id).unwrap().port(1).unwrap().name, "PC");
     }
 
     #[test]
@@ -4281,6 +4349,7 @@ mod tests {
                     network: wireless::NetworkName::new("Classroom").unwrap(),
                     role: wireless::Role::Client,
                     lesson: wireless::Lesson::Open,
+                    passphrase: None,
                     ipv4: Some(wireless::Ipv4::new("198.51.100.11".parse().unwrap(), 24).unwrap()),
                 }),
             )
@@ -4422,12 +4491,14 @@ mod tests {
             role: Role::AccessPoint,
             network: network.clone(),
             lesson: Lesson::Wpa2,
+            passphrase: None,
             ipv4: None,
         };
         let client_settings = Config {
             role: Role::Client,
             network,
             lesson: Lesson::Wpa2,
+            passphrase: None,
             ipv4: None,
         };
         assert!(
@@ -4501,6 +4572,7 @@ mod tests {
             role: Role::Client,
             network: NetworkName::new("classroom").unwrap(),
             lesson: Lesson::Open,
+            passphrase: None,
             ipv4: Some(wireless),
         };
         project
@@ -5498,7 +5570,10 @@ mod tests {
         use netlab_topology::http::Config;
         for files in [
             serde_json::json!([["/../index.html", "a"]]),
-            serde_json::json!([["/index.html", "x".repeat(1201)]]),
+            serde_json::json!([[
+                "/index.html",
+                "x".repeat(netlab_topology::http::MAX_PAGE_BYTES + 1)
+            ]]),
             serde_json::json!([["/index.html", "a"], ["/index.html", "b"]]),
         ] {
             assert!(

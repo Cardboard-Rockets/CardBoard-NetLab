@@ -175,6 +175,8 @@ pub struct PortConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_console: Option<remote_console::Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    management: Option<crate::management::Config>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     voip: Option<voip::Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wireless: Option<wireless::Config>,
@@ -460,6 +462,15 @@ impl Project {
         };
         let modules = source_node.modules;
         let config = self.configs.get(&source).cloned();
+        if self.total_http_bytes()
+            + config.as_ref().map_or(0, |config| {
+                Self::http_bytes(config.running.http.as_ref())
+                    + Self::http_bytes(config.startup.http.as_ref())
+            })
+            > http::MAX_PROJECT_HTTP_BYTES
+        {
+            return Err(Error::HttpProjectStorageFull);
+        }
         let Applied::NodeAdded(id) = self.apply(command)? else {
             return Err(Error::InvalidSnapshot);
         };
@@ -734,14 +745,16 @@ impl Project {
         let a = self.copper_settings(from, false)?;
         let b = self.copper_settings(to, false)?;
         if a.fixed_mdi && b.fixed_mdi && wiring != CopperWiring::Auto {
-            let from_mdix = matches!(
-                self.node(from.node)?.profile,
-                Profile::Switch | Profile::Hub | Profile::Repeater | Profile::Bridge
-            );
-            let to_mdix = matches!(
-                self.node(to.node)?.profile,
-                Profile::Switch | Profile::Hub | Profile::Repeater | Profile::Bridge
-            );
+            let mdix = |end: Endpoint| {
+                self.node(end.node).is_some_and(|node| {
+                    matches!(
+                        node.profile,
+                        Profile::Switch | Profile::Hub | Profile::Repeater | Profile::Bridge
+                    ) || (node.model == Some(crate::EquipmentModel::IpPhone) && end.port == 1)
+                })
+            };
+            let from_mdix = mdix(from);
+            let to_mdix = mdix(to);
             if (from_mdix == to_mdix) != (wiring == CopperWiring::Crossover) {
                 return Some(Err(LinkState::WiringMismatch));
             }
@@ -1187,6 +1200,24 @@ impl Project {
         self.config_for(node, startup)?.http.as_ref()
     }
 
+    fn http_bytes(config: Option<&http::Config>) -> usize {
+        config.map_or(0, |config| config.files.total_bytes())
+    }
+
+    fn total_http_bytes(&self) -> usize {
+        self.configs
+            .values()
+            .map(|config| {
+                Self::http_bytes(config.running.http.as_ref())
+                    + Self::http_bytes(config.startup.http.as_ref())
+            })
+            .sum()
+    }
+
+    pub fn available_http_bytes(&self) -> usize {
+        http::MAX_PROJECT_HTTP_BYTES.saturating_sub(self.total_http_bytes())
+    }
+
     pub fn set_running_http_config(
         &mut self,
         node: NodeId,
@@ -1194,6 +1225,14 @@ impl Project {
     ) -> Result<(), Error> {
         if !self.permits_server_services(node) {
             return Err(Error::InvalidHttpEndpoint);
+        }
+        if self
+            .total_http_bytes()
+            .saturating_sub(Self::http_bytes(self.http_config(node, false)))
+            + Self::http_bytes(config.as_ref())
+            > http::MAX_PROJECT_HTTP_BYTES
+        {
+            return Err(Error::HttpProjectStorageFull);
         }
         self.configs.entry(node).or_default().running.http = config;
         self.prune(node);
@@ -1204,6 +1243,15 @@ impl Project {
         self.configs
             .values()
             .any(|config| config.running.http.is_some() || config.startup.http.is_some())
+    }
+
+    pub fn has_http_assets(&self) -> bool {
+        self.configs.values().any(|config| {
+            [config.running.http.as_ref(), config.startup.http.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|http| http.files.requires_assets_feature())
+        })
     }
 
     pub fn tftp_config(&self, node: NodeId, startup: bool) -> Option<&tftp::Config> {
@@ -1282,6 +1330,34 @@ impl Project {
             .any(|config| config.running.aaa.is_some() || config.startup.aaa.is_some())
     }
 
+    pub fn management(&self, node: NodeId, startup: bool) -> Option<&crate::management::Config> {
+        self.config_for(node, startup)?.management.as_ref()
+    }
+
+    pub fn set_running_management(
+        &mut self,
+        node: NodeId,
+        config: crate::management::Config,
+    ) -> Result<(), Error> {
+        if !self
+            .node(node)
+            .is_some_and(|device| matches!(device.profile, Profile::Router | Profile::Switch))
+            || !config.valid()
+        {
+            return Err(Error::InvalidRemoteConsoleEndpoint);
+        }
+        self.configs.entry(node).or_default().running.management =
+            (config != crate::management::Config::default()).then_some(config);
+        self.prune(node);
+        Ok(())
+    }
+
+    pub fn has_management(&self) -> bool {
+        self.configs.values().any(|config| {
+            config.running.management.is_some() || config.startup.management.is_some()
+        })
+    }
+
     fn permits_remote_console(&self, at: Endpoint) -> bool {
         self.node(at.node).is_some_and(|node| match node.profile {
             Profile::Router => self.copper_port(at),
@@ -1346,12 +1422,12 @@ impl Project {
         node: NodeId,
         config: Option<voip::Config>,
     ) -> Result<(), Error> {
-        if self
-            .node(node)
-            .is_none_or(|device| !matches!(device.profile, Profile::Router | Profile::Computer))
-            || config
-                .as_ref()
-                .is_some_and(|voice| !self.permits_voice(node, voice))
+        if self.node(node).is_none_or(|device| {
+            !matches!(device.profile, Profile::Router | Profile::Computer)
+                && device.model != Some(crate::EquipmentModel::WirelessAccessPoint)
+        }) || config
+            .as_ref()
+            .is_some_and(|voice| !self.permits_voice(node, voice))
         {
             return Err(Error::InvalidVoiceRole);
         }
@@ -1369,11 +1445,12 @@ impl Project {
     fn permits_wireless(&self, node: NodeId, role: wireless::Role) -> bool {
         self.node(node).is_some_and(|device| {
             device.model != Some(crate::EquipmentModel::IpPhone)
-                && matches!(
+                && (matches!(
                     (device.profile, role),
                     (Profile::Router, wireless::Role::AccessPoint)
                         | (Profile::Computer, wireless::Role::Client)
-                )
+                ) || (device.model == Some(crate::EquipmentModel::WirelessAccessPoint)
+                    && role == wireless::Role::AccessPoint))
         })
     }
 
@@ -1387,12 +1464,12 @@ impl Project {
         node: NodeId,
         config: Option<wireless::Config>,
     ) -> Result<(), Error> {
-        if self
-            .node(node)
-            .is_none_or(|device| !matches!(device.profile, Profile::Router | Profile::Computer))
-            || config
-                .as_ref()
-                .is_some_and(|cfg| !self.permits_wireless(node, cfg.role))
+        if self.node(node).is_none_or(|device| {
+            !matches!(device.profile, Profile::Router | Profile::Computer)
+                && device.model != Some(crate::EquipmentModel::WirelessAccessPoint)
+        }) || config
+            .as_ref()
+            .is_some_and(|cfg| !self.permits_wireless(node, cfg.role))
         {
             return Err(Error::InvalidWirelessRole);
         }
@@ -1892,7 +1969,7 @@ impl Project {
 
     fn accepts_acl(&self, node: NodeId, config: &acl::Config) -> bool {
         self.node(node)
-            .is_some_and(|device| device.profile == Profile::Router)
+            .is_some_and(|device| matches!(device.profile, Profile::Router | Profile::Switch))
             && config
                 .ports()
                 .all(|port| self.permits_interface_ipv4(Endpoint { node, port }))
@@ -2229,12 +2306,14 @@ impl Project {
 
     pub fn permits_interface_ipv6(&self, end: Endpoint) -> bool {
         self.node(end.node).is_some_and(|node| {
-            matches!(
-                node.profile,
-                Profile::Computer | Profile::Server | Profile::Router
-            ) && node
-                .port(end.port)
-                .is_some_and(|port| port.medium == Medium::Copper)
+            (node.model != Some(crate::EquipmentModel::IpPhone) || end.port == 0)
+                && matches!(
+                    node.profile,
+                    Profile::Computer | Profile::Server | Profile::Router
+                )
+                && node
+                    .port(end.port)
+                    .is_some_and(|port| port.medium == Medium::Copper)
         })
     }
 
@@ -2623,7 +2702,10 @@ impl Project {
         node: NodeId,
         config: svi::Config,
     ) -> Result<(), Error> {
-        if !self.node(node).is_some_and(|device| device.supports_svi()) {
+        if !self
+            .node(node)
+            .is_some_and(|device| device.supports_management_svi())
+        {
             return Err(Error::InvalidSwitchInterface);
         }
         self.configs
@@ -3097,6 +3179,14 @@ impl Project {
         {
             return Err(Error::FtpProjectStorageFull);
         }
+        if self
+            .total_http_bytes()
+            .saturating_sub(Self::http_bytes(self.http_config(node, true)))
+            + Self::http_bytes(self.http_config(node, false))
+            > http::MAX_PROJECT_HTTP_BYTES
+        {
+            return Err(Error::HttpProjectStorageFull);
+        }
         if let Some(config) = self.configs.get_mut(&node) {
             config.startup = config.running.clone();
         }
@@ -3119,6 +3209,14 @@ impl Project {
             > ftp::MAX_PROJECT_FTP_BYTES
         {
             return Err(Error::FtpProjectStorageFull);
+        }
+        if self
+            .total_http_bytes()
+            .saturating_sub(Self::http_bytes(self.http_config(node, false)))
+            + Self::http_bytes(self.http_config(node, true))
+            > http::MAX_PROJECT_HTTP_BYTES
+        {
+            return Err(Error::HttpProjectStorageFull);
         }
         if let Some(config) = self.configs.get_mut(&node) {
             config.running = config.startup.clone();
@@ -3230,6 +3328,7 @@ impl Project {
         self.configs.clear();
         let mut tftp_bytes = 0;
         let mut ftp_bytes = 0;
+        let mut http_bytes = 0;
         let mut device_file_cost = 0;
         for (node, config) in snapshot.0 {
             if !config.device_files.is_empty() && !self.supports_device_files(node) {
@@ -3243,6 +3342,11 @@ impl Project {
                 + Self::tftp_bytes(config.startup.tftp.as_ref());
             if tftp_bytes > tftp::MAX_PROJECT_TFTP_BYTES {
                 return Err(Error::TftpProjectStorageFull);
+            }
+            http_bytes += Self::http_bytes(config.running.http.as_ref())
+                + Self::http_bytes(config.startup.http.as_ref());
+            if http_bytes > http::MAX_PROJECT_HTTP_BYTES {
+                return Err(Error::HttpProjectStorageFull);
             }
             ftp_bytes += Self::ftp_bytes(config.running.ftp.as_ref())
                 + Self::ftp_bytes(config.startup.ftp.as_ref());
@@ -3349,6 +3453,14 @@ impl Project {
                     .into_iter()
                     .flatten()
                     .any(|cfg| !self.permits_wireless(node, cfg.role))
+                || [&config.running, &config.startup].into_iter().any(|port| {
+                    port.management.as_ref().is_some_and(|management| {
+                        !management.valid()
+                            || self.node(node).is_none_or(|device| {
+                                !matches!(device.profile, Profile::Router | Profile::Switch)
+                            })
+                    })
+                })
                 || [config.running.remote_console, config.startup.remote_console]
                     .into_iter()
                     .flatten()
@@ -3442,7 +3554,9 @@ impl Project {
                         })
                         || ports.switch_interfaces.as_ref().is_some_and(|cfg| {
                             cfg.is_empty()
-                                || !self.node(node).is_some_and(|device| device.supports_svi())
+                                || !self
+                                    .node(node)
+                                    .is_some_and(|device| device.supports_management_svi())
                         })
                         || ports.acl.as_ref().is_some_and(|cfg| {
                             *cfg == acl::Config::default() || !self.accepts_acl(node, cfg)

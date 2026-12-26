@@ -523,17 +523,23 @@ mod tests {
     }
 
     #[test]
-    fn switch_cannot_enter_acl_configuration_or_list_commands() {
+    fn switch_can_define_management_acl_but_cannot_bind_routed_port() {
         let mut project = Project::default();
         let device = add(&mut project, Profile::Switch);
         let mut cli = Session::default();
-        assert!(cli.suggestions(&project, device, "show access-").is_empty());
+        assert!(!cli.suggestions(&project, device, "show access-").is_empty());
         for line in ["enable", "configure terminal"] {
             cli.execute(&mut project, device, line).unwrap();
         }
+        cli.execute(&mut project, device, "ip access-list standard ADMINS")
+            .unwrap();
+        cli.execute(&mut project, device, "permit any").unwrap();
+        cli.execute(&mut project, device, "exit").unwrap();
+        assert!(project.acl(device, false).unwrap().list("ADMINS").is_some());
+        cli.mode = Mode::Interface(0);
         let before = project.clone();
         assert!(
-            cli.execute(&mut project, device, "ip access-list standard ADMINS")
+            cli.execute(&mut project, device, "ip access-group ADMINS in")
                 .is_err()
         );
         assert_eq!(project, before);

@@ -12,6 +12,7 @@ pub mod http;
 pub mod inspect;
 pub mod ipv6;
 pub mod mail;
+pub mod management;
 pub mod nat;
 pub mod ntp;
 pub mod ospf;
@@ -325,9 +326,21 @@ pub enum EquipmentModel {
     IpPhone,
     #[serde(rename = "netlab-poe-switch")]
     GenericPoeSwitch,
+    #[serde(rename = "netlab-access-point")]
+    WirelessAccessPoint,
 }
 
-const IP_PHONE: [PortDescriptor; 1] = [port(Medium::Copper, "Network", Some("eth0"), &[])];
+// Port 0 retains its persisted index and legacy aliases.
+const ACCESS_POINT: [PortDescriptor; 1] = [port(
+    Medium::Copper,
+    "FastEthernet0",
+    Some("fa0"),
+    &["Port0"],
+)];
+const IP_PHONE: [PortDescriptor; 2] = [
+    port(Medium::Copper, "Switch", Some("eth0"), &["Network"]),
+    port(Medium::Copper, "PC", Some("eth1"), &[]),
+];
 
 const SWITCH_2960: [PortDescriptor; 27] = [
     port(Medium::Copper, "FastEthernet0/1", Some("fa0/1"), &[]),
@@ -504,6 +517,7 @@ impl EquipmentModel {
             | Self::GenericFiberSwitch
             | Self::GenericPoeSwitch => Profile::Switch,
             Self::Router4331 | Self::Router2811 => Profile::Router,
+            Self::WirelessAccessPoint => Profile::Bridge,
             Self::IpPhone => Profile::Computer,
             Self::InternetCloud => Profile::Server,
         }
@@ -516,6 +530,7 @@ impl EquipmentModel {
             Self::GenericFiberSwitch => "NetLab Fiber",
             Self::Router4331 => "ISR4331",
             Self::Router2811 => "2811 (2T)",
+            Self::WirelessAccessPoint => "Access Point",
             Self::IpPhone => "IP Phone",
             Self::InternetCloud => "Internet Cloud",
             Self::GenericPoeSwitch => "NetLab PoE",
@@ -529,6 +544,7 @@ impl EquipmentModel {
             Self::GenericFiberSwitch => &GENERIC_FIBER_SWITCH,
             Self::Router4331 => &ROUTER_4331,
             Self::Router2811 => &ROUTER_2811,
+            Self::WirelessAccessPoint => &ACCESS_POINT,
             Self::IpPhone => &IP_PHONE,
             Self::InternetCloud => &SERVER,
             Self::GenericPoeSwitch => &GENERIC_POE_SWITCH,
@@ -668,6 +684,10 @@ impl Node {
         self.model.is_some_and(EquipmentModel::supports_svi)
     }
 
+    pub fn supports_management_svi(&self) -> bool {
+        self.profile == Profile::Switch
+    }
+
     pub fn nim_module(&self, slot: NimSlot) -> Option<NimModule> {
         self.modules[slot.index()]
     }
@@ -754,6 +774,7 @@ pub enum Error {
     InvalidDhcpEndpoint,
     InvalidDnsEndpoint,
     InvalidHttpEndpoint,
+    HttpProjectStorageFull,
     InvalidTftpEndpoint,
     InvalidFtpEndpoint,
     InvalidNtpEndpoint,
@@ -1283,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn ip_phone_has_only_a_copper_uplink_and_rejects_a_forged_profile() {
+    fn ip_phone_has_uplink_and_pc_ports_and_rejects_a_forged_profile() {
         let mut project = Project::default();
         let Applied::NodeAdded(phone) = project
             .apply(Command::AddModel {
@@ -1298,7 +1319,10 @@ mod tests {
         let node = project.node(phone).unwrap();
         assert_eq!(node.profile, Profile::Computer);
         assert_eq!(node.port(0).unwrap().medium, Medium::Copper);
-        assert_eq!(node.ports().iter().count(), 1);
+        assert_eq!(node.ports().iter().count(), 2);
+        assert_eq!(node.port(0).unwrap().name, "Switch");
+        assert_eq!(node.port(1).unwrap().name, "PC");
+        assert!(!project.permits_interface_ipv6(end(phone, 1)));
         assert!(
             project
                 .set_running_wireless(
@@ -1307,6 +1331,7 @@ mod tests {
                         role: wireless::Role::Client,
                         network: wireless::NetworkName::new("lab").unwrap(),
                         lesson: wireless::Lesson::Open,
+                        passphrase: None,
                         ipv4: None,
                     })
                 )

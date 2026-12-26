@@ -1,7 +1,7 @@
 use super::{
-    DNS_LIMIT, Error, ExchangeReport, ExtraData, ExtraKind, Host, MAX_RR_TTL, Name, Project,
-    Question, QuestionType, UdpBinding, active_zone, exchange, header, read_literal_name,
-    read_record, select_server, write_name, write_rr,
+    DNS_LIMIT, Error, ExchangeReport, ExtraData, ExtraKind, Host, LeaseNetwork, MAX_RR_TTL, Name,
+    NetworkView, Project, Question, QuestionType, UdpBinding, exchange_project, header,
+    read_literal_name, read_record, write_name, write_rr,
 };
 use netlab_topology::dns::{ExtraRrset, MAX_EXTRA_PER_KIND};
 use std::net::Ipv4Addr;
@@ -33,13 +33,14 @@ pub fn query_extra_project(
     id: u16,
     kind: ExtraKind,
 ) -> Result<ExtraReport, Error> {
-    let server = select_server(project, hosts, destination)?;
-    exchange(
+    exchange_project(
         project,
-        hosts,
+        NetworkView {
+            hosts,
+            network: LeaseNetwork::default(),
+        },
         client,
-        server,
-        active_zone(project, server),
+        destination,
         Question {
             name,
             id,

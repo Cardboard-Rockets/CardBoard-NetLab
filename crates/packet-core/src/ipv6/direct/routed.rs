@@ -910,6 +910,12 @@ impl Session<'_> {
             Ok((received, _)) if Some(received) == observer => DirectError::Icmp {
                 from: packet.source,
                 reason,
+                rtt: self
+                    .wire
+                    .exchanges
+                    .iter()
+                    .find(|exchange| exchange.kind == ExchangeKind::EchoRequest)
+                    .map(|exchange| Tick(self.wire.now().0.saturating_sub(exchange.sent.0))),
             },
             _ => DirectError::NoEchoReply,
         }
@@ -1412,13 +1418,11 @@ mod tests {
             hop_limit: 1,
             ..request
         };
-        assert_eq!(
+        assert!(matches!(
             hop_one.deliver(initial, short, ExchangeKind::EchoRequest, Some(a)),
-            Err(DirectError::Icmp {
-                from: "2001:db8:1::1".parse().unwrap(),
-                reason: IcmpError::HopLimitExceeded
-            })
-        );
+            Err(DirectError::Icmp { from, reason: IcmpError::HopLimitExceeded, rtt: Some(rtt) })
+            if from == "2001:db8:1::1".parse::<Ipv6Addr>().unwrap() && rtt.0 > 0
+        ));
         let actual: Vec<_> = hop_one
             .wire
             .exchanges
@@ -1518,13 +1522,11 @@ mod tests {
         let destination = "2001:db8:2::b".parse().unwrap();
         let at_limit = MIN_IPV6_MTU - HEADER - ECHO_HEADER;
         assert!(routed_echo(&project, a, destination, at_limit).is_ok());
-        assert_eq!(
+        assert!(matches!(
             routed_echo(&project, a, destination, at_limit + 1),
-            Err(DirectError::Icmp {
-                from: "2001:db8:1::1".parse().unwrap(),
-                reason: IcmpError::PacketTooBig { mtu: 1280 },
-            })
-        );
+            Err(DirectError::Icmp { from, reason: IcmpError::PacketTooBig { mtu: 1280 }, rtt: Some(rtt) })
+                if from == "2001:db8:1::1".parse::<Ipv6Addr>().unwrap() && rtt.0 > 0
+        ));
         // Preserve the link-local gateway and the entire forward route while
         // making the address used by the sender unroutable on the return path.
         project

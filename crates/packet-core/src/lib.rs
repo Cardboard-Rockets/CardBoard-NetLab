@@ -37,6 +37,8 @@ pub mod ripng;
 
 mod routing;
 pub use routing::{TraceHop, TraceOutcome, project_trace_route};
+pub mod management;
+mod phone_switch;
 pub mod serial;
 pub mod smtp;
 pub mod snmp;
@@ -707,7 +709,7 @@ struct Lab<'a> {
     lease_gateways: BTreeMap<Endpoint, Ipv4Addr>,
     first_hop: Ipv4Addr,
     echo_ttl: u8,
-    expired_at: Option<Ipv4Addr>,
+    expired_at: Option<(Ipv4Addr, Tick)>,
     tcp_timer: Option<EventId>,
     arp_attempts: u8,
     pending: BTreeMap<EventId, Delivery>,
@@ -2066,11 +2068,13 @@ fn start_probe_at_control<'a>(
         .iter()
         .find(|host| host.port == source)
         .ok_or(Error::UnknownSource)?;
-    if !HostIpv4::valid_address(destination) || destination == eligible.address {
+    if !HostIpv4::valid_address(destination)
+        || (destination == eligible.address && !matches!(&probe, Probe::Echo(_)))
+    {
         return Err(Error::InvalidDestination);
     }
+    let local_echo = destination == eligible.address;
     let mut ports = BTreeMap::new();
-    let mut addresses = BTreeSet::new();
     let mut ordered = hosts.to_vec();
     ordered.sort_by_key(|host| host.port);
     for host in ordered {
@@ -2084,16 +2088,18 @@ fn start_probe_at_control<'a>(
         {
             return Err(Error::InvalidHost);
         }
-        if !addresses.insert(host.address)
-            || ports
-                .insert(
-                    host.port,
-                    HostState {
-                        host,
-                        mac: Mac::for_node(host.port.node)?,
-                    },
-                )
-                .is_some()
+        // IPv4 addresses are scoped by the packet path, not by the project.
+        // Separate L2 domains may reuse an entire subnet. ARP resolves only
+        // actual responders; the model rejects duplicate endpoint records.
+        if ports
+            .insert(
+                host.port,
+                HostState {
+                    host,
+                    mac: Mac::for_node(host.port.node)?,
+                },
+            )
+            .is_some()
         {
             return Err(Error::DuplicateHost);
         }
@@ -2116,6 +2122,13 @@ fn start_probe_at_control<'a>(
     };
     if lab.probe.data_len() > max_data {
         lab.frame_drop(source, Drop::MtuExceeded);
+        lab.complete = true;
+    } else if local_echo {
+        // A host's own assigned address is local delivery, even with no link.
+        // Never ARP for an identically addressed station in another LAN.
+        let rtt = Tick(0);
+        lab.rtt = Some(rtt);
+        lab.log(Action::Complete { at: source, rtt });
         lab.complete = true;
     } else if let Some(hop) = next_hop {
         lab.first_hop = hop;
@@ -2491,14 +2504,20 @@ impl Lab<'_> {
     }
 
     fn send_tcp(&mut self, from: Endpoint, frame: Frame, attempts: u8) {
-        let Some(host) = self.hosts.get(&from).cloned() else {
-            return;
+        let host = self.hosts.get(&from).cloned();
+        let host_hop = host
+            .as_ref()
+            .and_then(|host| self.host_next_hop(&host.host, frame.target));
+        let management = if host.is_none() {
+            self.management_egress(from, frame.target)
+        } else {
+            None
         };
-        let Some(next_hop) = self.host_next_hop(&host.host, frame.target) else {
+        if host_hop.is_none() && management.is_none() {
             self.drop(from, Drop::ReplyOffSubnet);
             self.complete = true;
             return;
-        };
+        }
         let Probe::Tcp(flow) = &mut self.probe else {
             return;
         };
@@ -2518,10 +2537,14 @@ impl Lab<'_> {
             self.complete = true;
             return;
         }
-        if next_hop == frame.target {
-            self.emit(from, frame);
-        } else {
-            self.send_via(from, host.host.address, host.mac, next_hop, frame);
+        if let Some((lane, sender, next, mac)) = management {
+            self.send_on(lane, from, sender, mac, next, frame);
+        } else if let Some((host, next_hop)) = host.zip(host_hop) {
+            if next_hop == frame.target {
+                self.emit(from, frame);
+            } else {
+                self.send_via(from, host.host.address, host.mac, next_hop, frame);
+            }
         }
     }
 
@@ -2550,7 +2573,7 @@ impl Lab<'_> {
         let Probe::Tcp(flow) = &mut self.probe else {
             return;
         };
-        if !flow.expects(&frame) {
+        if !flow.expects_at(at, &frame) {
             self.drop(at, Drop::UnexpectedTcp);
             return;
         }
@@ -2615,6 +2638,12 @@ impl Lab<'_> {
     }
 
     fn emit(&mut self, from: Endpoint, mut frame: Frame) {
+        if phone_switch::is_phone(&self.project, from)
+            && from.port == 0
+            && Mac::for_node(from.node).is_ok_and(|mac| mac == frame.from)
+        {
+            frame.vlan = phone_switch::voice_tag(&self.project, from);
+        }
         if self.project.powered(from.node) == Some(false) {
             self.frame_drop(from, Drop::DeviceUnpowered);
             return;
@@ -3013,12 +3042,25 @@ impl Lab<'_> {
         true
     }
 
-    fn receive(&mut self, at: Endpoint, frame: Frame, headers: FrameHeaders) {
+    fn receive(&mut self, mut at: Endpoint, mut frame: Frame, headers: FrameHeaders) {
         self.log(Action::Received {
             at,
             protocol: frame.kind,
             headers,
         });
+        if phone_switch::is_phone(&self.project, at) {
+            let path = phone_switch::classify(&self.project, at, frame.to, frame.vlan);
+            if let Some(port) = path.forward {
+                self.emit(port, frame.clone());
+            }
+            if !path.local {
+                return;
+            }
+            // Phone's internal NIC is always port 0, even for access traffic
+            // received directly from its attached PC.
+            at.port = 0;
+            frame.vlan = None;
+        }
         let profile = self.project.node(at.node).map(|node| node.profile);
         let rejected_vlan = match profile {
             Some(Profile::Router) => !self.router_accepts_vlan(at, frame.vlan),
@@ -3350,7 +3392,8 @@ impl Lab<'_> {
                 }
             }
             Protocol::TimeExceeded if at == self.source => {
-                if let (Probe::Echo(size), Some((_, identity))) = (&self.probe, self.echo_sent_at)
+                if let (Probe::Echo(size), Some((sent, identity))) =
+                    (&self.probe, self.echo_sent_at)
                     && wire::quote_matches_echo(
                         &frame.data,
                         address,
@@ -3359,7 +3402,8 @@ impl Lab<'_> {
                         identity,
                     )
                 {
-                    self.expired_at = Some(frame.source);
+                    self.expired_at =
+                        Some((frame.source, Tick(self.engine.snapshot().now.0 - sent.0)));
                 }
             }
             Protocol::EchoReply if at == self.source && frame.source == self.destination => {
@@ -3465,6 +3509,9 @@ fn training_topology() -> Result<(Project, [Host; 2]), Error> {
         ],
     ))
 }
+
+#[cfg(test)]
+mod isolation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6225,9 +6272,9 @@ mod tests {
     fn duplicate_or_invalid_host_config_is_rejected_before_delivery() {
         let (project, mut hosts) = training_topology().unwrap();
         let destination = hosts[1].address;
-        hosts[1].address = hosts[0].address;
+        let duplicate = [hosts[0], hosts[0]];
         assert_eq!(
-            run_echo(&project, &hosts, hosts[0].port, destination),
+            run_echo(&project, &duplicate, hosts[0].port, destination),
             Err(Error::DuplicateHost)
         );
         hosts[1].prefix = 33;

@@ -20,13 +20,14 @@ output="$target_dir/ubuntu-packages"
 mkdir -p "$output"
 staging=$(mktemp -d "$target_dir/ubuntu-pack.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT HUP INT TERM
+version="${version}-30"
 name="cardboard-netlab_${version}_${arch}"
 root="$staging/$name"
 install -Dm755 "$target_dir/release/netlab-desktop" "$root/usr/bin/netlab-desktop"
 install -Dm755 "$target_dir/release/netlab" "$root/usr/bin/netlab"
 install -Dm644 packaging/linux/org.cardboardrockets.netlab.desktop "$root/usr/share/applications/org.cardboardrockets.netlab.desktop"
 install -Dm644 packaging/linux/org.cardboardrockets.netlab.xml "$root/usr/share/mime/packages/org.cardboardrockets.netlab.xml"
-install -Dm644 packaging/linux/org.cardboardrockets.netlab.svg "$root/usr/share/icons/hicolor/scalable/apps/org.cardboardrockets.netlab.svg"
+install -Dm644 packaging/linux/org.cardboardrockets.netlab.png "$root/usr/share/icons/hicolor/256x256/apps/org.cardboardrockets.netlab.png"
 install -Dm644 LICENSE "$root/usr/share/doc/cardboard-netlab/copyright"
 install -Dm644 README.md "$root/usr/share/doc/cardboard-netlab/README.md"
 mkdir -p "$root/DEBIAN"
@@ -37,7 +38,7 @@ Architecture: $arch
 Section: education
 Priority: optional
 Maintainer: CardBoard Rockets
-Depends: libc6 (>= 2.39), libgcc-s1, libstdc++6, libwayland-client0, libxkbcommon0, libx11-6, libxi6, libxcursor1, libxrandr2, libgl1, libegl1, libvulkan1, libdbus-1-3, xdg-desktop-portal, iproute2, curl, ca-certificates
+Depends: libc6 (>= 2.39), libgcc-s1, libstdc++6, libwayland-client0, libxkbcommon0, libx11-6, libxi6, libxcursor1, libxrandr2, libgl1, libegl1, libvulkan1, libdbus-1-3, xdg-desktop-portal, iproute2, curl, ca-certificates, ffmpeg
 Recommends: mesa-vulkan-drivers, libgl1-mesa-dri, xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde
 Description: CardBoard NetLab native network simulator
  An offline packet simulation and network education desktop application.

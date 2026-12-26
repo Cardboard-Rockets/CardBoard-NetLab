@@ -43,7 +43,22 @@ pub(crate) fn show(ui: &mut egui::Ui, ws: &mut Workspace, id: NodeId, locale: Lo
     egui::ScrollArea::vertical()
         .id_salt(("physical", id.get()))
         .show(ui, |ui| {
-            if node.model == Some(EquipmentModel::InternetCloud) {
+            if node.model == Some(EquipmentModel::WirelessAccessPoint) {
+                ui.label(tr(
+                    "Layer 2 wireless access point • Ethernet uplink",
+                    "Точка доступа Wi-Fi уровня L2 • порт Ethernet",
+                ));
+                let (response, painter) =
+                    ui.allocate_painter(egui::vec2(180.0, 95.0), egui::Sense::hover());
+                crate::canvas_ui::device_glyph(
+                    &painter,
+                    response.rect,
+                    crate::Kind::Bridge,
+                    node.model,
+                    GREEN,
+                    ui.visuals().dark_mode,
+                );
+            } else if node.model == Some(EquipmentModel::InternetCloud) {
                 ui.label(tr(
                     "Virtual WAN boundary · no host connection until explicitly enabled",
                     "Виртуальная граница WAN · выход наружу только после явного включения",

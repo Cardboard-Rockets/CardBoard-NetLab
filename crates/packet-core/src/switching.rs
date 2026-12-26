@@ -168,8 +168,11 @@ impl Runtime {
         ) {
             return reject(Some(Drop::SpanningTreeBlocked));
         }
-        let vlan = if let Some(voice) = self.dedicated_voice_vlan(links.project, at) {
-            (tag == VlanTag::Untagged && self.registry(links.project, at.node).contains(voice))
+        let vlan = if let Some(voice) = self.dedicated_voice_vlan(links.project, at)
+            && tag == VlanTag::Dot1q(voice)
+        {
+            self.registry(links.project, at.node)
+                .contains(voice)
                 .then_some(voice)
         } else {
             self.port_policy(links.project, at)
@@ -319,18 +322,18 @@ impl Runtime {
             .unwrap_or_else(|| Self::local_vlan_config(project, port.node).port_policy(port.port))
     }
 
-    // In the one-uplink phone model, the dedicated endpoint exchanges
-    // untagged frames in its selected voice lane. Data-only endpoints on the
-    // same switchport config stay in the normal access lane.
+    // A phone uplink carries ordinary untagged data plus its tagged voice lane.
     fn dedicated_voice_vlan(&self, project: &Project, port: Endpoint) -> Option<VlanId> {
-        if !matches!(self.port_policy(project, port), VlanPort::Access { .. }) {
+        let VlanPort::Access { id } = self.port_policy(project, port) else {
             return None;
-        }
+        };
         let voice = Self::local_vlan_config(project, port.node).voice_vlan(port.port)?;
         let (_, cable) = project.link_at(port)?;
         let remote = cable.ends.iter().find(|other| **other != port)?;
-        (project.node(remote.node)?.model == Some(netlab_topology::EquipmentModel::IpPhone))
-            .then_some(voice)
+        (remote.port == 0
+            && voice != *id
+            && project.node(remote.node)?.model == Some(netlab_topology::EquipmentModel::IpPhone))
+        .then_some(voice)
     }
 
     pub(super) fn egress(&self, project: &Project, port: Endpoint, id: VlanId) -> Option<VlanTag> {
@@ -339,9 +342,13 @@ impl Runtime {
         {
             return None;
         }
-        if let Some(voice) = self.dedicated_voice_vlan(project, port) {
-            return (id == voice && self.registry(project, port.node).contains(id))
-                .then_some(VlanTag::Untagged);
+        if let Some(voice) = self.dedicated_voice_vlan(project, port)
+            && id == voice
+        {
+            return self
+                .registry(project, port.node)
+                .contains(id)
+                .then_some(VlanTag::Dot1q(id));
         }
         self.port_policy(project, port)
             .egress(id, self.registry(project, port.node))

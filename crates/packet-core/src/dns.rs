@@ -12,7 +12,7 @@ mod extra;
 pub use extra::{ExtraAnswer, ExtraOutcome, ExtraReport, query_extra_project};
 pub use netlab_topology::{DnsName as Name, DnsRecord as Record, DnsZone as Zone};
 use netlab_topology::{
-    Profile, Project,
+    Project,
     dns::{MAX_AAAA_PER_NAME, MAX_ALIAS_HOPS, MAX_RR_TTL},
 };
 use std::{
@@ -204,16 +204,21 @@ pub fn query_project(
     name: &Name,
     id: u16,
 ) -> Result<Report, Error> {
-    let server = select_server(project, hosts, destination)?;
-    query(
+    exchange_project(
         project,
-        hosts,
+        NetworkView {
+            hosts,
+            network: LeaseNetwork::default(),
+        },
         client,
-        server,
-        active_zone(project, server),
-        name,
-        id,
-    )
+        destination,
+        Question {
+            name,
+            id,
+            kind: QuestionType::A,
+        },
+    )?
+    .decode(Outcome::Timeout, |data| read_reply(data, id, name))
 }
 
 pub(super) fn query_leased_project(
@@ -225,13 +230,11 @@ pub(super) fn query_leased_project(
     id: u16,
     network: LeaseNetwork,
 ) -> Result<Report, Error> {
-    let server = select_server(project, hosts, destination)?;
-    exchange_on_network(
+    exchange_project(
         project,
         NetworkView { hosts, network },
         client,
-        server,
-        active_zone(project, server),
+        destination,
         Question {
             name,
             id,
@@ -250,13 +253,14 @@ pub fn query_ipv6_project(
     name: &Name,
     id: u16,
 ) -> Result<Report<Vec<RecordV6>>, Error> {
-    let server = select_server(project, hosts, destination)?;
-    exchange(
+    exchange_project(
         project,
-        hosts,
+        NetworkView {
+            hosts,
+            network: LeaseNetwork::default(),
+        },
         client,
-        server,
-        active_zone(project, server),
+        destination,
         Question {
             name,
             id,
@@ -275,13 +279,14 @@ pub fn query_cname_project(
     name: &Name,
     id: u16,
 ) -> Result<CnameReport, Error> {
-    let server = select_server(project, hosts, destination)?;
-    exchange(
+    exchange_project(
         project,
-        hosts,
+        NetworkView {
+            hosts,
+            network: LeaseNetwork::default(),
+        },
         client,
-        server,
-        active_zone(project, server),
+        destination,
         Question {
             name,
             id,
@@ -299,19 +304,6 @@ pub fn query_cname_project(
             cache_ttl: ttl,
         })
     })
-}
-
-fn select_server(project: &Project, hosts: &[Host], destination: Ipv4Addr) -> Result<Host, Error> {
-    hosts
-        .iter()
-        .find(|h| {
-            h.address == destination
-                && project
-                    .node(h.port.node)
-                    .is_some_and(|node| node.profile == Profile::Server)
-        })
-        .copied()
-        .ok_or(Error::UnknownDnsServer)
 }
 
 fn active_zone(project: &Project, server: Host) -> Option<&Zone> {
@@ -421,6 +413,9 @@ fn exchange(
     zone: Option<&Zone>,
     question: Question<'_>,
 ) -> Result<WireReport, Error> {
+    if client.host == server.port || !hosts.contains(&server) {
+        return Err(Error::InvalidEndpoints);
+    }
     exchange_on_network(
         project,
         NetworkView {
@@ -428,35 +423,48 @@ fn exchange(
             network: LeaseNetwork::default(),
         },
         client,
-        server,
-        zone,
+        server.address,
+        zone.map(|zone| vec![(server, zone)]).unwrap_or_default(),
         question,
     )
+}
+
+// Bind all actual enabled DNS endpoints, then let wire delivery determine
+// which one received the query. A disconnected duplicate is never chosen
+// merely because it was created first; absent/unbound hosts simply time out.
+fn exchange_project(
+    project: &Project,
+    view: NetworkView<'_>,
+    client: UdpBinding,
+    destination: Ipv4Addr,
+    question: Question<'_>,
+) -> Result<WireReport, Error> {
+    let servers = view
+        .hosts
+        .iter()
+        .copied()
+        .filter(|server| server.port != client.host)
+        .filter_map(|server| active_zone(project, server).map(|zone| (server, zone)))
+        .collect();
+    exchange_on_network(project, view, client, destination, servers, question)
 }
 
 fn exchange_on_network(
     project: &Project,
     NetworkView { hosts, network }: NetworkView<'_>,
     client: UdpBinding,
-    server: Host,
-    zone: Option<&Zone>,
+    response_address: Ipv4Addr,
+    servers: Vec<(Host, &Zone)>,
     Question { name, id, kind }: Question<'_>,
 ) -> Result<WireReport, Error> {
-    if client.host == server.port || !hosts.contains(&server) {
-        return Err(Error::InvalidEndpoints);
-    }
     let client_host = hosts
         .iter()
         .find(|h| h.port == client.host)
         .ok_or(Error::InvalidEndpoints)?;
-    let response_address = server.address;
-    let responder = UdpBinding {
+    let bindings = std::iter::once(client).chain(servers.iter().map(|(server, _)| UdpBinding {
         host: server.port,
         port: PORT,
-    };
-    let bindings = [client, responder]
-        .into_iter()
-        .filter(|b| *b == client || zone.is_some());
+    }));
     let qtype = match kind {
         QuestionType::A => TYPE_CLASS,
         QuestionType::Aaaa => AAAA_CLASS,
@@ -491,8 +499,19 @@ fn exchange_on_network(
         },
     });
     let query = collect_leg(&mut lab);
-    let Some((received, zone)) = query.received.as_ref().zip(zone) else {
+    let Some(received) = query.received.as_ref() else {
         return Ok(WireReport { query, reply: None });
+    };
+    let Some((server, zone)) = servers
+        .iter()
+        .find(|(host, _)| host.port == received.to.host)
+        .copied()
+    else {
+        return Err(Error::InvalidMessage);
+    };
+    let responder = UdpBinding {
+        host: server.port,
+        port: PORT,
     };
     let expected = lab.dns_expected.take().ok_or(Error::InvalidMessage)?.source;
     if received.to != responder
@@ -887,6 +906,7 @@ fn read_aaaa_records(
 mod tests {
     use super::*;
     use crate::{Action, Drop};
+    use netlab_topology::Profile;
 
     #[test]
     fn resolves_over_virtual_udp_and_distinguishes_nxdomain_from_timeout() {

@@ -156,7 +156,7 @@ impl<'a> Wire<'a> {
             wire::EthernetHeader {
                 from: source,
                 to,
-                vlan: None,
+                vlan: crate::phone_switch::voice_tag(self.project, from),
                 ether_type: self.family.ether_type(),
             },
             payload,
@@ -295,7 +295,7 @@ impl<'a> Wire<'a> {
             };
             let Delivery {
                 from,
-                to,
+                mut to,
                 sent,
                 bytes,
                 kind,
@@ -315,7 +315,7 @@ impl<'a> Wire<'a> {
                 }
                 continue;
             }
-            let wire::Ethernet { header, body } =
+            let wire::Ethernet { mut header, body } =
                 wire::ethernet(&bytes).map_err(|_| DirectError::Frame)?;
             if header.ether_type != self.family.ether_type() {
                 return Err(DirectError::Frame);
@@ -329,6 +329,21 @@ impl<'a> Wire<'a> {
                 kind,
                 wire_bytes: bytes.len(),
             });
+            if crate::phone_switch::is_phone(self.project, to) {
+                let path = crate::phone_switch::classify(self.project, to, header.to, header.vlan);
+                if let Some(port) = path.forward
+                    && remaining > 0
+                    && let Err(DirectError::Scheduler) =
+                        self.emit(port, header, body, kind, remaining - 1)
+                {
+                    return Err(DirectError::Scheduler);
+                }
+                if !path.local {
+                    continue;
+                }
+                to.port = 0;
+                header.vlan = None;
+            }
             let profile = self
                 .project
                 .node(to.node)

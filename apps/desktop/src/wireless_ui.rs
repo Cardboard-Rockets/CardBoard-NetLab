@@ -4,8 +4,8 @@ use netlab_packet_core::{
     wireless::{EchoError, EchoReport, ExampleProof, JoinError, Medium},
 };
 use netlab_topology::{
-    Profile,
-    wireless::{Config, Ipv4, Lesson, NetworkName, Role},
+    EquipmentModel, Profile,
+    wireless::{Config, Ipv4, Lesson, NetworkName, Passphrase, Role},
 };
 use std::net::Ipv4Addr;
 
@@ -13,6 +13,7 @@ use std::net::Ipv4Addr;
 enum ConfigError {
     Name,
     Address,
+    Password,
     Stale,
     Device,
 }
@@ -23,6 +24,7 @@ struct Draft {
     name: String,
     ipv4: String,
     lesson: Lesson,
+    passphrase: String,
 }
 
 impl Draft {
@@ -36,6 +38,11 @@ impl Draft {
                 .and_then(|c| c.ipv4)
                 .map_or_else(String::new, format_address),
             lesson: original.as_ref().map_or(Lesson::Open, |c| c.lesson),
+            passphrase: original
+                .as_ref()
+                .and_then(|c| c.passphrase.as_ref())
+                .map_or("", Passphrase::as_str)
+                .into(),
             original,
         }
     }
@@ -49,6 +56,19 @@ impl Draft {
                 role,
                 network: NetworkName::new(&self.name).ok_or(ConfigError::Name)?,
                 lesson: self.lesson,
+                passphrase: if self.lesson == Lesson::Open || self.passphrase.is_empty() {
+                    if self.lesson != Lesson::Open
+                        && ws
+                            .topology
+                            .node(node)
+                            .is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint))
+                    {
+                        return Err(ConfigError::Password);
+                    }
+                    None
+                } else {
+                    Some(Passphrase::new(&self.passphrase).ok_or(ConfigError::Password)?)
+                },
                 ipv4: parse_address(&self.ipv4)?,
             })
         } else {
@@ -72,9 +92,16 @@ fn parse_address(input: &str) -> Result<Option<Ipv4>, ConfigError> {
     if input.is_empty() {
         return Ok(None);
     }
-    let (address, prefix) = input.split_once('/').ok_or(ConfigError::Address)?;
+    let (address, prefix) = input
+        .split_once('/')
+        .map_or((input, None), |(a, p)| (a, Some(p)));
     let address = address.parse().map_err(|_| ConfigError::Address)?;
-    let prefix = prefix.parse().map_err(|_| ConfigError::Address)?;
+    let prefix = prefix
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| ConfigError::Address)?
+        .or_else(|| crate::classful_prefix(address))
+        .ok_or(ConfigError::Address)?;
     Ipv4::new(address, prefix)
         .map(Some)
         .map_err(|_| ConfigError::Address)
@@ -150,11 +177,13 @@ impl Probe {
         self.clear_stale(ws);
         let tr = |en, ru| label(locale, en, ru);
         let ready = ws.topology.powered(node) == Some(true)
-            && ws
+            && (ws
                 .topology
                 .wireless(node, false)
                 .and_then(|c| c.ipv4)
                 .is_some()
+                || ws.dhcp_address(node).is_some()
+                || ws.topology.host_ipv4(node, false).is_some())
             && (role == Role::AccessPoint
                 || ws.wireless.access_point(&ws.topology, node).is_some());
         ui.separator();
@@ -187,12 +216,12 @@ impl Probe {
             {
                 self.run(ws, node);
             }
-            if role == Role::Client && ui.add_enabled(!self.target.trim().is_empty(), egui::Button::new(tr("Routed ping", "Ping через роутер"))).on_hover_text(tr("Uses a free AP router port as the simulated static radio LAN; no physical links are added.", "Свободный порт роутера служит виртуальной радиосетью; в схему кабели не добавляются.")).clicked() {
+            if role == Role::Client && ui.add_enabled(!self.target.trim().is_empty(), egui::Button::new(tr("Network ping", "Ping по сети"))).on_hover_text(tr("Uses the authenticated access point and packet pipeline; no physical links are added.", "Используется подключённая точка доступа и пакетный симулятор; кабели в схему не добавляются.")).clicked() {
                 use netlab_packet_core::wireless::RoutedError;
                 self.observation = None;
                 let result = match self.target.trim().parse::<Ipv4Addr>() {
                     Err(_) => tr("Invalid IPv4 address", "Некорректный IPv4").into(),
-                    Ok(target) => match ws.wireless.routed_cell(&ws.topology, node) {
+                    Ok(target) => match ws.wireless.routed_cell(&ws.leased_project(), node) {
                         Ok(cell) => match cell.echo(target) {
                             Ok(report) => match report.rtt {
                                 Some(rtt) => format!("{} {target}: RTT {} t, {} {}", tr("Reply from", "Ответ от"), rtt.0, report.trace.len(), tr("packet events", "событий пакетов")),
@@ -285,6 +314,7 @@ pub(super) struct Editor {
     matching: bool,
     join_error: Option<JoinError>,
     probe: Probe,
+    dhcp_result: Option<String>,
 }
 
 impl Editor {
@@ -296,6 +326,14 @@ impl Editor {
         locale: Locale,
     ) {
         let role = match ws.topology.node(node).map(|n| n.profile) {
+            Some(Profile::Bridge)
+                if ws
+                    .topology
+                    .node(node)
+                    .is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint)) =>
+            {
+                Role::AccessPoint
+            }
             Some(Profile::Computer) => Role::Client,
             Some(Profile::Router) => Role::AccessPoint,
             _ => return,
@@ -306,8 +344,8 @@ impl Editor {
             .default_open(true)
             .show(ui, |ui| {
                 ui.label(tr(
-                    "Offline lesson. No real radio or password.",
-                    "Учебный режим. Без реальной сети и пароля.",
+                    "Virtual Wi-Fi only. Use a lab-specific passphrase; it is saved in this project.",
+                    "Только виртуальный Wi-Fi. Используйте учебный пароль: он сохраняется в проекте.",
                 ));
                 ui.label(match role {
                     Role::Client => tr("Role: client", "Роль: клиент"),
@@ -324,8 +362,13 @@ impl Editor {
                         if role == Role::Client {
                             ui.separator();
                             self.connection(ui, ws, node, locale);
+                        } else if ws.topology.node(node).is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint)) {
+                            ui.separator();
+                            let associated = ws.topology.nodes().filter(|(client, _)| ws.wireless.access_point(&ws.topology, *client) == Some(node)).count();
+                            ui.label(format!("{}: {associated}", tr("Associated clients", "Подключённые клиенты")));
+                            ui.label(format!("{}: {}", tr("Ethernet uplink", "Проводной порт"), if ws.topology.link_state(netlab_topology::Endpoint { node, port: 0 }) == Some(netlab_topology::LinkState::Up) { tr("connected", "подключён") } else { tr("disconnected", "не подключён") }));
                         }
-                        if ws.topology.wireless(node, false).is_some() {
+                        if ws.topology.wireless(node, false).is_some() && ws.topology.node(node).is_none_or(|n| n.model != Some(EquipmentModel::WirelessAccessPoint)) {
                             self.probe.show(ui, ws, node, role, locale);
                         }
                     });
@@ -366,16 +409,27 @@ impl Editor {
                     .char_limit(32)
                     .desired_width(160.0),
             );
-            ui.label(tr(
-                "Radio IPv4/prefix (optional)",
-                "IPv4/префикс Wi-Fi (необязательно)",
-            ));
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.ipv4)
-                    .hint_text("192.0.2.11/24")
-                    .char_limit(18)
-                    .desired_width(160.0),
-            );
+            if ws
+                .topology
+                .node(node)
+                .is_none_or(|n| n.model != Some(EquipmentModel::WirelessAccessPoint))
+            {
+                ui.label(tr(
+                    "Radio IPv4/prefix (optional)",
+                    "IPv4/префикс Wi-Fi (необязательно)",
+                ));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut draft.ipv4)
+                            .hint_text("192.0.2.11/24")
+                            .char_limit(18)
+                            .desired_width(160.0),
+                    )
+                    .lost_focus()
+                {
+                    crate::autofill_ipv4_prefix(&mut draft.ipv4);
+                }
+            }
             egui::ComboBox::from_id_salt(("wireless-mode", node.get()))
                 .selected_text(lesson_name(draft.lesson, locale))
                 .show_ui(ui, |ui| {
@@ -383,6 +437,18 @@ impl Editor {
                         ui.selectable_value(&mut draft.lesson, lesson, lesson_name(lesson, locale));
                     }
                 });
+            if draft.lesson != Lesson::Open {
+                ui.label(tr(
+                    "Lab passphrase (8–63 bytes)",
+                    "Учебный пароль (8–63 байта)",
+                ));
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.passphrase)
+                        .password(true)
+                        .char_limit(63)
+                        .desired_width(160.0),
+                );
+            }
         }
         let mut reset = false;
         ui.horizontal_wrapped(|ui| {
@@ -422,6 +488,7 @@ impl Editor {
                         "Введите непустое имя до 32 байт UTF-8 без управляющих символов.",
                     ),
                     ConfigError::Address => tr("Enter a host IPv4/prefix such as 192.0.2.11/24 or leave it blank.", "Введите IPv4 узла с префиксом, например 192.0.2.11/24, или оставьте поле пустым."),
+                    ConfigError::Password => tr("Enter a lab passphrase of 8–63 bytes.", "Введите учебный пароль от 8 до 63 байт."),
                     ConfigError::Stale => tr(
                         "Running settings changed. Reload before applying.",
                         "Текущие настройки изменились. Сбросьте форму перед применением.",
@@ -449,8 +516,52 @@ impl Editor {
                 tr("Connected to", "Подключено к"),
                 device_label(ws, ap)
             ));
+            if ws
+                .topology
+                .node(ap)
+                .is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint))
+            {
+                if !ws.topology.is_port_free(netlab_topology::Endpoint {
+                    node: client,
+                    port: 0,
+                }) {
+                    ui.label(tr(
+                        "Disconnect Ethernet to use Wi-Fi.",
+                        "Отключите Ethernet, чтобы использовать Wi-Fi.",
+                    ));
+                } else {
+                    if let Some(lease) = ws.dhcp_address(client) {
+                        ui.label(format!(
+                            "IPv4 (DHCP): {}/{}",
+                            lease.lease.address, lease.prefix
+                        ));
+                    }
+                    if ui
+                        .button(tr(
+                            "Obtain IP address automatically (DHCP)",
+                            "Получить IP автоматически (DHCP)",
+                        ))
+                        .clicked()
+                    {
+                        self.dhcp_result = Some(if ws.auto_ipv4(client, true) {
+                            ws.acquire_ipv4(client)
+                                .map(|_| {
+                                    tr("DHCP address received", "IP получен по DHCP").to_owned()
+                                })
+                                .unwrap_or_else(|e| e.message(locale))
+                        } else {
+                            tr("Cannot enable DHCP", "Не удалось включить DHCP").to_owned()
+                        });
+                    }
+                    if let Some(result) = &self.dhcp_result {
+                        ui.label(result);
+                    }
+                }
+            }
             if ui.button(tr("Disconnect", "Отключиться")).clicked() {
                 ws.wireless.disconnect(client);
+                ws.refresh_dhcp_runtime();
+                self.dhcp_result = None;
             }
             return;
         }
@@ -475,8 +586,8 @@ impl Editor {
         }
         if points.is_empty() {
             ui.label(tr(
-                "Enable an access point on a virtual router first.",
-                "Сначала включите точку доступа на виртуальном роутере.",
+                "Add and enable an access point first.",
+                "Сначала добавьте и включите точку доступа.",
             ));
             return;
         }
@@ -489,7 +600,17 @@ impl Editor {
             .show_ui(ui, |ui| {
                 for ap in points {
                     if ui
-                        .selectable_value(&mut self.target, Some(ap), device_label(ws, ap))
+                        .selectable_value(
+                            &mut self.target,
+                            Some(ap),
+                            format!(
+                                "{} · {}",
+                                device_label(ws, ap),
+                                ws.topology
+                                    .wireless(ap, false)
+                                    .map_or("", |cfg| cfg.network.as_str())
+                            ),
+                        )
                         .changed()
                     {
                         self.join_error = None;
@@ -497,7 +618,13 @@ impl Editor {
                     }
                 }
             });
+        let dedicated = self
+            .target
+            .and_then(|id| ws.topology.node(id))
+            .is_some_and(|n| n.model == Some(EquipmentModel::WirelessAccessPoint));
         if lesson != Lesson::Open
+            && !dedicated
+            && config.passphrase.is_none()
             && ui
                 .checkbox(
                     &mut self.matching,
@@ -521,6 +648,9 @@ impl Editor {
                 _ => ExampleProof::Incorrect,
             };
             self.join_error = ws.wireless.join(&ws.topology, client, ap, proof).err();
+            if self.join_error.is_none() {
+                ws.refresh_dhcp_runtime();
+            }
         }
         if let Some(error) = self.join_error {
             ui.colored_label(
@@ -540,8 +670,8 @@ impl Editor {
                         "Учебные режимы не совпадают.",
                     ),
                     JoinError::ExampleRejected => tr(
-                        "The classroom example did not match.",
-                        "Учебный пример не совпал.",
+                        "The passphrase or classroom example did not match.",
+                        "Пароль или учебный пример не совпал.",
                     ),
                     JoinError::AlreadyAssociated => tr(
                         "Disconnect from the current access point first.",
@@ -679,6 +809,141 @@ mod tests {
             Err(ConfigError::Stale)
         );
     }
+    #[test]
+    fn dedicated_ap_authentication_dhcp_and_bidirectional_packet_forwarding() {
+        use netlab_topology::{Applied, Command, DhcpPool, Endpoint, HostIpv4, Position};
+        let mut ws = Workspace::new();
+        let Applied::NodeAdded(ap) = ws
+            .topology
+            .apply(Command::AddModel {
+                model: EquipmentModel::WirelessAccessPoint,
+                name: "Lab AP".into(),
+                position: Position { x: 0, y: 0 },
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(ws.topology.node(ap).unwrap().ports().iter().count(), 1);
+        assert!(ws.add(Kind::Pc));
+        let client = ws.selected.unwrap();
+        assert!(ws.add(Kind::Pc));
+        let rejected = ws.selected.unwrap();
+        assert!(ws.add(Kind::Server));
+        let server = ws.selected.unwrap();
+        let end = |node| Endpoint { node, port: 0 };
+        ws.topology
+            .apply(Command::Connect {
+                a: end(ap),
+                b: end(server),
+                cable: None,
+            })
+            .unwrap();
+        let ip = |last| Ipv4Addr::new(192, 168, 31, last);
+        ws.topology
+            .set_running_host_ipv4(server, Some(HostIpv4::new(ip(2), 24).unwrap()))
+            .unwrap();
+        ws.topology
+            .set_running_dhcp_pool(
+                end(server),
+                Some(DhcpPool::new(ip(10), 24, 5, None, Some(ip(2)), &[]).unwrap()),
+            )
+            .unwrap();
+        let name = netlab_topology::DnsName::parse("lab.test").unwrap();
+        let record = netlab_topology::DnsRecord {
+            address: ip(2),
+            ttl: 60,
+        };
+        let mut dns = netlab_topology::DnsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(dns.zone.put(name.clone(), record));
+        ws.topology
+            .set_running_dns_config(server, Some(dns))
+            .unwrap();
+        for (id, role, ssid, password) in [
+            (ap, Role::AccessPoint, "Lab", "lab-password"),
+            (client, Role::Client, "Lab", "lab-password"),
+            (rejected, Role::Client, "Other", "bad-password"),
+        ] {
+            let mut draft = Draft::load(&ws, id);
+            draft.enabled = true;
+            draft.name = ssid.into();
+            draft.lesson = Lesson::Wpa2;
+            draft.passphrase = password.into();
+            draft.apply(&mut ws, id, role).unwrap();
+        }
+        assert!(ws.auto_ipv4(client, true));
+        assert!(ws.auto_ipv4(rejected, true));
+        assert_eq!(
+            ws.wireless
+                .join(&ws.topology, rejected, ap, ExampleProof::Matching),
+            Err(JoinError::NetworkMismatch)
+        );
+        let mut draft = Draft::load(&ws, rejected);
+        draft.name = "Lab".into();
+        draft.apply(&mut ws, rejected, Role::Client).unwrap();
+        assert_eq!(
+            ws.wireless
+                .join(&ws.topology, rejected, ap, ExampleProof::Matching),
+            Err(JoinError::ExampleRejected)
+        );
+        ws.wireless
+            .join(&ws.topology, client, ap, ExampleProof::Incorrect)
+            .unwrap();
+        ws.acquire_ipv4(client).unwrap();
+        let lease = ws.dhcp_address(client).unwrap().lease.address;
+        assert_eq!(lease, ip(10));
+        assert_eq!(
+            ws.lookup_dns(client, &name).unwrap(),
+            netlab_packet_core::dns::Outcome::Address(record)
+        );
+        assert!(ws.acquire_ipv4(rejected).is_err());
+        assert_eq!(ws.topology.links().count(), 1);
+        assert!(ws.topology.host_ipv4(client, false).is_none());
+        let cell = ws
+            .wireless
+            .routed_cell(&ws.leased_project(), client)
+            .unwrap();
+        assert!(cell.echo(ip(2)).unwrap().rtt.is_some());
+        assert!(
+            netlab_packet_core::project_echo(&ws.bridged_project(), server, lease)
+                .unwrap()
+                .rtt
+                .is_some()
+        );
+        assert!(ws.wireless.disconnect(client));
+        ws.refresh_dhcp_runtime();
+        assert!(ws.dhcp_address(client).is_none());
+        assert!(
+            ws.wireless
+                .routed_cell(&ws.leased_project(), client)
+                .is_err()
+        );
+        ws.topology.copy_running_to_startup(ap).unwrap();
+        let bytes = netlab_project_format::write_to(std::io::Cursor::new(Vec::new()), &ws.topology)
+            .unwrap()
+            .into_inner();
+        let reopened = netlab_project_format::read_from(std::io::Cursor::new(bytes))
+            .unwrap()
+            .project;
+        assert_eq!(reopened, ws.topology);
+        assert_eq!(
+            reopened.node(ap).unwrap().model,
+            Some(EquipmentModel::WirelessAccessPoint)
+        );
+        assert!(reopened.wireless(ap, true).unwrap().passphrase.is_some());
+        let ctx = egui::Context::default();
+        for locale in [Locale::Ru, Locale::En] {
+            let mut editor = Editor::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, &mut ws, ap, locale));
+            });
+            assert!(!out.shapes.is_empty());
+        }
+    }
+
     #[test]
     fn bilingual_narrow_panels_render_without_mutating_settings() {
         let mut ws = Workspace::new();

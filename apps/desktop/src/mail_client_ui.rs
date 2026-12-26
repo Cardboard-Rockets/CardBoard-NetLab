@@ -187,10 +187,11 @@ impl Editor {
             self.invalidate_view();
             self.revision = Some(workspace.revision);
         }
+        let connected = workspace.service_component(pc);
         let servers: Vec<_> = workspace
             .topology
             .nodes()
-            .filter(|(_, node)| node.profile == Profile::Server)
+            .filter(|(id, node)| connected.contains(id) && node.profile == Profile::Server)
             .filter_map(|(id, node)| {
                 let ip = workspace.topology.host_ipv4(id, false)?;
                 workspace.topology.mail_config(id, false)?;

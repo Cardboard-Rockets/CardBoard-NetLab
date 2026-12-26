@@ -8,7 +8,10 @@ use netlab_topology::{
     HostIpv4, Medium, NodeId, Profile, Project,
     voip::{Config, ControllerAddress, Extension, Lesson},
 };
-use std::{collections::BTreeMap, net::Ipv4Addr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+};
 
 mod calls;
 mod provisioning;
@@ -105,7 +108,7 @@ impl Directory {
             return None;
         };
         let target = settings.peer_for(extension)?;
-        let remote = self.controller_at(target.get()).ok()?;
+        let remote = self.controller_at(controller, target.get()).ok()?;
         if remote.node == controller
             || self.project.powered(remote.node) != Some(true)
             || self.project.enabled(remote, false) != Some(true)
@@ -128,7 +131,7 @@ impl Directory {
         phone: NodeId,
         destination: Ipv4Addr,
     ) -> Option<Result<ProvisionedPhone, RegistrationError>> {
-        let endpoint = self.controller_at(destination).ok()?;
+        let endpoint = self.controller_at(phone, destination).ok()?;
         let Config::Cme { settings } = self.project.voip(endpoint.node, false)? else {
             return None;
         };
@@ -304,15 +307,17 @@ impl Directory {
         } = settings;
         let phone_address = phone_ip.address();
         let controller_address = controller.get();
+        let island = physical_island(&self.project, phone);
         if phone_address == controller_address
             || hosts.iter().any(|host| {
                 host.port.node != phone
+                    && island.contains(&host.port.node)
                     && (host.address == phone_address || host.address == controller_address)
             })
         {
             return Err(RegistrationError::AddressConflict);
         }
-        let endpoint = self.controller_at(controller_address)?;
+        let endpoint = self.controller_at(phone, controller_address)?;
         if self.project.powered(endpoint.node) != Some(true)
             || self.project.enabled(endpoint, false) != Some(true)
         {
@@ -397,15 +402,26 @@ impl Directory {
         Ok(registration)
     }
 
-    fn controller_at(&self, address: Ipv4Addr) -> Result<Endpoint, RegistrationError> {
+    fn controller_at(
+        &self,
+        origin: NodeId,
+        address: Ipv4Addr,
+    ) -> Result<Endpoint, RegistrationError> {
+        // Only a candidate namespace filter: actual registration still requires
+        // the ARP reply over the packet engine, and calls require UDP delivery.
+        // Separate disconnected worksheet diagrams may reuse IPv4 addresses.
+        let island = physical_island(&self.project, origin);
         if self.project.nodes().any(|(id, _)| {
-            self.project
-                .host_ipv4(id, false)
-                .is_some_and(|other| other.address() == address)
+            island.contains(&id)
+                && self
+                    .project
+                    .host_ipv4(id, false)
+                    .is_some_and(|other| other.address() == address)
         }) {
             return Err(RegistrationError::AddressConflict);
         }
         let mut selected = None;
+        let mut found_elsewhere = false;
         for (id, router) in self
             .project
             .nodes()
@@ -418,14 +434,49 @@ impl Directory {
                         .project
                         .interface_ipv4(endpoint, false)
                         .is_some_and(|ip| ip.address() == address)
-                    && selected.replace(endpoint).is_some()
                 {
-                    return Err(RegistrationError::ControllerAmbiguous);
+                    if island.contains(&id) {
+                        if selected.replace(endpoint).is_some() {
+                            return Err(RegistrationError::ControllerAmbiguous);
+                        }
+                    } else {
+                        found_elsewhere = true;
+                    }
                 }
             }
         }
-        selected.ok_or(RegistrationError::ControllerMissing)
+        selected.ok_or(if found_elsewhere {
+            RegistrationError::Unreachable
+        } else {
+            RegistrationError::ControllerMissing
+        })
     }
+}
+
+/// Partition address namespaces by physical data connectivity; do not infer
+/// packet success from this graph (VLANs, shutdown, MTU and routes are evaluated
+/// separately by the simulator).
+fn physical_island(project: &Project, origin: NodeId) -> BTreeSet<NodeId> {
+    let mut found = BTreeSet::from([origin]);
+    let mut pending = vec![origin];
+    while let Some(node) = pending.pop() {
+        for (_, link) in project.links().filter(|(_, l)| l.medium != Medium::Console) {
+            let [a, b] = link.ends;
+            let neighbor = if a.node == node {
+                Some(b.node)
+            } else if b.node == node {
+                Some(a.node)
+            } else {
+                None
+            };
+            if let Some(neighbor) = neighbor
+                && found.insert(neighbor)
+            {
+                pending.push(neighbor);
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]

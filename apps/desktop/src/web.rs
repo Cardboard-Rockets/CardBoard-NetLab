@@ -25,6 +25,7 @@ impl Workspace {
         true
     }
 
+    #[cfg(test)]
     fn visit(&self, id: NodeId, url: &http::Url) -> http::Visit {
         let client = Endpoint { node: id, port: 0 };
         let project = self.service_project();
@@ -36,21 +37,118 @@ impl Workspace {
     }
 }
 
+mod render;
+
 #[derive(Default)]
 pub(crate) struct SiteEditor {
     initialized: bool,
     path: String,
     body: String,
+    binary: bool,
     error: Option<EditError>,
+    notice: Option<String>,
 }
 
 enum EditError {
     Path,
     File(FileError),
     Service,
+    Import,
+    Collision,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_selected(path: &std::path::Path) -> Result<Vec<u8>, EditError> {
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| EditError::Import)?;
+    if !metadata.file_type().is_file() {
+        return Err(EditError::Import);
+    }
+    if metadata.len() > MAX_PAGE_BYTES as u64 {
+        return Err(EditError::File(FileError::FileTooLarge));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| EditError::Import)?
+        .take(MAX_PAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| EditError::Import)?;
+    if bytes.len() > MAX_PAGE_BYTES {
+        return Err(EditError::File(FileError::FileTooLarge));
+    }
+    Ok(bytes)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn import_folder(
+    root: &std::path::Path,
+    files: &mut netlab_topology::http::Vfs,
+) -> Result<usize, EditError> {
+    fn walk(
+        root: &std::path::Path,
+        folder: &std::path::Path,
+        depth: usize,
+        files: &mut netlab_topology::http::Vfs,
+        count: &mut usize,
+    ) -> Result<(), EditError> {
+        if depth > 16 {
+            return Err(EditError::Import);
+        }
+        for entry in std::fs::read_dir(folder).map_err(|_| EditError::Import)? {
+            let entry = entry.map_err(|_| EditError::Import)?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|_| EditError::Import)?;
+            // Never recurse into an imported symlink or special file, nor
+            // accidentally collect hidden OS/project metadata.
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if kind.is_symlink() {
+                return Err(EditError::Import);
+            }
+            if kind.is_dir() {
+                walk(root, &path, depth + 1, files, count)?;
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(EditError::Import);
+            }
+            if *count >= netlab_topology::http::MAX_WEB_FILES {
+                return Err(EditError::File(FileError::TooManyFiles));
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| EditError::Import)?
+                .to_str()
+                .ok_or(EditError::Path)?;
+            let virtual_path = Path::from_relative_filename(relative).ok_or(EditError::Path)?;
+            if files.asset(&virtual_path).is_some() {
+                return Err(EditError::Collision);
+            }
+            files
+                .put_bytes(virtual_path, read_selected(&path)?)
+                .map_err(EditError::File)?;
+            *count += 1;
+        }
+        Ok(())
+    }
+    let mut count = 0;
+    walk(root, root, 0, files, &mut count)?;
+    Ok(count)
 }
 
 impl SiteEditor {
+    fn open(&mut self, config: &Config, path: &Path) {
+        self.path = path.as_str().into();
+        let asset = config.files.asset(path);
+        self.binary = asset.is_some_and(|asset| asset.text().is_none());
+        self.body = asset
+            .and_then(|asset| asset.text())
+            .unwrap_or_default()
+            .into();
+        self.error = None;
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -66,12 +164,7 @@ impl SiteEditor {
             .unwrap_or_default();
         if !self.initialized {
             self.initialized = true;
-            self.path = "/index.html".into();
-            self.body = config
-                .files
-                .get(&Path::parse(&self.path).unwrap())
-                .unwrap_or_default()
-                .into();
+            self.open(&config, &Path::parse("/index.html").unwrap());
         }
         ui.heading(tr("HTTP service", "Служба HTTP"));
         if ui
@@ -81,57 +174,156 @@ impl SiteEditor {
         {
             self.error = Some(EditError::Service);
         }
-        egui::ComboBox::from_id_salt(("web-files", node.get()))
-            .selected_text(tr("Open a virtual file", "Открыть виртуальный файл"))
-            .show_ui(ui, |ui| {
-                for (path, body) in config.files.iter() {
+        ui.weak(tr("Files are stored in the simulated server. Use relative paths or /assets/... in HTML and CSS.","Файлы хранятся в виртуальном сервере. Используйте относительные пути или /assets/... в HTML и CSS."));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(tr("New text file", "Новый текстовый файл"))
+                .clicked()
+            {
+                self.path = "/new.html".into();
+                self.body.clear();
+                self.binary = false;
+                self.error = None;
+                self.notice = None;
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                if ui.button(tr("Import file…", "Импорт файла…")).clicked()
+                    && let Some(local) = rfd::FileDialog::new().pick_file()
+                {
+                    let result = (|| {
+                        let filename = local
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .ok_or(EditError::Path)?;
+                        let path = Path::from_relative_filename(filename).ok_or(EditError::Path)?;
+                        if config.files.asset(&path).is_some() {
+                            return Err(EditError::Collision);
+                        }
+                        config
+                            .files
+                            .put_bytes(path.clone(), read_selected(&local)?)
+                            .map_err(EditError::File)?;
+                        if !workspace.update_site(node, config.clone()) {
+                            return Err(EditError::Service);
+                        }
+                        self.open(&config, &path);
+                        Ok(())
+                    })();
+                    self.error = result.err();
+                }
+                if ui
+                    .button(tr("Import into path…", "Импорт в указанный путь…"))
+                    .clicked()
+                    && let Some(local) = rfd::FileDialog::new().pick_file()
+                {
+                    let result = (|| {
+                        let path = Path::parse(&self.path).ok_or(EditError::Path)?;
+                        if config.files.asset(&path).is_some() {
+                            return Err(EditError::Collision);
+                        }
+                        config
+                            .files
+                            .put_bytes(path.clone(), read_selected(&local)?)
+                            .map_err(EditError::File)?;
+                        if !workspace.update_site(node, config.clone()) {
+                            return Err(EditError::Service);
+                        }
+                        self.open(&config, &path);
+                        Ok(())
+                    })();
+                    self.error = result.err();
+                }
+                if ui
+                    .button(tr("Import website folder…", "Импорт папки сайта…"))
+                    .clicked()
+                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                {
+                    let result = (|| {
+                        let count = import_folder(&folder, &mut config.files)?;
+                        if !workspace.update_site(node, config.clone()) {
+                            return Err(EditError::Service);
+                        }
+                        self.open(&config, &Path::parse("/index.html").unwrap());
+                        self.notice = Some(format!(
+                            "{}: {count}",
+                            tr("Imported files", "Импортировано файлов")
+                        ));
+                        Ok(())
+                    })();
+                    self.error = result.err();
+                }
+            }
+        });
+        self.feedback(ui, locale);
+        ui.separator();
+        ui.strong(tr("Site files", "Файлы сайта"));
+        egui::ScrollArea::vertical()
+            .id_salt(("http-file-list", node.get()))
+            .max_height(150.0)
+            .show(ui, |ui| {
+                for (path, asset) in config.files.entries() {
                     if ui
-                        .selectable_label(path.as_str() == self.path, path.as_str())
+                        .selectable_label(
+                            path.as_str() == self.path,
+                            format!(
+                                "{}  ·  {} B  ·  {}",
+                                path.as_str(),
+                                asset.len(),
+                                path.content_type()
+                            ),
+                        )
                         .clicked()
                     {
-                        self.path = path.as_str().into();
-                        self.body = body.into();
-                        self.error = None;
+                        self.open(&config, path);
                     }
                 }
             });
         ui.horizontal(|ui| {
-            ui.label(tr("Path", "Путь"));
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.path)
-                        .desired_width(220.0)
-                        .char_limit(96),
-                )
-                .changed()
-            {
-                self.error = None;
-            }
+            ui.label(tr("Virtual path", "Виртуальный путь"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.path)
+                    .desired_width(220.0)
+                    .char_limit(netlab_topology::http::MAX_PATH_BYTES),
+            );
         });
-        if ui
-            .add(
-                egui::TextEdit::multiline(&mut self.body)
-                    .code_editor()
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(MAX_PAGE_BYTES),
-            )
-            .changed()
-        {
-            self.error = None;
+        if self.binary {
+            ui.weak(tr("Binary asset. Its original bytes are preserved; delete/import a new asset to replace it.","Бинарный ресурс. Исходные байты сохранены; для замены удалите и импортируйте новый файл."));
+        } else {
+            // No arbitrary character limit; model-level UTF-8 byte limit
+            // applies on save, independently of character count.
+            egui::ScrollArea::vertical()
+                .id_salt(("http-source-editor", node.get()))
+                .max_height(240.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.body)
+                            .code_editor()
+                            .desired_rows(12)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
         }
-        ui.weak(format!(
-            "{}/{} {}",
-            self.body.len(),
-            MAX_PAGE_BYTES,
-            tr(
-                "bytes · HTML or TXT · 8 files",
-                "байт · HTML или TXT · 8 файлов"
-            )
-        ));
         let path = Path::parse(&self.path);
+        let count = config.files.entries().count();
+        ui.weak(format!(
+            "{} B · {}/{} {} · {:.2} / {} MiB",
+            self.body.len(),
+            count,
+            netlab_topology::http::MAX_WEB_FILES,
+            tr("files", "файлов"),
+            config.files.total_bytes() as f32 / (1024.0 * 1024.0),
+            netlab_topology::http::MAX_SERVER_BYTES / (1024 * 1024)
+        ));
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("Save page", "Сохранить страницу")).clicked() {
+            if ui
+                .add_enabled(
+                    !self.binary,
+                    egui::Button::new(tr("Save file", "Сохранить файл")),
+                )
+                .clicked()
+            {
                 self.error = (|| {
                     let path = path.clone().ok_or(EditError::Path)?;
                     config
@@ -147,50 +339,71 @@ impl SiteEditor {
             }
             if ui
                 .add_enabled(
-                    path.as_ref()
-                        .is_some_and(|p| p.as_str() != "/" && config.files.get(p).is_some()),
-                    egui::Button::new(tr("Delete", "Удалить")),
+                    path.as_ref().is_some_and(|path| {
+                        !path.as_str().ends_with('/') && config.files.asset(path).is_some()
+                    }),
+                    egui::Button::new(tr("Delete file", "Удалить файл")),
                 )
                 .clicked()
                 && let Some(path) = path
             {
                 config.files.remove(&path);
-                if workspace.update_site(node, config) {
+                if workspace.update_site(node, config.clone()) {
                     self.body.clear();
+                    self.binary = false;
                     self.error = None;
                 } else {
                     self.error = Some(EditError::Service);
                 }
             }
         });
+        self.feedback(ui, locale);
+    }
+    fn feedback(&self, ui: &mut egui::Ui, locale: Locale) {
+        let tr = |a, b| label(locale, a, b);
+        if let Some(notice) = &self.notice {
+            ui.label(notice);
+        }
         if let Some(error) = &self.error {
-            let msg = match error {
+            let message = match error {
                 EditError::Path => tr(
-                    "Enter a path such as /index.html.",
-                    "Введите путь, например /index.html.",
+                    "Use a safe virtual path (e.g. /assets/logo.png); no traversal or URL query.",
+                    "Укажите безопасный виртуальный путь (например /assets/logo.png) без выхода за корень и параметров URL.",
                 ),
                 EditError::File(FileError::UnsupportedExtension) => tr(
-                    "Use .html, .htm or .txt.",
-                    "Используйте .html, .htm или .txt.",
+                    "Root / is not a file; create /index.html.",
+                    "Корень / не файл; создайте /index.html.",
                 ),
                 EditError::File(FileError::InvalidText) => tr(
-                    "The file contains unsupported control characters.",
-                    "В файле есть недопустимые управляющие символы.",
+                    "Invalid text control characters.",
+                    "Недопустимые управляющие символы.",
                 ),
                 EditError::File(FileError::FileTooLarge) => tr(
-                    "The file exceeds 1200 bytes.",
-                    "Размер файла превышает 1200 байт.",
+                    "The file exceeds the 8 MiB project byte limit.",
+                    "Размер файла превышает 8 МиБ.",
                 ),
                 EditError::File(FileError::TooManyFiles) => tr(
-                    "The server already has eight files.",
-                    "На сервере уже восемь файлов.",
+                    "The server already has 256 files.",
+                    "На сервере уже 256 файлов.",
+                ),
+                EditError::File(FileError::StorageFull) => tr(
+                    "The server's 16 MiB storage is full.",
+                    "Хранилище сервера (16 МиБ) заполнено.",
                 ),
                 EditError::Service => tr(
-                    "The HTTP change was not applied.",
-                    "Не удалось применить настройки HTTP.",
+                    "The HTTP change was not applied; check project storage capacity.",
+                    "Не удалось применить HTTP: проверьте свободное место проекта.",
+                ),
+                EditError::Import => tr(
+                    "Cannot import the selected file/folder (symbolic links and special files are not allowed).",
+                    "Не удалось импортировать файл/папку (символьные ссылки и специальные файлы запрещены).",
+                ),
+                EditError::Collision => tr(
+                    "A file already exists at the virtual path. Delete it first or choose another path.",
+                    "На виртуальном пути уже есть файл. Сначала удалите его или укажите другой путь.",
                 ),
             };
-            ui.colored_label(ui.visuals().error_fg_color, msg);
+            ui.colored_label(ui.visuals().error_fg_color, message);
         }
     }
 }
@@ -200,10 +413,97 @@ pub(crate) struct Browser {
     input: String,
     last: Option<String>,
     result: Option<Result<http::Visit, ()>>,
+    document: Option<render::Document>,
+    render: render::RenderState,
+    worker: Option<PageWorker>,
     wan: crate::wan::Browser,
 }
 
+struct PageWorker {
+    revision: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    receiver: std::sync::mpsc::Receiver<(http::Visit, Option<render::Document>)>,
+}
+impl Drop for PageWorker {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Browser {
+    pub(crate) fn cancel(&mut self) {
+        self.worker = None;
+        self.render.reset();
+    }
+
+    fn start(&mut self, workspace: &Workspace, node: NodeId) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        self.cancel();
+        self.result = None;
+        self.document = None;
+        let Some(url) = http::Url::parse(self.input.trim()) else {
+            self.result = Some(Err(()));
+            return;
+        };
+        self.last = Some(url.as_string());
+        let project = workspace.service_project();
+        let resolver = workspace
+            .dhcp_address(node)
+            .and_then(|lease| lease.dns)
+            .or_else(|| workspace.topology.host_dns(node, false));
+        let client = Endpoint { node, port: 0 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let spawn = std::thread::Builder::new()
+            .name("netlab-virtual-http".into())
+            .spawn(move || {
+                let cancelled = || token.load(Ordering::Acquire);
+                let visit = http::browse_cancelable(&project, client, &url, resolver, &cancelled);
+                let document = render::Document::from_result(url, &visit, |resource| {
+                    http::browse_cancelable(&project, client, resource, resolver, &cancelled)
+                });
+                if !cancelled() {
+                    let _ = sender.send((visit, document));
+                }
+            });
+        if spawn.is_ok() {
+            self.worker = Some(PageWorker {
+                revision: workspace.revision,
+                cancel,
+                receiver,
+            });
+        } else {
+            self.result = Some(Err(()));
+        }
+    }
+
+    fn poll(&mut self, workspace: &Workspace) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        if worker.revision != workspace.revision {
+            self.cancel();
+            return;
+        }
+        match worker.receiver.try_recv() {
+            Ok((visit, document)) => {
+                self.result = Some(Ok(visit));
+                self.document = document;
+                self.worker = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.worker = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -227,8 +527,8 @@ impl Browser {
         let tr = |a, b| label(locale, a, b);
         ui.heading(tr("Virtual web browser", "Виртуальный браузер"));
         ui.weak(tr(
-            "Only sites inside this project. No external resources or scripts.",
-            "Только сайты внутри проекта. Внешние ресурсы и скрипты не загружаются.",
+            "Virtual static pages, CSS, images and audio. No external resources, scripts or host URLs.",
+            "Виртуальные статические страницы, CSS, изображения и аудио. Внешние ресурсы, скрипты и ссылки хоста не выполняются.",
         ));
         let mut go = false;
         let mut reload = false;
@@ -252,34 +552,43 @@ impl Browser {
             if reload && let Some(last) = &self.last {
                 self.input.clone_from(last);
             }
-            self.result = Some(
-                http::Url::parse(self.input.trim())
-                    .map(|url| {
-                        self.last = Some(self.input.trim().into());
-                        workspace.visit(node, &url)
-                    })
-                    .ok_or(()),
-            );
+            self.start(workspace, node);
+        }
+        self.poll(workspace);
+        if self.worker.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(tr(
+                    "Loading through virtual network…",
+                    "Загрузка через виртуальную сеть…",
+                ));
+                if ui.button(tr("Cancel", "Отмена")).clicked() {
+                    self.cancel();
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
         }
         // A normal virtual page must stay above the optional real-network
         // controls. The whole app scrolls if either section grows.
         ui.separator();
-        self.show_virtual_result(ui, workspace, node, locale);
+        if let Some(target) = self.show_virtual_result(ui, workspace, node, locale) {
+            self.input = target;
+            self.start(workspace, node);
+        }
         ui.separator();
         self.wan.show(ui, workspace, node, locale);
     }
 
     fn show_virtual_result(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         workspace: &Workspace,
         node: NodeId,
         locale: Locale,
-    ) {
+    ) -> Option<String> {
         let tr = |a, b| label(locale, a, b);
-        let Some(result) = &self.result else {
-            return;
-        };
+        let result = self.result.as_ref()?;
         let Ok(visit) = result else {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -288,8 +597,20 @@ impl Browser {
                     "Введите адрес HTTP, например http://lab.test.",
                 ),
             );
-            return;
+            return None;
         };
+        if self.document.is_none()
+            && let Some(url) = http::Url::parse(self.last.as_deref().unwrap_or(&self.input))
+        {
+            self.document = render::Document::from_result(url, visit, |_| http::Visit {
+                dns: None,
+                tcp: None,
+                result: Err(http::Failure::Cancelled),
+                resource: None,
+                transactions: 0,
+            });
+        }
+        let mut navigate = None;
         match &visit.result {
             Ok(page) => {
                 let status = match page.status {
@@ -298,26 +619,26 @@ impl Browser {
                     _ => "400 Bad Request",
                 };
                 ui.label(egui::RichText::new(status).strong());
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        if page.html {
-                            for (heading, text) in inert_html(&page.body) {
-                                if heading {
-                                    ui.heading(text);
-                                } else {
-                                    ui.label(text);
-                                }
-                            }
-                        } else if page.status == 404 {
-                            ui.label(tr(
-                                "File not found on the virtual server.",
-                                "Файл не найден на виртуальном сервере.",
-                            ));
-                        } else {
-                            ui.label(&page.body);
-                        }
-                    });
+                if let Some(document) = &self.document {
+                    navigate = document.show(ui, &mut self.render, locale);
+                } else if page.status == 404 {
+                    ui.label(tr(
+                        "File not found on the virtual server.",
+                        "Файл не найден на виртуальном сервере.",
+                    ));
+                } else if let Some(resource) = &visit.resource {
+                    ui.small(format!(
+                        "{} · {} B · {} TCP",
+                        resource.mime,
+                        resource.bytes.len(),
+                        visit.transactions
+                    ));
+                    if !page.body.is_empty() {
+                        ui.label(&page.body);
+                    }
+                } else {
+                    ui.label(&page.body);
+                }
             }
             Err(error) => {
                 let message = match error {
@@ -353,6 +674,7 @@ impl Browser {
                         "TCP: destination unreachable. Check IPv4 and links.",
                         "TCP: узел недоступен. Проверьте IPv4 и соединения.",
                     ),
+                    http::Failure::Cancelled => tr("Request cancelled.", "Запрос отменён."),
                     http::Failure::InvalidResponse => tr(
                         "HTTP: invalid virtual response.",
                         "HTTP: некорректный виртуальный ответ.",
@@ -411,6 +733,7 @@ impl Browser {
                         }
                     });
             });
+        navigate
     }
 }
 
@@ -470,6 +793,7 @@ fn trace_rows(
 
 // Converts a tiny static subset to native labels. Never passes HTML to a
 // renderer, creates a link widget or acts on any attributes.
+#[cfg(test)]
 fn inert_html(body: &str) -> Vec<(bool, String)> {
     fn emit(out: &mut Vec<(bool, String)>, heading: bool, text: &mut String) {
         let normalized = text

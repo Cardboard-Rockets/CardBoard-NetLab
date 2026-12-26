@@ -26,3 +26,7 @@ cargo run --offline --locked -p netlab-desktop --example stage19_pr85 -- /tmp/ne
 
 - **PR8.5-IP-Telephony-2811.cnl** — вариант той же практической с учебными 2811 и физическими FastEthernet. После открытия работающие телефоны с DHCP/option 150 автоматически получают адреса и регистрируются; откройте любой телефон для набора номера.
 - **WAN-OptIn.cnl** — ПК 10.0.0.10/24, WAN-Router и Internet Cloud, статический маршрут по умолчанию и виртуальный PAT. Открытие файла не включает реальный Интернет и не отправляет запросов. Router → Config → WAN / Internet: проверьте параметры и при необходимости явно разрешите текущий сеанс. PC → Desktop → Browser → Real WAN: явные HTTP/HTTPS/DNS-запросы. Поддерживается системный маршрут macOS, в том числе VPN; разрешение действует только на текущий сеанс.
+
+### Multi-resource HTTP
+
+`HTTP-Multi-Asset.cnl`: open Browser-PC → Desktop → Web Browser, visit `http://192.168.50.20/`. The page loads linked CSS, PNG and optional WAV playback through the virtual LAN; follow the second-page link. HTTP-Server → Services → HTTP shows the five original files. Use Save As for personal edits.
