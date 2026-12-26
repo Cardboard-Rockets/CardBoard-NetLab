@@ -449,7 +449,7 @@ impl<'a> Loader<'a> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn host_page_get(
     ip: Ipv4Addr,
     address: &Address,
@@ -473,7 +473,7 @@ fn host_page_get(
     Ok(bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn host_page_get(
     _: Ipv4Addr,
     _: &Address,
@@ -539,7 +539,7 @@ mod tests {
             assert!(parse_response(bad.to_vec()).is_err());
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn full_page_curl_is_pinned_bounded_and_never_redirects_or_loads_credentials() {
         let route = SystemRoute {

@@ -443,7 +443,7 @@ fn https_command(
     curl_command(ip, address, path, route, true, true)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn curl_command(
     ip: Ipv4Addr,
     address: &Address,
@@ -550,7 +550,7 @@ fn https_exchange(
     curl_exchange(command, ip, route, token, deadline, READ_LIMIT)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn curl_exchange(
     mut command: std::process::Command,
     ip: Ipv4Addr,
