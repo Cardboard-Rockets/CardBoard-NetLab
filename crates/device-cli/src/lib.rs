@@ -4579,7 +4579,7 @@ mod tests {
             Some("int s0/2/1 ")
         );
         assert!(session.complete(&project, router, "int s0/1/1").is_none());
-        for command in ["int s0/1/1", "int g0/0/2", "int Console"] {
+        for command in ["int s0/1/1", "int g0/0/3", "int Console"] {
             assert_eq!(
                 session
                     .execute(&mut project, router, command)
@@ -4588,7 +4588,15 @@ mod tests {
                 ErrorKind::InvalidInterface
             );
         }
+        assert_eq!(
+            session.complete(&project, router, "int g0/0/2").as_deref(),
+            Some("int g0/0/2 ")
+        );
         for line in [
+            "interface g0/0/2",
+            "ip address 198.51.100.1 255.255.255.0",
+            "shutdown",
+            "exit",
             "interface Se0/2/1",
             "ip address 192.0.2.1 255.255.255.252",
             "shutdown",
@@ -4606,6 +4614,23 @@ mod tests {
             Some("Serial0/2/1")
         );
         assert_eq!(device_interface_name(&project, router, 4), None);
+        assert_eq!(
+            device_interface_name(&project, router, 7),
+            Some("GigabitEthernet0/0/2")
+        );
+        assert_eq!(
+            project
+                .interface_ipv4(
+                    Endpoint {
+                        node: router,
+                        port: 7
+                    },
+                    false
+                )
+                .unwrap()
+                .address(),
+            "198.51.100.1".parse::<Ipv4Addr>().unwrap()
+        );
         let text = export_config(&project, router, false).unwrap();
         assert!(
             text.contains(
