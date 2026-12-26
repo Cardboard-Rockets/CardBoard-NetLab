@@ -163,6 +163,7 @@ enum Op {
     Interface,
     InterfaceRange,
     Hostname,
+    Description(bool),
     Shutdown,
     EnablePort,
     ShowInterfaces,
@@ -352,6 +353,7 @@ impl Spec {
         match self.op {
             Op::Management(operation) => operation.max_args(self.args),
             Op::Address => 2,
+            Op::Description(true) => MAX_TOKENS - 1,
             Op::AclPermit | Op::AclDeny => 9,
             Op::AclShow => 1,
             Op::AclNumbered => 11,
@@ -1398,7 +1400,7 @@ const REGISTRY: &[Spec] = &[
     },
     Spec {
         words: &["enable", "password"],
-        op: Op::Management(management_cli::Operation::EnableSecret(true)),
+        op: Op::Management(management_cli::Operation::EnablePassword(true)),
         args: 1,
         modes: G,
     },
@@ -1410,7 +1412,7 @@ const REGISTRY: &[Spec] = &[
     },
     Spec {
         words: &["no", "enable", "password"],
-        op: Op::Management(management_cli::Operation::EnableSecret(false)),
+        op: Op::Management(management_cli::Operation::EnablePassword(false)),
         args: 0,
         modes: G,
     },
@@ -1430,6 +1432,14 @@ const REGISTRY: &[Spec] = &[
         words: &["line", "console"],
         op: Op::Management(management_cli::Operation::Line(
             netlab_topology::management::LineKind::Console,
+        )),
+        args: 1,
+        modes: G | LINE,
+    },
+    Spec {
+        words: &["line", "aux"],
+        op: Op::Management(management_cli::Operation::Line(
+            netlab_topology::management::LineKind::Aux,
         )),
         args: 1,
         modes: G | LINE,
@@ -1591,6 +1601,18 @@ const REGISTRY: &[Spec] = &[
         op: Op::Hostname,
         args: 1,
         modes: G,
+    },
+    Spec {
+        words: &["description"],
+        op: Op::Description(true),
+        args: 1,
+        modes: I | W,
+    },
+    Spec {
+        words: &["no", "description"],
+        op: Op::Description(false),
+        args: 0,
+        modes: I | W,
     },
     Spec {
         words: &["shutdown"],
@@ -2193,6 +2215,9 @@ fn config_text(project: &Project, device: NodeId, startup: bool) -> String {
     for (port, descriptor) in interfaces(ports) {
         let end = Endpoint { node: device, port };
         let _ = writeln!(output, "interface {}", descriptor.name);
+        if let Some(description) = project.interface_description(end, startup) {
+            let _ = writeln!(output, " description {description}");
+        }
         // The interface may have been renumbered after the relay was saved.
         // Set the typed target before its IPv4 address to preserve that inactive
         // state through the existing, transactional config importer.
@@ -2259,6 +2284,13 @@ fn config_text(project: &Project, device: NodeId, startup: bool) -> String {
     }
     if let Some(config) = project.switch_interfaces(device, startup) {
         svi::write_config(&mut output, config);
+    }
+    for (vlan, description) in project.svi_descriptions(device, startup) {
+        let _ = writeln!(
+            output,
+            "interface vlan {}\n description {description}\n exit",
+            u16::from(vlan)
+        );
     }
     if let Some(routes) = project.static_routes(device, startup) {
         for route in routes.iter() {
@@ -3248,7 +3280,7 @@ impl Session {
             Op::Enable => {
                 if project
                     .management(device, false)
-                    .is_some_and(|config| config.enable_secret.is_some())
+                    .is_some_and(|config| config.enable_credential().is_some())
                 {
                     self.auth_pending = Some(management_cli::Pending::Enable);
                 } else {
@@ -3280,7 +3312,18 @@ impl Session {
             }
             Op::Interface => {
                 let arg = argument[0];
-                let mode = if arg.text.contains('.') {
+                let mode = if supports_svi
+                    && arg
+                        .text
+                        .get(..4)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("vlan"))
+                    && arg.text.len() > 4
+                {
+                    Mode::SwitchInterface(svi::parse_id(Token {
+                        text: &arg.text[4..],
+                        column: arg.column + 4,
+                    })?)
+                } else if arg.text.contains('.') {
                     Mode::Subinterface(subinterface::parse_id(ports, profile, arg)?)
                 } else {
                     let port = resolve_interface(ports, arg.text)
@@ -3301,12 +3344,33 @@ impl Session {
                     self.dot1q = None;
                 } else {
                     svi::edit(project, device, id, svi::Edit::Address(None), arg.column)?;
+                    project
+                        .set_running_svi_description(device, id, None)
+                        .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, arg.column))?;
                 }
             }
             Op::Dot1q => self.configure_dot1q(project, device, argument[0])?,
             Op::RemoveSubinterface => {
-                let id = subinterface::parse_id(ports, profile, argument[0])?;
-                subinterface::set_address(project, device, id, None, argument[0].column)?;
+                let arg = argument[0];
+                if supports_svi
+                    && arg
+                        .text
+                        .get(..4)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("vlan"))
+                    && arg.text.len() > 4
+                {
+                    let vlan = svi::parse_id(Token {
+                        text: &arg.text[4..],
+                        column: arg.column + 4,
+                    })?;
+                    svi::edit(project, device, vlan, svi::Edit::Address(None), arg.column)?;
+                    project
+                        .set_running_svi_description(device, vlan, None)
+                        .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, arg.column))?;
+                } else {
+                    let id = subinterface::parse_id(ports, profile, arg)?;
+                    subinterface::set_address(project, device, id, None, arg.column)?;
+                }
             }
             Op::Hostname => {
                 let arg = argument[0];
@@ -3316,6 +3380,25 @@ impl Session {
                 project
                     .cli_set_running_hostname(device, Some(arg.text.into()))
                     .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, arg.column))?;
+            }
+            Op::Description(set) => {
+                let value = set.then(|| {
+                    argument
+                        .iter()
+                        .map(|token| token.text)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                let result = match self.mode {
+                    Mode::Interface(port) => project
+                        .set_running_interface_description(Endpoint { node: device, port }, value),
+                    Mode::SwitchInterface(vlan) => {
+                        project.set_running_svi_description(device, vlan, value)
+                    }
+                    _ => return Err(Error::new(ErrorKind::UnknownCommand, input[0].column)),
+                };
+                result
+                    .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, input[0].column))?;
             }
             Op::Address | Op::ClearAddress => {
                 if let Mode::SwitchInterface(id) = self.mode {

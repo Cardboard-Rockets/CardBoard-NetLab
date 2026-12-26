@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Operation {
     EnableSecret(bool),
+    EnablePassword(bool),
     Username(bool),
     Line(LineKind),
     Password(bool),
@@ -27,7 +28,7 @@ pub(super) enum Operation {
 impl Operation {
     pub(super) fn max_args(self, minimum: usize) -> usize {
         match self {
-            Self::EnableSecret(true) | Self::Password(true) => 2,
+            Self::EnableSecret(true) | Self::EnablePassword(true) | Self::Password(true) => 2,
             Self::Username(true) => 7,
             Self::Line(LineKind::Vty) => 2,
             Self::Transport => 2,
@@ -116,8 +117,7 @@ pub(super) fn prompt_input(
         }
         Pending::Enable => {
             if config
-                .enable_secret
-                .as_ref()
+                .enable_credential()
                 .is_some_and(|secret| secret.matches(value))
             {
                 session.mode = Mode::Privileged;
@@ -192,6 +192,13 @@ pub(super) fn execute(
                 None
             }
         }
+        Operation::EnablePassword(set) => {
+            next.enable_password = if set {
+                Some(secret(args, column)?)
+            } else {
+                None
+            };
+        }
         Operation::Username(false) => {
             next.users.remove(args[0].text);
         }
@@ -225,38 +232,53 @@ pub(super) fn execute(
             );
         }
         Operation::Line(kind) => {
-            let valid = match kind {
-                LineKind::Console => args.len() == 1 && args[0].text == "0",
-                LineKind::Vty => {
-                    let first = args[0].text.parse::<u8>().ok();
-                    let last = args
-                        .get(1)
-                        .and_then(|v| v.text.parse::<u8>().ok())
-                        .or(first);
-                    first
-                        .zip(last)
-                        .is_some_and(|(first, last)| first <= last && last <= 15)
+            let selected = match kind {
+                LineKind::Console if args.len() == 1 && args[0].text == "0" => LineKind::Console,
+                LineKind::Aux
+                    if args.len() == 1
+                        && args[0].text == "0"
+                        && project
+                            .node(device)
+                            .is_some_and(|device| device.profile == Profile::Router) =>
+                {
+                    LineKind::Aux
                 }
+                LineKind::Vty => {
+                    let first = args[0].text.parse::<u8>().map_err(|_| reject(column))?;
+                    let last = if let Some(token) = args.get(1) {
+                        token.text.parse::<u8>().map_err(|_| reject(column))?
+                    } else {
+                        first
+                    };
+                    if first > last || last > 15 {
+                        return Err(reject(column));
+                    }
+                    LineKind::VtyRange { first, last }
+                }
+                _ => return Err(reject(column)),
             };
-            if !valid {
-                return Err(reject(column));
-            }
-            session.mode = Mode::Line(kind);
+            session.mode = Mode::Line(selected);
             return Ok(reply);
         }
         Operation::Password(set) => {
-            next.line_mut(line_mode(session.mode, column)?).password = if set {
+            let value = if set {
                 Some(secret(args, column)?)
             } else {
                 None
             };
-        }
-        Operation::Login(login) => next.line_mut(line_mode(session.mode, column)?).login = login,
-        Operation::Transport => {
-            if line_mode(session.mode, column)? != LineKind::Vty {
+            if !next.edit_line(line_mode(session.mode, column)?, |line| {
+                line.password = value.clone()
+            }) {
                 return Err(reject(column));
             }
-            next.transport = match args {
+        }
+        Operation::Login(login) => {
+            if !next.edit_line(line_mode(session.mode, column)?, |line| line.login = login) {
+                return Err(reject(column));
+            }
+        }
+        Operation::Transport => {
+            let value = match args {
                 [v] if is(*v, "ssh") => Transport::Ssh,
                 [v] if is(*v, "telnet") => Transport::Telnet,
                 [v] if is(*v, "all") => Transport::Both,
@@ -269,15 +291,22 @@ pub(super) fn execute(
                 }
                 _ => return Err(reject(column)),
             };
-        }
-        Operation::AccessClass(set) => {
-            if line_mode(session.mode, column)? != LineKind::Vty
-                || !is(args[1], "in")
-                || !management::valid_name(args[0].text)
-            {
+            if !next.edit_vty(line_mode(session.mode, column)?, |policy| {
+                policy.transport = value
+            }) {
                 return Err(reject(column));
             }
-            next.access_class = set.then(|| args[0].text.to_owned());
+        }
+        Operation::AccessClass(set) => {
+            if !is(args[1], "in") || !management::valid_name(args[0].text) {
+                return Err(reject(column));
+            }
+            let value = set.then(|| args[0].text.to_owned());
+            if !next.edit_vty(line_mode(session.mode, column)?, |policy| {
+                policy.access_class = value.clone()
+            }) {
+                return Err(reject(column));
+            }
         }
         Operation::Domain(set) => {
             next.domain = set.then(|| args[0].text.to_owned());
@@ -355,6 +384,9 @@ pub(super) fn execute(
 }
 
 pub(super) fn write_config(output: &mut String, config: &Config) {
+    if let Some(password) = &config.enable_password {
+        let _ = writeln!(output, "enable password nlhash {}", password.digest());
+    }
     if let Some(secret) = &config.enable_secret {
         let _ = writeln!(output, "enable secret nlhash {}", secret.digest());
     }
@@ -375,12 +407,7 @@ pub(super) fn write_config(output: &mut String, config: &Config) {
     if let Some(gateway) = config.gateway {
         let _ = writeln!(output, "ip default-gateway {gateway}");
     }
-    for (kind, caption) in [
-        (LineKind::Console, "line console 0"),
-        (LineKind::Vty, "line vty 0 15"),
-    ] {
-        let line = config.line(kind);
-        let _ = writeln!(output, "{caption}");
+    let write_line = |output: &mut String, line: &management::Line| {
         if let Some(password) = &line.password {
             let _ = writeln!(output, " password nlhash {}", password.digest());
         }
@@ -393,22 +420,41 @@ pub(super) fn write_config(output: &mut String, config: &Config) {
                 Login::Local => "login local",
             }
         );
-        if kind == LineKind::Vty {
-            let _ = writeln!(
-                output,
-                " transport input {}",
-                match config.transport {
-                    Transport::None => "none",
-                    Transport::Telnet => "telnet",
-                    Transport::Ssh => "ssh",
-                    Transport::Both => "ssh telnet",
-                }
-            );
-            if let Some(acl) = &config.access_class {
-                let _ = writeln!(output, " access-class {acl} in");
-            }
+    };
+    output.push_str("line console 0\n");
+    write_line(output, &config.console);
+    output.push_str(" exit\n");
+    if config.aux != management::Line::default() {
+        output.push_str("line aux 0\n");
+        write_line(output, &config.aux);
+        output.push_str(" exit\n");
+    }
+    let mut first = 0;
+    while first <= 15 {
+        let Some(policy) = config.vty_policy(first) else {
+            break;
+        };
+        let mut last = first;
+        while last < 15 && config.vty_policy(last + 1).as_ref() == Some(&policy) {
+            last += 1;
         }
-        let _ = writeln!(output, " exit");
+        let _ = writeln!(output, "line vty {first} {last}");
+        write_line(output, &policy.line);
+        let _ = writeln!(
+            output,
+            " transport input {}",
+            match policy.transport {
+                Transport::None => "none",
+                Transport::Telnet => "telnet",
+                Transport::Ssh => "ssh",
+                Transport::Both => "ssh telnet",
+            }
+        );
+        if let Some(acl) = &policy.access_class {
+            let _ = writeln!(output, " access-class {acl} in");
+        }
+        output.push_str(" exit\n");
+        first = last + 1;
     }
 }
 
@@ -561,5 +607,115 @@ mod tests {
                 .as_deref(),
             Some("ADMINS")
         );
+    }
+    #[test]
+    fn separate_enable_password_secret_precedence_and_vty_ranges_roundtrip() {
+        let mut project = Project::default();
+        let device = super::super::tests::add(&mut project, Profile::Router);
+        let mut cli = Session::default();
+        for line in [
+            "enable",
+            "configure terminal",
+            "enable password test-enable",
+            "enable secret test-secret",
+            "line aux 0",
+            "password test-aux",
+            "login",
+            "exit",
+            "line vty 0 4",
+            "password test-vty",
+            "login",
+            "access-class 1 in",
+            "exit",
+            "line vty 5 15",
+            "login",
+            "exit",
+        ] {
+            cli.execute(&mut project, device, line)
+                .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        }
+        let cfg = project.management(device, false).unwrap();
+        assert!(cfg.enable_credential().unwrap().matches("test-secret"));
+        assert!(cfg.enable_password.as_ref().unwrap().matches("test-enable"));
+        assert!(cfg.aux.password.as_ref().unwrap().matches("test-aux"));
+        for index in 0..=15 {
+            let policy = cfg.vty_policy(index).unwrap();
+            assert_eq!(policy.access_class.as_deref(), (index <= 4).then_some("1"));
+            assert_eq!(policy.line.password.is_some(), index <= 4);
+            assert_eq!(policy.line.login, Login::Password);
+        }
+        let before = project.clone();
+        assert!(
+            cli.execute(&mut project, device, "line vty 0 garbage")
+                .is_err()
+        );
+        assert_eq!(project, before);
+        let text = super::super::export_config(&project, device, false).unwrap();
+        assert!(text.contains("enable password nlhash"));
+        assert!(text.contains("enable secret nlhash"));
+        assert!(text.contains("line vty 0 4"));
+        assert!(text.contains("line vty 5 15"));
+        assert!(!text.contains("test-vty"));
+        let plan = super::super::preflight_config(&project, device, &text).unwrap();
+        let mut restored = project.clone();
+        plan.apply(&mut restored).unwrap();
+        assert_eq!(restored, project);
+        cli.execute(&mut project, device, "end").unwrap();
+        cli.execute(&mut project, device, "disable").unwrap();
+        cli.execute(&mut project, device, "enable").unwrap();
+        assert!(cli.secret_input());
+        cli.execute(&mut project, device, "test-enable").unwrap();
+        assert_eq!(cli.mode(), Mode::User);
+        cli.execute(&mut project, device, "enable").unwrap();
+        cli.execute(&mut project, device, "test-secret").unwrap();
+        cli.execute(&mut project, device, "configure terminal")
+            .unwrap();
+        cli.execute(&mut project, device, "no enable secret")
+            .unwrap();
+        cli.execute(&mut project, device, "end").unwrap();
+        cli.execute(&mut project, device, "disable").unwrap();
+        cli.execute(&mut project, device, "enable").unwrap();
+        cli.execute(&mut project, device, "test-enable").unwrap();
+        assert_eq!(cli.mode(), Mode::Privileged);
+    }
+    #[test]
+    fn svi_description_matches_cisco_compact_interface_name_and_roundtrip() {
+        let mut project = Project::default();
+        let device = super::super::tests::add(&mut project, Profile::Switch);
+        let mut cli = Session::default();
+        for line in [
+            "enable",
+            "configure terminal",
+            "interface Vlan1",
+            "description lan",
+            "ip address 192.168.44.55 255.255.255.0",
+            "no shutdown",
+            "exit",
+            "end",
+            "write memory",
+        ] {
+            cli.execute(&mut project, device, line)
+                .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        }
+        let vlan = netlab_topology::vlan::Id::DEFAULT;
+        assert_eq!(project.svi_description(device, vlan, false), Some("lan"));
+        assert_eq!(project.svi_description(device, vlan, true), Some("lan"));
+        let text = super::super::export_config(&project, device, false).unwrap();
+        assert!(text.contains("description lan"));
+        let plan = super::super::preflight_config(&project, device, &text).unwrap();
+        let mut restored = project.clone();
+        plan.apply(&mut restored).unwrap();
+        assert_eq!(restored, project);
+        for line in [
+            "configure terminal",
+            "interface Vlan1",
+            "no description",
+            "exit",
+            "end",
+        ] {
+            cli.execute(&mut project, device, line).unwrap();
+        }
+        assert!(project.svi_description(device, vlan, false).is_none());
+        assert_eq!(project.svi_description(device, vlan, true), Some("lan"));
     }
 }

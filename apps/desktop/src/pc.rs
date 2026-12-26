@@ -2437,6 +2437,67 @@ mod tests {
     }
 
     #[test]
+    fn direct_console_cable_requires_line_and_enable_passwords() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(crate::Kind::Pc));
+        let pc = ws.selected.unwrap();
+        assert!(ws.add(crate::Kind::Router));
+        let router = ws.selected.unwrap();
+        let mut setup = netlab_device_cli::Session::default();
+        for command in [
+            "enable",
+            "configure terminal",
+            "enable password test-enable",
+            "line con 0",
+            "password test-console",
+            "login",
+            "end",
+        ] {
+            setup.execute(&mut ws.topology, router, command).unwrap();
+        }
+        assert!(ws.change(Command::Connect {
+            a: Endpoint { node: pc, port: 1 },
+            b: Endpoint {
+                node: router,
+                port: 4
+            },
+            cable: Some(Medium::Console)
+        }));
+        let mut desktop = ComputerDesktop::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                desktop.console_ui(ui, &mut ws, pc, Locale::En, None);
+            });
+        });
+        let terminal = &mut desktop.console.as_mut().unwrap().terminal;
+        assert!(terminal.session.secret_input());
+        for command in ["wrong", "test-console"] {
+            terminal.input = command.into();
+            terminal.execute(&mut ws, router, Locale::En, None);
+        }
+        assert_eq!(terminal.session.mode(), netlab_device_cli::Mode::User);
+        terminal.input = "enable".into();
+        terminal.execute(&mut ws, router, Locale::En, None);
+        assert!(terminal.session.secret_input());
+        terminal.input = "test-enable".into();
+        terminal.execute(&mut ws, router, Locale::En, None);
+        assert_eq!(terminal.session.mode(), netlab_device_cli::Mode::Privileged);
+        assert!(
+            terminal
+                .transcript
+                .iter()
+                .all(|line| !line.contains("test-console") && !line.contains("test-enable"))
+        );
+        // The authenticated cable session does not elevate the local CLI tab.
+        assert!(
+            ws.local_console
+                .session(&ws.topology, router)
+                .secret_input()
+        );
+    }
+
+    #[test]
     fn console_requires_cable_and_power_and_owns_its_session() {
         let mut workspace = Workspace::new();
         assert!(workspace.add(crate::Kind::Pc));

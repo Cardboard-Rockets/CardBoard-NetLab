@@ -191,6 +191,18 @@ pub struct PortConfig {
     device_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     interface_ipv4: BTreeMap<u16, HostIpv4>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "unique_port_settings"
+    )]
+    interface_descriptions: BTreeMap<u16, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "unique_port_settings"
+    )]
+    svi_descriptions: BTreeMap<u16, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     interface_ipv6: BTreeMap<u16, ipv6::Interface>,
     #[serde(default, skip_serializing_if = "ipv6::RouteTable::is_empty")]
@@ -1390,6 +1402,10 @@ impl Project {
             .node(node)
             .is_some_and(|device| matches!(device.profile, Profile::Router | Profile::Switch))
             || !config.valid()
+            || (config.aux != crate::management::Line::default()
+                && self
+                    .node(node)
+                    .is_none_or(|device| device.profile != Profile::Router))
         {
             return Err(Error::InvalidRemoteConsoleEndpoint);
         }
@@ -1402,6 +1418,17 @@ impl Project {
     pub fn has_management(&self) -> bool {
         self.configs.values().any(|config| {
             config.running.management.is_some() || config.startup.management.is_some()
+        })
+    }
+
+    pub fn has_extended_management_lines(&self) -> bool {
+        self.configs.values().any(|config| {
+            [&config.running, &config.startup].into_iter().any(|ports| {
+                ports
+                    .management
+                    .as_ref()
+                    .is_some_and(crate::management::Config::has_extended_lines)
+            })
         })
     }
 
@@ -2315,6 +2342,107 @@ impl Project {
             .device_hostname = value;
         self.prune(node);
         Ok(())
+    }
+
+    pub fn valid_interface_description(value: &str) -> bool {
+        !value.trim().is_empty() && value.len() <= 80 && !value.chars().any(char::is_control)
+    }
+    fn permits_interface_description(&self, end: Endpoint) -> bool {
+        self.node(end.node).is_some_and(|node| {
+            matches!(node.profile, Profile::Router | Profile::Switch)
+                && node.port(end.port).is_some_and(|port| port.short.is_some())
+        })
+    }
+    pub fn interface_description(&self, end: Endpoint, startup: bool) -> Option<&str> {
+        self.config_for(end.node, startup)?
+            .interface_descriptions
+            .get(&end.port)
+            .map(String::as_str)
+    }
+    pub fn set_running_interface_description(
+        &mut self,
+        end: Endpoint,
+        value: Option<String>,
+    ) -> Result<(), Error> {
+        if !self.permits_interface_description(end)
+            || value
+                .as_deref()
+                .is_some_and(|value| !Self::valid_interface_description(value))
+        {
+            return Err(Error::InvalidName);
+        }
+        let map = &mut self
+            .configs
+            .entry(end.node)
+            .or_default()
+            .running
+            .interface_descriptions;
+        if let Some(value) = value {
+            map.insert(end.port, value);
+        } else {
+            map.remove(&end.port);
+        }
+        self.prune(end.node);
+        Ok(())
+    }
+    pub fn svi_description(
+        &self,
+        node: NodeId,
+        vlan: crate::vlan::Id,
+        startup: bool,
+    ) -> Option<&str> {
+        self.config_for(node, startup)?
+            .svi_descriptions
+            .get(&u16::from(vlan))
+            .map(String::as_str)
+    }
+    pub fn svi_descriptions(
+        &self,
+        node: NodeId,
+        startup: bool,
+    ) -> impl Iterator<Item = (crate::vlan::Id, &str)> {
+        self.config_for(node, startup)
+            .into_iter()
+            .flat_map(|ports| ports.svi_descriptions.iter())
+            .filter_map(|(&vlan, description)| {
+                Some((crate::vlan::Id::new(vlan)?, description.as_str()))
+            })
+    }
+    pub fn set_running_svi_description(
+        &mut self,
+        node: NodeId,
+        vlan: crate::vlan::Id,
+        value: Option<String>,
+    ) -> Result<(), Error> {
+        if self
+            .node(node)
+            .is_none_or(|device| !device.supports_management_svi())
+            || value
+                .as_deref()
+                .is_some_and(|value| !Self::valid_interface_description(value))
+        {
+            return Err(Error::InvalidName);
+        }
+        let map = &mut self
+            .configs
+            .entry(node)
+            .or_default()
+            .running
+            .svi_descriptions;
+        if let Some(value) = value {
+            map.insert(u16::from(vlan), value);
+        } else {
+            map.remove(&u16::from(vlan));
+        }
+        self.prune(node);
+        Ok(())
+    }
+    pub fn has_interface_descriptions(&self) -> bool {
+        self.configs.values().any(|config| {
+            [&config.running, &config.startup].into_iter().any(|ports| {
+                !ports.interface_descriptions.is_empty() || !ports.svi_descriptions.is_empty()
+            })
+        })
     }
 
     pub fn permits_interface_ipv4(&self, end: Endpoint) -> bool {
@@ -3437,6 +3565,22 @@ impl Project {
                     .chain(&config.startup.disabled_ports)
                     .any(|&port| !self.configurable(Endpoint { node, port }))
                 || [&config.running, &config.startup].into_iter().any(|ports| {
+                    ports
+                        .interface_descriptions
+                        .iter()
+                        .any(|(&port, description)| {
+                            !self.permits_interface_description(Endpoint { node, port })
+                                || !Self::valid_interface_description(description)
+                        })
+                        || ports.svi_descriptions.iter().any(|(&vlan, description)| {
+                            crate::vlan::Id::new(vlan).is_none()
+                                || self
+                                    .node(node)
+                                    .is_none_or(|device| !device.supports_management_svi())
+                                || !Self::valid_interface_description(description)
+                        })
+                })
+                || [&config.running, &config.startup].into_iter().any(|ports| {
                     !self.accepts_ipv6_interfaces(node, &ports.interface_ipv6)
                         || !self.accepts_ipv6_routes(node, &ports.ipv6_routes)
                         || ports
@@ -3533,6 +3677,8 @@ impl Project {
                         !management.valid()
                             || self.node(node).is_none_or(|device| {
                                 !matches!(device.profile, Profile::Router | Profile::Switch)
+                                    || (management.aux != crate::management::Line::default()
+                                        && device.profile != Profile::Router)
                             })
                     })
                 })
