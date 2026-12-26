@@ -151,7 +151,7 @@ impl Draft {
         let candidate = self.fields.config()?;
         let previous = workspace.topology.clone();
         workspace
-            .topology
+            .gui_console()
             .cli_set_running_firewall(node, candidate)
             .map_err(|_| Problem::Interface)?;
         workspace.record_if_changed(previous);

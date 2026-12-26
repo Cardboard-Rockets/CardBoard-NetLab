@@ -371,7 +371,7 @@ fn commit_named(ws: &mut Workspace, node: NodeId, model: RouterDhcp) -> Result<(
         return Err(Problem::LegacyPresent);
     }
     let before = ws.topology.clone();
-    ws.topology
+    ws.gui_console()
         .cli_set_running_router_dhcp(node, model)
         .map_err(|_| Problem::Device)?;
     ws.record_if_changed(before);
@@ -464,7 +464,7 @@ impl LegacyDraft {
             return Err(Problem::InterfaceMismatch);
         }
         let before = ws.topology.clone();
-        ws.topology
+        ws.gui_console()
             .cli_set_running_dhcp_pool(self.endpoint, Some(pool))
             .map_err(|_| Problem::Device)?;
         ws.record_if_changed(before);
@@ -551,7 +551,7 @@ fn prepare_migration(project: &Project, node: NodeId) -> Result<Project, Problem
             }
         }
     }
-    let mut proposed = project.clone();
+    let mut proposed = netlab_device_cli::console::Draft::preview(project);
     for (end, _) in &direct {
         proposed
             .cli_set_running_dhcp_pool(*end, None)
@@ -577,7 +577,7 @@ fn prepare_migration(project: &Project, node: NodeId) -> Result<Project, Problem
             _ => return Err(Problem::MigrationDifferentOffers),
         }
     }
-    Ok(proposed)
+    Ok(proposed.finish().0)
 }
 
 #[derive(Default)]
@@ -695,7 +695,7 @@ impl Editor {
                         {
                             let before = ws.topology.clone();
                             self.problem = ws
-                                .topology
+                                .gui_console()
                                 .cli_set_running_dhcp_pool(*end, None)
                                 .err()
                                 .map(|_| Problem::Device);
@@ -939,7 +939,13 @@ impl Editor {
                             else { prepare_migration(&ws.topology, node) };
                         match result {
                             Ok(next) => {
-                                let previous = ws.topology.clone(); ws.topology = next; ws.record_if_changed(previous);
+                                let previous = ws.topology.clone();
+                                let mut draft = ws.console_draft();
+                                let applied = snapshot.iter().all(|(end,_)| draft.cli_set_running_dhcp_pool(*end,None).is_ok())
+                                    && next.router_dhcp(node,false).is_some_and(|model|draft.cli_set_running_router_dhcp(node,model.clone()).is_ok());
+                                if !applied { self.problem=Some(Problem::Device);self.saved=false;self.migration_preview=None;return; }
+                                ws.commit_console_draft(draft);
+                                ws.record_if_changed(previous);
                                 self.direct_mode = false; self.legacy_form = None; self.form = PoolDraft::default(); self.problem = None; self.saved = true;
                             }
                             Err(problem) => { self.problem = Some(problem); self.saved = false; }

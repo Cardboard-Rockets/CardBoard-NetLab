@@ -122,7 +122,7 @@ fn apply(
     }
     let before = workspace.topology.clone();
     workspace
-        .topology
+        .gui_console()
         .cli_set_running_mail_config(id, next)
         .map_err(|_| Problem::Server)?;
     workspace.record_history(before);

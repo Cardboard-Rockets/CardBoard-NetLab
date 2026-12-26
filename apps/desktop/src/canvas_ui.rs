@@ -395,6 +395,11 @@ impl Camera {
     const MIN_ZOOM: f32 = 0.12;
     const MAX_ZOOM: f32 = 4.0;
 
+    #[cfg(test)]
+    pub(super) fn viewport_for_test(self) -> Rect {
+        self.viewport.expect("canvas initialized")
+    }
+
     pub(super) fn origin(self, viewport: Rect) -> Pos2 {
         viewport.min + self.translation
     }
@@ -1668,6 +1673,24 @@ pub(super) fn hovered_cable(
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id)
+}
+
+/// Live association overlays, independent of stored cable IDs and link tools.
+/// A disconnected or powered-off client disappears immediately; only the
+/// authenticated runtime relationship is drawn, never a guessed SSID link.
+pub(super) fn radio_links(
+    project: &Project,
+    wireless: &netlab_packet_core::wireless::Associations,
+) -> Vec<(NodeId, NodeId)> {
+    project
+        .nodes()
+        .filter_map(|(client, _)| {
+            project.wireless_client_available(client).then_some(())?;
+            wireless
+                .access_point(project, client)
+                .map(|ap| (client, ap))
+        })
+        .collect()
 }
 
 /// Dash only the potentially visible interval, not the entire world-sized link.

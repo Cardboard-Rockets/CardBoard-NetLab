@@ -20,7 +20,7 @@ output="$target_dir/ubuntu-packages"
 mkdir -p "$output"
 staging=$(mktemp -d "$target_dir/ubuntu-pack.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT HUP INT TERM
-version="${version}-31"
+version="${version}-1"
 name="cardboard-netlab_${version}_${arch}"
 root="$staging/$name"
 install -Dm755 "$target_dir/release/netlab-desktop" "$root/usr/bin/netlab-desktop"

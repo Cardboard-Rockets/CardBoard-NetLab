@@ -93,7 +93,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_dhcp_relay(at, next)
             .is_err()
         {

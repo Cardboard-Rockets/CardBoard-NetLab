@@ -45,7 +45,7 @@ impl Draft {
         }
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_syslog_config(self.node, proposal)
             .is_err()
         {

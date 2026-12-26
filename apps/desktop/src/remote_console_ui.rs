@@ -133,6 +133,26 @@ pub(crate) struct Editor {
     view: Option<DeviceView>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResolveError {
+    Invalid,
+    Dns,
+}
+fn resolve_management_address(
+    ws: &Workspace,
+    pc: NodeId,
+    input: &str,
+) -> Result<std::net::Ipv4Addr, ResolveError> {
+    let input = input.trim();
+    if let Ok(address) = input.parse() {
+        return Ok(address);
+    }
+    let name = netlab_topology::DnsName::parse(input).ok_or(ResolveError::Invalid)?;
+    match ws.lookup_dns(pc, &name) {
+        Ok(netlab_packet_core::dns::Outcome::Address(record)) => Ok(record.address),
+        _ => Err(ResolveError::Dns),
+    }
+}
 impl Editor {
     pub(crate) fn command(&mut self, args: &[&str]) -> bool {
         match args {
@@ -153,6 +173,78 @@ impl Editor {
         self.terminal = None;
         true
     }
+    fn connect_managed(&mut self, ws: &Workspace, pc: NodeId, locale: Locale) {
+        let tr = |en, ru| label(locale, en, ru);
+        use netlab_packet_core::management;
+        use netlab_topology::management::Protocol;
+
+        let snapshot = ws.service_project();
+        let protocol = if self.telnet {
+            Protocol::Telnet
+        } else {
+            Protocol::Ssh
+        };
+        let result = resolve_management_address(ws, pc, &self.address)
+            .map_err(|error| {
+                match error {
+                    ResolveError::Invalid => tr(
+                        "Invalid IPv4 address or virtual hostname",
+                        "Неверный IPv4-адрес или имя узла",
+                    ),
+                    ResolveError::Dns => tr(
+                        "Virtual DNS could not resolve the hostname.",
+                        "Виртуальный DNS не смог разрешить имя узла.",
+                    ),
+                }
+                .to_string()
+            })
+            .and_then(|address| {
+                use management::ConnectFailure;
+                management::connect_address(
+                    &snapshot,
+                    pc,
+                    address,
+                    protocol,
+                    &self.username,
+                    &self.password,
+                )
+                .map_err(|problem| {
+                    match problem {
+                        ConnectFailure::Network => tr(
+                            "Check your IPv4 address and network configuration.",
+                            "Проверьте IPv4-адрес и настройки сети.",
+                        ),
+                        ConnectFailure::Refused => tr(
+                            "Connection refused. Check SSH/Telnet configuration.",
+                            "Подключение отклонено. Проверьте конфигурацию SSH/Telnet.",
+                        ),
+                        ConnectFailure::Timeout => tr(
+                            "Connection timed out or blocked by an ACL/firewall.",
+                            "Нет ответа или доступ заблокирован ACL/фаерволом.",
+                        ),
+                        ConnectFailure::Authentication => tr(
+                            "Access denied: check credentials.",
+                            "Доступ запрещён: проверьте логин и пароль.",
+                        ),
+                    }
+                    .to_owned()
+                })
+            });
+        self.password.clear();
+        match result {
+            Ok((target, privilege)) => {
+                let terminal = crate::DeviceTerminal {
+                    initialized: true,
+                    session: netlab_device_cli::Session::remote(privilege),
+                    remote: Some((pc, target, protocol)),
+                    ..Default::default()
+                };
+                self.terminal = Some((target, management::policy(&snapshot, target), terminal));
+                self.management_status = None;
+            }
+            Err(error) => self.management_status = Some(error),
+        }
+    }
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -162,7 +254,6 @@ impl Editor {
     ) {
         let tr = |en, ru| label(locale, en, ru);
         use netlab_packet_core::management;
-        use netlab_topology::management::Protocol;
         if let Some((target, policy, terminal)) = &mut self.terminal {
             let snapshot = ws.service_project();
             if management::policy(&snapshot, *target) != *policy {
@@ -192,8 +283,8 @@ impl Editor {
             ui.selectable_value(&mut self.telnet, true, "Telnet");
         });
         ui.horizontal(|ui| {
-            ui.label("IPv4");
-            ui.add(egui::TextEdit::singleline(&mut self.address).char_limit(15));
+            ui.label(tr("IPv4 / DNS name", "IPv4 / имя DNS"));
+            ui.add(egui::TextEdit::singleline(&mut self.address).char_limit(253));
         });
         ui.horizontal(|ui| {
             ui.label(tr("Username", "Пользователь"));
@@ -208,62 +299,7 @@ impl Editor {
             );
         });
         if ui.button(tr("Connect", "Подключиться")).clicked() {
-            let snapshot = ws.service_project();
-            let protocol = if self.telnet {
-                Protocol::Telnet
-            } else {
-                Protocol::Ssh
-            };
-            let result = self
-                .address
-                .parse()
-                .map_err(|_| tr("Invalid IPv4 address", "Неверный IPv4-адрес").to_string())
-                .and_then(|address| {
-                    use management::ConnectFailure;
-                    management::connect_address(
-                        &snapshot,
-                        pc,
-                        address,
-                        protocol,
-                        &self.username,
-                        &self.password,
-                    )
-                    .map_err(|problem| {
-                        match problem {
-                            ConnectFailure::Network => tr(
-                                "Check your IPv4 address and network configuration.",
-                                "Проверьте IPv4-адрес и настройки сети.",
-                            ),
-                            ConnectFailure::Refused => tr(
-                                "Connection refused. Check SSH/Telnet configuration.",
-                                "Подключение отклонено. Проверьте конфигурацию SSH/Telnet.",
-                            ),
-                            ConnectFailure::Timeout => tr(
-                                "Connection timed out or blocked by an ACL/firewall.",
-                                "Нет ответа или доступ заблокирован ACL/фаерволом.",
-                            ),
-                            ConnectFailure::Authentication => tr(
-                                "Access denied: check credentials.",
-                                "Доступ запрещён: проверьте логин и пароль.",
-                            ),
-                        }
-                        .to_owned()
-                    })
-                });
-            self.password.clear();
-            match result {
-                Ok((target, privilege)) => {
-                    let terminal = crate::DeviceTerminal {
-                        initialized: true,
-                        session: netlab_device_cli::Session::remote(privilege),
-                        remote: Some((pc, target, protocol)),
-                        ..Default::default()
-                    };
-                    self.terminal = Some((target, management::policy(&snapshot, target), terminal));
-                    self.management_status = None;
-                }
-                Err(error) => self.management_status = Some(error),
-            }
+            self.connect_managed(ws, pc, locale);
         }
         if let Some(error) = &self.management_status {
             ui.colored_label(ui.visuals().warn_fg_color, error);
@@ -506,6 +542,244 @@ fn problem_label(problem: Problem, locale: Locale) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bob_lab_dns_telnet_admin_only_wired_and_wireless_acl() {
+        use super::*;
+        use crate::{Change, Kind};
+        use netlab_packet_core::{Action, Drop, management as m, wireless::ExampleProof};
+        use netlab_topology::management::Protocol;
+        use netlab_topology::{
+            DnsConfig, DnsName, DnsRecord, DnsZone, EquipmentModel, HostIpv4, Medium, wireless,
+        };
+        use std::{io::Cursor, net::Ipv4Addr};
+        let mut ws = Workspace::new();
+        let mut add = |kind| {
+            assert!(ws.add(kind));
+            ws.selected.unwrap()
+        };
+        let admin = add(Kind::Pc);
+        let blocked = add(Kind::Pc);
+        let dns = add(Kind::Server);
+        assert!(ws.add_model(EquipmentModel::Router4331));
+        let router = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::Switch2960));
+        let switch = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::WirelessAccessPoint));
+        let ap = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::Laptop));
+        let radio = ws.selected.unwrap();
+        let ip = |last| Ipv4Addr::new(192, 168, 44, last);
+        let host = |last| HostIpv4::new(ip(last), 24).ok();
+        for (node, last) in [(admin, 4), (blocked, 6), (dns, 8), (radio, 7)] {
+            ws.topology.set_running_host_ipv4(node, host(last)).unwrap();
+            if node != dns {
+                ws.topology.set_running_host_dns(node, Some(ip(8))).unwrap();
+            }
+        }
+        // Real models, explicit active physical interfaces, no invented routes.
+        for (n, p, sw_port) in [
+            (admin, 0, 0),
+            (blocked, 0, 1),
+            (dns, 0, 2),
+            (router, 0, 3),
+            (ap, 0, 4),
+        ] {
+            assert!(ws.change(Change::Connect {
+                a: Endpoint { node: n, port: p },
+                b: Endpoint {
+                    node: switch,
+                    port: sw_port
+                },
+                cable: Some(Medium::Copper)
+            }));
+        }
+        for (node, lines) in [
+            (
+                router,
+                vec![
+                    "interface GigabitEthernet0/0/0",
+                    "ip address 192.168.44.5 255.255.255.0",
+                    "no shutdown",
+                    "exit",
+                    "interface GigabitEthernet0/0/1",
+                    "ip address 8.8.8.1 255.0.0.0",
+                    "no shutdown",
+                    "exit",
+                    "access-list 1 deny any",
+                ],
+            ),
+            (
+                switch,
+                vec![
+                    "interface Vlan1",
+                    "description lan",
+                    "ip address 192.168.44.55 255.255.255.0",
+                    "no shutdown",
+                    "exit",
+                ],
+            ),
+        ] {
+            let mut cli = netlab_device_cli::Session::default();
+            for cmd in [
+                "enable",
+                "configure terminal",
+                "enable password test-enable",
+                "username labadmin password test-user",
+                "access-list 1 permit host 192.168.44.4",
+            ] {
+                cli.execute(&mut ws.topology, node, cmd)
+                    .unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
+            }
+            for cmd in lines {
+                cli.execute(&mut ws.topology, node, cmd)
+                    .unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
+            }
+            for cmd in [
+                "line console 0",
+                "password test-console",
+                "login",
+                "exit",
+                "line vty 0 4",
+                "access-class 1 in",
+                "password test-vty",
+                "login",
+                "exit",
+                "line vty 5 15",
+                "login",
+                "exit",
+                "end",
+                "write memory",
+            ] {
+                cli.execute(&mut ws.topology, node, cmd)
+                    .unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
+            }
+        }
+        let mut zone = DnsZone::default();
+        for (name, last) in [("r0", 5), ("sw0", 55)] {
+            assert!(zone.put(
+                DnsName::parse(name).unwrap(),
+                DnsRecord {
+                    address: ip(last),
+                    ttl: 60
+                }
+            ));
+        }
+        ws.topology
+            .set_running_dns_config(
+                dns,
+                Some(DnsConfig {
+                    enabled: true,
+                    zone,
+                }),
+            )
+            .unwrap();
+        for (node, role) in [
+            (ap, wireless::Role::AccessPoint),
+            (radio, wireless::Role::Client),
+        ] {
+            ws.topology
+                .set_running_wireless(
+                    node,
+                    Some(wireless::Config {
+                        role,
+                        network: wireless::NetworkName::new("BobLab").unwrap(),
+                        lesson: wireless::Lesson::Open,
+                        passphrase: None,
+                        ipv4: None,
+                    }),
+                )
+                .unwrap();
+        }
+        ws.wireless
+            .join(&ws.topology, radio, ap, ExampleProof::NotNeeded)
+            .unwrap();
+        for (hostname, last, device) in [("r0", 5, router), ("sw0", 55, switch)] {
+            for client in [admin, blocked, radio] {
+                assert_eq!(
+                    resolve_management_address(&ws, client, hostname),
+                    Ok(ip(last))
+                );
+                let snapshot = ws.service_project();
+                let target = m::targets(&snapshot, ip(last))[0];
+                assert_eq!(target.endpoint.node, device);
+                let report = m::exchange(&snapshot, client, target, Protocol::Telnet).unwrap();
+                // Verify a genuine ACL denial, not simply missing connectivity.
+                let acl_denied = report.trace.iter().any(|entry| {
+                    matches!(
+                        entry.action,
+                        Action::Dropped {
+                            reason: Drop::AclDenied { .. },
+                            ..
+                        }
+                    )
+                });
+                assert_eq!(acl_denied, client != admin);
+                let mut remote = Editor::default();
+                assert!(remote.command(&["telnet", hostname]));
+                remote.password = "test-vty".into();
+                remote.connect_managed(&ws, client, Locale::En);
+                assert!(remote.password.is_empty());
+                assert_eq!(remote.terminal.is_some(), client == admin);
+                if let Some((target, _, mut terminal)) = remote.terminal {
+                    assert_eq!(target.endpoint.node, device);
+                    assert_eq!(terminal.session.mode(), netlab_device_cli::Mode::User);
+                    terminal.input = "enable".into();
+                    terminal.execute(&mut ws, device, Locale::En, None);
+                    assert!(terminal.session.secret_input());
+                    terminal.input = "test-enable".into();
+                    terminal.execute(&mut ws, device, Locale::En, None);
+                    assert_eq!(terminal.session.mode(), netlab_device_cli::Mode::Privileged);
+                    assert!(
+                        terminal
+                            .transcript
+                            .iter()
+                            .all(|line| !line.contains("test-enable"))
+                    );
+                } else {
+                    assert!(
+                        remote
+                            .management_status
+                            .as_deref()
+                            .is_some_and(|text| text.contains("ACL"))
+                    );
+                }
+            }
+            let mut wrong = Editor::default();
+            assert!(wrong.command(&["telnet", hostname]));
+            wrong.password = "incorrect".into();
+            wrong.connect_managed(&ws, admin, Locale::En);
+            assert!(wrong.terminal.is_none());
+            assert!(
+                wrong
+                    .management_status
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Access denied"))
+            );
+        }
+        assert_eq!(
+            ws.topology
+                .svi_description(switch, netlab_topology::vlan::Id::DEFAULT, false),
+            Some("lan")
+        );
+        let archive =
+            netlab_project_format::write_to(Cursor::new(Vec::new()), &ws.topology).unwrap();
+        let reopened = netlab_project_format::read_from(archive).unwrap().project;
+        assert_eq!(
+            reopened.svi_description(switch, netlab_topology::vlan::Id::DEFAULT, true),
+            Some("lan")
+        );
+
+        for node in [router, switch] {
+            assert_eq!(
+                reopened.management(node, false),
+                ws.topology.management(node, false)
+            );
+            assert_eq!(
+                reopened.management(node, true),
+                ws.topology.management(node, true)
+            );
+        }
+    }
 
     #[test]
     fn console_panel_survives_auto_rip_but_revokes_on_policy_and_route_changes() {

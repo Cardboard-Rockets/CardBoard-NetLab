@@ -51,7 +51,7 @@ impl Draft {
         if self.changed() {
             let before = workspace.topology.clone();
             workspace
-                .topology
+                .gui_console()
                 .cli_set_running_snmp_config(
                     self.node,
                     Some(Config {

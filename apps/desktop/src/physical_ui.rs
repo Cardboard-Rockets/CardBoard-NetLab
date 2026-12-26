@@ -51,8 +51,8 @@ pub(crate) fn show(ui: &mut egui::Ui, ws: &mut Workspace, id: NodeId, locale: Lo
                     )
                 } else {
                     tr(
-                        "Laptop • built-in Wi-Fi • GigabitEthernet",
-                        "Ноутбук • встроенный Wi-Fi • GigabitEthernet",
+                        "Laptop • built-in Wi-Fi • GigabitEthernet • RS232",
+                        "Ноутбук • встроенный Wi-Fi • GigabitEthernet • RS232",
                     )
                 });
                 let (response, painter) =

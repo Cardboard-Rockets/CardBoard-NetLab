@@ -263,7 +263,7 @@ impl Draft {
         };
         let previous = workspace.topology.clone();
         if workspace
-            .topology
+            .gui_console()
             .cli_set_running_hsrp_interface(at, value)
             .is_err()
         {

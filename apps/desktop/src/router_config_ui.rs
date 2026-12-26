@@ -130,12 +130,12 @@ impl InterfaceDraft {
         }
         let value = self.parse()?;
         let before = ws.topology.clone();
-        let mut next = before.clone();
+        let mut next = ws.console_draft();
         next.cli_set_running_interface_ipv4(at, value)
             .map_err(|_| ApplyError::Rejected)?;
         next.cli_set_running_port(at, self.enabled)
             .map_err(|_| ApplyError::Rejected)?;
-        ws.topology = next;
+        ws.commit_console_draft(next);
         ws.record_if_changed(before);
         *self = Self::load(ws, at);
         Ok(())
@@ -210,7 +210,7 @@ impl Editor {
                         .clicked()
                     {
                         let before = ws.topology.clone();
-                        if ws.topology.cli_copy_running_to_startup(node).is_ok() {
+                        if ws.gui_console().cli_copy_running_to_startup(node).is_ok() {
                             ws.record_if_changed(before);
                             self.saved = Some(ws.revision);
                         }
@@ -338,7 +338,7 @@ impl Editor {
                     let previous = ws.topology.clone();
                     let text = self.hostname.input.trim();
                     self.hostname.invalid = ws
-                        .topology
+                        .gui_console()
                         .cli_set_running_hostname(node, (!text.is_empty()).then(|| text.to_owned()))
                         .is_err();
                     if !self.hostname.invalid {
@@ -663,11 +663,38 @@ mod tests {
         assert!(ws.add(Kind::Router));
         let node = ws.selected.unwrap();
         let at = Endpoint { node, port: 0 };
+        let before = ws.topology.clone();
         let mut edit = InterfaceDraft::load(&ws, at);
         edit.address = "10.0.0.1".into();
         edit.mask = "255.0.0.0".into();
         edit.enabled = false;
         edit.apply(&mut ws, at).unwrap();
+        // Exercise the same GUI handler and actual visible local terminal tab.
+        // Replaying the parser's ordinary history manually produces identical
+        // text, prompt transitions and network configuration.
+        let mut book = ws.local_console.clone();
+        let entries = book.drain(node);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.display == "ip address 10.0.0.1 255.0.0.0")
+        );
+        let mut manual = Workspace::with_topology(before).unwrap();
+        let mut typed = crate::DeviceTerminal::default();
+        for entry in entries {
+            typed.input = entry.remember.unwrap();
+            typed.execute(&mut manual, node, Locale::En, None);
+        }
+        let mut shown = crate::DeviceTerminal::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                shown.local_prompt_ui(ui, &mut ws, node, Locale::En, None);
+            });
+        });
+        assert_eq!(shown.transcript, typed.transcript);
+        assert_eq!(ws.topology, manual.topology);
+        assert_eq!(shown.session.mode(), typed.session.mode());
         assert_eq!(ws.topology.interface_ipv4(at, false).unwrap().prefix(), 8);
         let mut cli = netlab_device_cli::Session::default();
         cli.execute(&mut ws.topology, node, "enable").unwrap();
