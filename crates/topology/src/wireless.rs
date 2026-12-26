@@ -5,6 +5,16 @@ use crate::{Error, HostIpv4};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
+/// Identity of one authenticated radio attachment in a disposable packet
+/// snapshot. Synthetic Ethernet link IDs may be renumbered when other clients
+/// join. The AP, authentication generation and physical uplink must not change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketAttachment {
+    pub ap: crate::NodeId,
+    pub session: u64,
+    pub uplink: Option<crate::LinkId>,
+}
+
 pub const MAX_NAME_BYTES: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

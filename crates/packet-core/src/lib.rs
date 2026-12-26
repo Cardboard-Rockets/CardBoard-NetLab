@@ -1167,6 +1167,16 @@ impl<'a> DhcpSession<'a> {
                     .chain(device.ports().iter().filter_map(move |(port, _)| {
                         snapshot.interface_ipv4(Endpoint { node, port }, false)
                     }))
+                    // A switch's management SVI is a configured static host
+                    // address even though it has no numbered physical port.
+                    .chain(
+                        snapshot
+                            .switch_interfaces(node, false)
+                            .into_iter()
+                            .flat_map(|config| {
+                                config.interfaces().iter().map(|interface| interface.ipv4)
+                            }),
+                    )
             })
             .map(HostIpv4::address)
             .collect();
@@ -1392,20 +1402,37 @@ impl<'a> DhcpSession<'a> {
         let Some((_, link)) = previous.link_at(client) else {
             return false;
         };
-        if current.link_at(client) != previous.link_at(client) {
+        let Some((_, current_link)) = current.link_at(client) else {
+            return false;
+        };
+        let radio_before = previous.probe_radio_attachment(client.node);
+        let radio_after = current.probe_radio_attachment(client.node);
+        if radio_before.is_some() || radio_after.is_some() {
+            // Synthetic link IDs/ports may shift when another station joins.
+            // Keep a lease only for the SAME authenticated session and actual
+            // AP uplink. Changed paths are still independently DORA-verified
+            // by inherit_leases; no reachability or security check is skipped.
+            if radio_before != radio_after {
+                return false;
+            }
+        } else if current.link_at(client) != previous.link_at(client) {
             return false;
         }
         let Some(peer) = link.ends.iter().find(|&&end| end != client) else {
             return false;
         };
+        let Some(current_peer) = current_link.ends.iter().find(|&&end| end != client) else {
+            return false;
+        };
         let switch = peer.node;
-        if previous.dhcp_snooping(switch, false) != current.dhcp_snooping(switch, false) {
+        let current_switch = current_peer.node;
+        if previous.dhcp_snooping(switch, false) != current.dhcp_snooping(current_switch, false) {
             return false;
         }
-        previous.switch_vlan(switch, false) == current.switch_vlan(switch, false)
-            && previous.aggregation(switch, false) == current.aggregation(switch, false)
-            && previous.dtp(switch, false) == current.dtp(switch, false)
-            && previous.port_security(switch, false) == current.port_security(switch, false)
+        previous.switch_vlan(switch, false) == current.switch_vlan(current_switch, false)
+            && previous.aggregation(switch, false) == current.aggregation(current_switch, false)
+            && previous.dtp(switch, false) == current.dtp(current_switch, false)
+            && previous.port_security(switch, false) == current.port_security(current_switch, false)
             && self
                 .all_scopes()
                 .filter_map(|scope| scope.switch_leases.get(&client))

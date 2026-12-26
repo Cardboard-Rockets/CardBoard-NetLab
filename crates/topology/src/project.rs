@@ -336,6 +336,7 @@ pub struct Project {
     configs: BTreeMap<NodeId, DeviceConfig>,
     // Outside Topology and ConfigurationSnapshot, the two archive inputs.
     probe_arp: Vec<dhcp_snooping::ArpObservation>,
+    probe_radio: BTreeMap<NodeId, wireless::PacketAttachment>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +366,20 @@ impl Project {
         &self.probe_arp
     }
 
+    /// Transient identity supplied only by the authenticated packet-radio
+    /// projection; not part of CNL topology or running/startup configuration.
+    pub fn note_probe_radio_attachment(
+        &mut self,
+        client: NodeId,
+        attachment: wireless::PacketAttachment,
+    ) {
+        self.probe_radio.insert(client, attachment);
+    }
+
+    pub fn probe_radio_attachment(&self, client: NodeId) -> Option<wireless::PacketAttachment> {
+        self.probe_radio.get(&client).copied()
+    }
+
     /// Compare forwarding-relevant configuration exactly while ignoring only
     /// explicitly identified host application services. DHCP, interface/port
     /// state, device power, routing and packet security remain significant.
@@ -379,7 +394,7 @@ impl Project {
     }
 
     fn same_live_inputs(&self, other: &Self, rip_only: bool) -> bool {
-        if !self.same_network_graph(other) {
+        if !self.same_network_graph(other) || self.probe_radio != other.probe_radio {
             return false;
         }
         let normalized = |project: &Self| {
@@ -422,6 +437,7 @@ impl Project {
             topology,
             configs: BTreeMap::new(),
             probe_arp: Vec::new(),
+            probe_radio: BTreeMap::new(),
         }
     }
 

@@ -1098,6 +1098,17 @@ impl ServerDesktop {
                     }
                 });
         }
+        if let Some((requested, effective)) = self.pool_slots()
+            && requested != effective
+        {
+            ui.label(format!(
+                "{}: {effective}",
+                tr(
+                    "Subnet broadcast excluded; usable slots",
+                    "Broadcast исключён; доступных адресов"
+                )
+            ));
+        }
         ui.weak(tr(
             "Separate excluded addresses or IP-IP ranges with commas.",
             "Исключения: отдельные адреса или диапазоны IP-IP через запятую.",
@@ -1108,6 +1119,9 @@ impl ServerDesktop {
                 .clicked()
             {
                 self.pool_error = self.apply_pool(workspace, end).err();
+                if self.pool_error.is_none() {
+                    self.load(workspace.topology.dhcp_pool(end, false).cloned());
+                }
             }
             if ui
                 .add_enabled(
@@ -1354,6 +1368,31 @@ impl ServerDesktop {
         Ok(())
     }
 
+    /// Cisco-style maximum-users input sometimes includes the final subnet
+    /// broadcast position. Exclude exactly that one invalid address; reject
+    /// ranges that cross the subnet, or start on network/broadcast.
+    fn pool_slots(&self) -> Option<(u32, u32)> {
+        let start = u32::from(self.start.trim().parse::<Ipv4Addr>().ok()?);
+        let prefix: u8 = self.prefix.trim().parse().ok()?;
+        let requested: u32 = self.slots.trim().parse().ok()?;
+        if !(1..=30).contains(&prefix) || requested == 0 {
+            return None;
+        }
+        let mask = u32::MAX << (32 - prefix);
+        let network = start & mask;
+        let broadcast = network | !mask;
+        let last = start.checked_add(requested - 1)?;
+        if start <= network || start >= broadcast || last > broadcast {
+            return None;
+        }
+        let effective = if last == broadcast {
+            requested - 1
+        } else {
+            requested
+        };
+        (effective > 0).then_some((requested, effective))
+    }
+
     fn parse(&self) -> Result<DhcpPool, DhcpPoolFormError> {
         use DhcpPoolFormError::{InvalidPool, InvalidReservation};
         fn ip(text: &str) -> Result<Ipv4Addr, DhcpPoolFormError> {
@@ -1376,7 +1415,7 @@ impl ServerDesktop {
         DhcpPool::new(
             ip(&self.start)?,
             self.prefix.trim().parse().map_err(|_| InvalidPool)?,
-            self.slots.trim().parse().map_err(|_| InvalidPool)?,
+            self.pool_slots().ok_or(InvalidPool)?.1,
             optional(&self.router)?,
             optional(&self.dns)?,
             &exclusions,
@@ -1429,6 +1468,27 @@ mod tests {
     use super::*;
     use crate::{Change, Kind};
     use netlab_topology::{HostIpv4, Medium};
+
+    #[test]
+    fn bob_lab_maximum_users_excludes_only_subnet_broadcast() {
+        let mut form = ServerDesktop {
+            start: "192.168.44.6".into(),
+            prefix: "24".into(),
+            slots: "250".into(),
+            router: "192.168.44.5".into(),
+            dns: "192.168.44.2".into(),
+            ..Default::default()
+        };
+        assert_eq!(form.pool_slots(), Some((250, 249)));
+        let pool = form.parse().unwrap();
+        assert_eq!(pool.slots(), 249);
+        assert_eq!(pool.offers().last(), Some(Ipv4Addr::new(192, 168, 44, 254)));
+        form.slots = "251".into();
+        assert!(form.parse().is_err());
+        form.start = "192.168.44.255".into();
+        form.slots = "1".into();
+        assert!(form.parse().is_err());
+    }
 
     #[test]
     fn window_input_preflight_accepts_ranges_and_rejects_bad_tokens() {
