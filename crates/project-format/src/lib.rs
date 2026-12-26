@@ -39,6 +39,8 @@ const IP_PHONE_MODEL: &str = "ip-phone-model";
 const PHONE_POE: &str = "virtual-phone-poe";
 const VIRTUAL_CONSOLE: &str = "virtual-console-policy";
 const DEVICE_MANAGEMENT: &str = "device-management-policy";
+const DEVICE_MANAGEMENT_LINES: &str = "device-management-lines";
+const DEVICE_DESCRIPTIONS: &str = "device-interface-descriptions";
 const VIRTUAL_WIRELESS: &str = "virtual-wireless-policy";
 const VIRTUAL_WIRELESS_IPV4: &str = "virtual-wireless-ipv4";
 const SNMP_SETTINGS: &str = "snmp-settings";
@@ -175,6 +177,11 @@ fn required_features(project: &Project) -> Vec<String> {
         (project.has_aaa_settings(), AAA_SETTINGS),
         (project.has_remote_console(), VIRTUAL_CONSOLE),
         (project.has_management(), DEVICE_MANAGEMENT),
+        (
+            project.has_extended_management_lines(),
+            DEVICE_MANAGEMENT_LINES,
+        ),
+        (project.has_interface_descriptions(), DEVICE_DESCRIPTIONS),
         (project.has_voip(), VIRTUAL_VOICE),
         (project.has_wireless(), VIRTUAL_WIRELESS),
         (project.has_wireless_ipv4(), VIRTUAL_WIRELESS_IPV4),
@@ -468,6 +475,8 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | VIRTUAL_VOICE
                     | VIRTUAL_CONSOLE
                     | DEVICE_MANAGEMENT
+                    | DEVICE_MANAGEMENT_LINES
+                    | DEVICE_DESCRIPTIONS
                     | VIRTUAL_WIRELESS
                     | VIRTUAL_WIRELESS_IPV4
                     | SYSLOG_SETTINGS
@@ -2818,6 +2827,15 @@ mod tests {
             ..Default::default()
         };
         cfg.vty.login = Login::Local;
+        cfg.enable_password = Secret::from_password("test-enable-only");
+        cfg.edit_vty(
+            netlab_topology::management::LineKind::VtyRange { first: 5, last: 15 },
+            |policy| {
+                policy.line.login = Login::Password;
+                policy.line.password = None;
+                policy.access_class = Some("10".into());
+            },
+        );
         cfg.users.insert(
             "lab-admin".into(),
             User {
@@ -2831,6 +2849,11 @@ mod tests {
             required_features(&project)
                 .iter()
                 .any(|key| key == DEVICE_MANAGEMENT)
+        );
+        assert!(
+            required_features(&project)
+                .iter()
+                .any(|key| key == DEVICE_MANAGEMENT_LINES)
         );
         let serialized = serde_json::to_string(&project.configuration_snapshot()).unwrap();
         assert!(!serialized.contains("test-only-passphrase"));
