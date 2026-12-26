@@ -3,6 +3,7 @@ mod aaa_client_ui;
 mod aggregation_monitor;
 mod aggregation_ui;
 mod appearance;
+mod branding;
 mod canvas_ui;
 mod desktop_icons;
 mod device_files_ui;
@@ -42,6 +43,7 @@ mod rip_ui;
 mod ripng_ui;
 mod route_ui;
 mod router_config_ui;
+mod service_visibility;
 mod services;
 mod snmp_client_ui;
 mod spanning_tree_ui;
@@ -84,7 +86,8 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 710.0])
-            .with_min_inner_size([760.0, 485.0]),
+            .with_min_inner_size([760.0, 485.0])
+            .with_icon(branding::window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -694,8 +697,8 @@ impl Locale {
             ),
             HostApply => ("Apply IPv4", "Применить IPv4"),
             HostInvalid => (
-                "Enter an address and prefix, for example 192.0.2.10/24.",
-                "Введите адрес и префикс, например 192.0.2.10/24.",
+                "Enter a valid IPv4 address, optionally with a prefix (192.0.2.10/24).",
+                "Введите корректный IPv4-адрес, при необходимости с префиксом (192.0.2.10/24).",
             ),
             EchoReady => ("Run ping", "Запустить ping"),
             EchoBlocked => (
@@ -1108,8 +1111,8 @@ impl Locale {
                 "Введите номер VLAN от 1 до 4094.",
             ),
             SubifInvalidIp => (
-                "Enter a host IPv4 address and prefix, for example 192.0.2.1/24.",
-                "Введите IPv4-адрес узла и префикс, например 192.0.2.1/24.",
+                "Enter a valid host IPv4 address, optionally with a prefix (192.0.2.1/24).",
+                "Введите корректный IPv4-адрес узла, при необходимости с префиксом (192.0.2.1/24).",
             ),
             SubifDuplicate => (
                 "This port already has that VLAN.",
@@ -1529,12 +1532,15 @@ impl Workspace {
         self.clean_checkpoint = None;
         self.dirty = dirty;
     }
+    #[cfg(test)]
     fn add(&mut self, kind: Kind) -> bool {
         self.add_equipment(kind, None, None, None)
     }
+    #[cfg(test)]
     fn add_model(&mut self, model: EquipmentModel) -> bool {
         self.add_equipment(Kind::from(model.profile()), Some(model), None, None)
     }
+    #[cfg(test)]
     fn add_custom(&mut self, profile: Profile, layout: CustomLayout) -> bool {
         layout.valid_for(profile)
             && self.add_equipment(Kind::from(profile), None, Some(layout), None)
@@ -1898,6 +1904,12 @@ impl EventFilter {
 
 #[derive(Default)]
 struct DeviceTerminal {
+    initialized: bool,
+    remote: Option<(
+        NodeId,
+        netlab_packet_core::management::Target,
+        netlab_topology::management::Protocol,
+    )>,
     session: netlab_device_cli::Session,
     input: String,
     transcript: VecDeque<String>,
@@ -1927,6 +1939,17 @@ impl DeviceTerminal {
         locale: Locale,
         probe: Option<&netlab_packet_core::EchoSession>,
     ) {
+        if workspace.topology.powered(id) != Some(true) {
+            self.initialized = false;
+            self.input.clear();
+            self.transcript.clear();
+            ui.label("Device powered off");
+            return;
+        }
+        if !self.initialized {
+            self.session = netlab_device_cli::Session::console(&workspace.topology, id);
+            self.initialized = true;
+        }
         let salt = ("device-terminal", id.get());
         let prompt = self
             .session
@@ -1949,14 +1972,23 @@ impl DeviceTerminal {
         );
         use terminal_ui::Action;
         let command = match action {
-            Action::Submit(line) if line.trim().is_empty() => {
+            Action::Submit(line)
+                if line.trim().is_empty() && !self.session.authentication_pending() =>
+            {
                 self.append(prompt.clone());
                 None
             }
             Action::Submit(line) => Some(line),
             Action::Interrupt => {
                 let input = std::mem::take(&mut self.input);
-                self.append(format!("{prompt} {input}^C"));
+                self.append(format!(
+                    "{prompt} {}^C",
+                    if self.session.secret_input() {
+                        "[redacted]".into()
+                    } else {
+                        netlab_device_cli::redact_command(&input)
+                    }
+                ));
                 None
             }
             Action::Clear => {
@@ -2150,17 +2182,38 @@ impl DeviceTerminal {
         security: Option<netlab_device_cli::SecurityView<'_>>,
         packet_trace: Option<&[netlab_packet_core::Entry]>,
     ) {
-        if self.input.trim().is_empty() {
+        if self.input.trim().is_empty() && !self.session.authentication_pending() {
             self.input.clear();
             return;
         }
         let line = std::mem::take(&mut self.input);
-        self.editor.remember(&line);
+        let display = if self.session.secret_input() {
+            "[redacted]".into()
+        } else {
+            netlab_device_cli::redact_command(&line)
+        };
+        if !self.session.authentication_pending() && line == display {
+            self.editor.remember(&line);
+        }
+        if let Some((pc, target, protocol)) = self.remote {
+            let snapshot = workspace.service_project();
+            match netlab_packet_core::management::exchange(&snapshot, pc, target, protocol) {
+                Ok(report)
+                    if matches!(
+                        report.outcome,
+                        netlab_packet_core::tcp::Outcome::Received(_)
+                    ) => {}
+                _ => {
+                    self.append("Connection lost; command not executed.".into());
+                    return;
+                }
+            }
+        }
         let prompt = self
             .session
             .prompt(&workspace.topology, id)
             .unwrap_or_default();
-        self.append(format!("{prompt} {line}"));
+        self.append(format!("{prompt} {display}"));
         let previous = workspace.topology.clone();
         let bindings: Vec<_> = workspace
             .dhcp
@@ -2309,8 +2362,17 @@ impl ConfigDraft {
                 let edit = egui::TextEdit::singleline(&mut self.input)
                     .desired_width(125.0)
                     .char_limit(limit);
-                if ui.add(edit).changed() {
+                let response = ui.add(edit);
+                if response.changed() {
                     self.invalid = false;
+                }
+                if response.lost_focus()
+                    && matches!(
+                        label,
+                        Text::HostAddress | Text::InterfaceAddress | Text::SubifIp
+                    )
+                {
+                    autofill_ipv4_prefix(&mut self.input);
                 }
                 ui.button(locale.get(Text::ConfigApply)).clicked()
             })
@@ -2335,7 +2397,12 @@ impl DevicePage {
     fn new(profile: Profile, model: Option<EquipmentModel>) -> Self {
         let mode = if model == Some(EquipmentModel::IpPhone) {
             0
-        } else if profile == Profile::Router || model == Some(EquipmentModel::InternetCloud) {
+        } else if profile == Profile::Router
+            || matches!(
+                model,
+                Some(EquipmentModel::InternetCloud | EquipmentModel::WirelessAccessPoint)
+            )
+        {
             2
         } else if matches!(
             profile,
@@ -2356,11 +2423,12 @@ impl DevicePage {
         match self.mode {
             0 => true,
             1 | 2 => {
-                self.model != Some(EquipmentModel::IpPhone)
-                    && matches!(
-                        self.profile,
-                        Profile::Computer | Profile::Server | Profile::Switch | Profile::Router
-                    )
+                (self.mode == 2 && self.model == Some(EquipmentModel::WirelessAccessPoint))
+                    || self.model != Some(EquipmentModel::IpPhone)
+                        && matches!(
+                            self.profile,
+                            Profile::Computer | Profile::Server | Profile::Switch | Profile::Router
+                        )
             }
             3 => self.profile == Profile::Router,
             _ => false,
@@ -2375,6 +2443,7 @@ impl DevicePage {
 }
 
 struct Desktop {
+    brand: egui::TextureHandle,
     workspace: Workspace,
     locale: Locale,
     backend: String,
@@ -2405,6 +2474,9 @@ struct Desktop {
     interface_drafts: BTreeMap<Endpoint, ConfigDraft>,
     pending_port: Option<Endpoint>,
     cable_tool: canvas_ui::CableTool,
+    placement_tool: Option<canvas_ui::Placement>,
+    repeat_tool: bool,
+    shift_click: canvas_ui::ShiftClick,
     custom_catalog: equipment_ui::Catalog,
     custom_resize: equipment_ui::Resize,
     selected_cable: Option<LinkId>,
@@ -2443,6 +2515,12 @@ struct Desktop {
     smoke_frames: Option<u8>,
     pending_open: Option<(Workspace, PathBuf, bool)>,
     file_compatibility: Option<file_compat::Assessment>,
+    packet_tracer_export:
+        Option<Result<netlab_project_format::packet_tracer::ScriptPreview, String>>,
+    native_pkt_export: Option<Result<netlab_project_format::native_pkt::Preview, String>>,
+    native_pkt_status: Option<String>,
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    native_pkt_path: String,
     drag: Option<DeviceDrag>,
     camera: canvas_ui::Camera,
     appearance_settings: appearance::Preference,
@@ -2464,6 +2542,7 @@ impl Desktop {
         appearance::install(ctx);
         ctx.set_theme(egui::Theme::Dark);
         Self {
+            brand: branding::header(ctx),
             workspace: Workspace::new(),
             locale: Locale::En,
             backend,
@@ -2494,6 +2573,9 @@ impl Desktop {
             interface_drafts: Default::default(),
             pending_port: None,
             cable_tool: Default::default(),
+            placement_tool: None,
+            repeat_tool: false,
+            shift_click: Default::default(),
             custom_catalog: Default::default(),
             custom_resize: Default::default(),
             selected_cable: None,
@@ -2532,6 +2614,11 @@ impl Desktop {
             smoke_frames: None,
             pending_open: None,
             file_compatibility: None,
+            packet_tracer_export: None,
+            native_pkt_export: None,
+            native_pkt_status: None,
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            native_pkt_path: String::new(),
             drag: None,
             camera: Default::default(),
             appearance_settings: Default::default(),
@@ -2553,6 +2640,7 @@ impl Desktop {
             self.drag = None;
             self.pending_port = None;
             self.cable_tool.cancel();
+            self.placement_tool = None;
             self.selected_cable = None;
             self.rename = None;
             self.ipv4_edit = None;
@@ -2575,22 +2663,21 @@ impl Desktop {
         model: Option<EquipmentModel>,
         layout: Option<CustomLayout>,
     ) -> bool {
-        let placement = self.camera.placement(&self.workspace.topology);
-        if let Some(layout) = layout
-            && !layout.valid_for(kind.profile())
-        {
+        if layout.is_some_and(|layout| !layout.valid_for(kind.profile())) {
             return false;
         }
-        if placement.is_some() {
-            return self.workspace.add_equipment(kind, model, layout, placement);
-        }
-        if let Some(model) = model {
-            self.workspace.add_model(model)
-        } else if let Some(layout) = layout {
-            self.workspace.add_custom(kind.profile(), layout)
-        } else {
-            self.workspace.add(kind)
-        }
+        self.cable_tool.cancel();
+        self.drag = None;
+        self.pending_port = None;
+        self.selected_cable = None;
+        let tool = canvas_ui::Placement {
+            kind,
+            model,
+            layout,
+        };
+        self.placement_tool = (self.placement_tool != Some(tool)).then_some(tool);
+        self.repeat_tool = false;
+        true
     }
 
     fn catalog(&mut self, ctx: &Context) {
@@ -2617,9 +2704,20 @@ impl Desktop {
                             } else {
                                 tr(label)
                             };
-                            if canvas_ui::device_button(ui, kind, None, caption, tr(label))
-                                .clicked()
-                            {
+                            let selected = self.placement_tool
+                                == Some(canvas_ui::Placement {
+                                    kind,
+                                    model: None,
+                                    layout: None,
+                                });
+                            let response =
+                                canvas_ui::device_button(ui, kind, None, caption, tr(label));
+                            let response = if selected {
+                                response.highlight()
+                            } else {
+                                response
+                            };
+                            if response.clicked() {
                                 self.cable_tool.cancel();
                                 self.pending_port = None;
                                 self.selected_cable = None;
@@ -2627,47 +2725,56 @@ impl Desktop {
                                     .then_some(Text::QueueError);
                             }
                         }
-                        if canvas_ui::device_button(
-                            ui,
-                            Kind::Pc,
-                            Some(EquipmentModel::IpPhone),
-                            services::label(self.locale, "IP Phone", "IP-телефон"),
-                            services::label(self.locale, "Add IP Phone", "Добавить IP-телефон"),
-                        )
-                        .clicked()
-                        {
-                            self.cable_tool.cancel();
-                            self.pending_port = None;
-                            self.selected_cable = None;
-                            self.notice = (!self.add_catalog_equipment(
-                                Kind::Pc,
-                                Some(EquipmentModel::IpPhone),
-                                None,
-                            ))
-                            .then_some(Text::QueueError);
-                        }
-                        if canvas_ui::device_button(
-                            ui,
-                            Kind::Server,
-                            Some(EquipmentModel::InternetCloud),
-                            services::label(self.locale, "Internet Cloud", "Интернет (WAN)"),
-                            services::label(
-                                self.locale,
+                        for (model, name_en, name_ru, add_en, add_ru) in [
+                            (
+                                EquipmentModel::IpPhone,
+                                "IP Phone",
+                                "IP-телефон",
+                                "Add IP Phone",
+                                "Добавить IP-телефон",
+                            ),
+                            (
+                                EquipmentModel::WirelessAccessPoint,
+                                "Wi-Fi access point",
+                                "Точка доступа Wi-Fi",
+                                "Add Wi-Fi access point",
+                                "Добавить точку доступа Wi-Fi",
+                            ),
+                            (
+                                EquipmentModel::InternetCloud,
+                                "Internet Cloud",
+                                "Интернет (WAN)",
                                 "Add Internet Cloud",
                                 "Добавить Интернет (WAN)",
                             ),
-                        )
-                        .clicked()
-                        {
-                            self.cable_tool.cancel();
-                            self.pending_port = None;
-                            self.selected_cable = None;
-                            self.notice = (!self.add_catalog_equipment(
-                                Kind::Server,
-                                Some(EquipmentModel::InternetCloud),
-                                None,
-                            ))
-                            .then_some(Text::QueueError);
+                        ] {
+                            let kind = Kind::from(model.profile());
+                            let selected = self.placement_tool
+                                == Some(canvas_ui::Placement {
+                                    kind,
+                                    model: Some(model),
+                                    layout: None,
+                                });
+                            let response = canvas_ui::device_button(
+                                ui,
+                                kind,
+                                Some(model),
+                                services::label(self.locale, name_en, name_ru),
+                                services::label(self.locale, add_en, add_ru),
+                            );
+                            let response = if selected {
+                                response.highlight()
+                            } else {
+                                response
+                            };
+                            if response.clicked() {
+                                self.cable_tool.cancel();
+                                self.pending_port = None;
+                                self.selected_cable = None;
+                                self.notice =
+                                    (!self.add_catalog_equipment(kind, Some(model), None))
+                                        .then_some(Text::QueueError);
+                            }
                         }
                         ui.add_space(8.0);
                         ui.separator();
@@ -2695,6 +2802,8 @@ impl Desktop {
                                 self.drag = None;
                                 self.pending_port = None;
                                 self.selected_cable = None;
+                                self.placement_tool = None;
+                                self.repeat_tool = false;
                                 self.cable_tool.choose(cable);
                             }
                         }
@@ -4105,6 +4214,7 @@ impl Desktop {
         self.custom_resize = Default::default();
         self.pending_port = None;
         self.cable_tool.cancel();
+        self.placement_tool = None;
         self.selected_cable = None;
         self.rename = None;
         self.notice = if matches!(action, FileAction::Recover) {
@@ -4160,13 +4270,16 @@ impl Desktop {
     }
 
     fn canvas(&mut self, ctx: &Context) {
+        let repeat_click = ctx.input(|input| self.shift_click.observe(input));
         self.cable_tool.reconcile(&self.workspace.topology);
         if self.pending_file.is_some()
-            || (self.cable_tool.active()
+            || ((self.cable_tool.active() || self.placement_tool.is_some())
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
         {
             self.cable_tool.cancel();
+            self.placement_tool = None;
         }
+        let mut place_at = None;
         let tr = |key| self.locale.get(key);
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -4227,15 +4340,22 @@ impl Desktop {
                 self.drag = None;
                 self.pending_port = None;
                 self.cable_tool.cancel();
+                self.placement_tool = None;
                 self.topology_search.reveal = Some(id);
             }
             ui.horizontal_wrapped(|ui| {
-                if self.cable_tool.active() {
+                if let Some(tool) = self.placement_tool {
+                    let name = tool.model.map_or_else(|| tr(tool.kind.label()), EquipmentModel::name);
+                    ui.label(RichText::new(format!("{name}  ·  {}", services::label(self.locale, "Click workspace to place · Shift: repeat", "Щёлкните на поле · Shift: повтор"))).strong());
+                    ui.checkbox(&mut self.repeat_tool, services::label(self.locale, "Repeat", "Повтор")).on_hover_text(services::label(self.locale, "Keep placing the selected device until cancelled", "Размещать выбранное устройство до отмены"));
+                    if ui.small_button(services::label(self.locale, "Cancel", "Отмена")).on_hover_text("Esc").clicked() { self.placement_tool = None; }
+                } else if self.cable_tool.active() {
                     ui.label(
                         RichText::new(self.cable_tool.hint(self.locale, &self.workspace.topology))
                             .strong()
                             .color(self.cable_tool.cable.unwrap().color()),
                     );
+                    ui.checkbox(&mut self.repeat_tool, services::label(self.locale, "Repeat", "Повтор")).on_hover_text(services::label(self.locale, "Keep the selected cable after each connection", "Сохранять выбранный кабель после каждого соединения"));
                     if ui
                         .small_button(tr(Text::CancelLink))
                         .on_hover_text("Esc")
@@ -4323,7 +4443,7 @@ impl Desktop {
                         self.minimap.visible = Some(visible);
                         ui.ctx().request_repaint();
                     }
-                    if self.pending_file.is_none() && !self.cable_tool.active() && !navigation {
+                    if self.pending_file.is_none() && !self.cable_tool.active() && self.placement_tool.is_none() && !navigation {
                         let events = ui.input(|input| input.events.clone());
                         for event in events {
                             match event {
@@ -4459,7 +4579,7 @@ impl Desktop {
                             let b_point = to_screen(position(b.node, to.position)) + offset;
                             Some((id, canvas_ui::CablePath::new(a_point, b_point, lanes[&id], scale)))
                         }).collect();
-                    let hovered_link = if navigation || over_device || self.cable_tool.active() {
+                    let hovered_link = if navigation || over_device || self.cable_tool.active() || self.placement_tool.is_some() {
                         None
                     } else {
                         pointer.and_then(|p| canvas_ui::hovered_cable(&link_paths, p))
@@ -4574,10 +4694,10 @@ impl Desktop {
                         self.workspace.selected = None;
                     }
                     if let (Some(cable), Some(source), Some(pointer)) =
-                        (self.cable_tool.cable, self.cable_tool.source, pointer)
-                        && let Some(node) = self.workspace.topology.node(source.node)
+                        (self.cable_tool.cable, self.cable_tool.source_node(), pointer)
+                        && let Some(node) = self.workspace.topology.node(source)
                     {
-                        let start = to_screen(position(source.node, node.position))
+                        let start = to_screen(position(source, node.position))
                             + tile_size * 0.5
                             - egui::vec2(0.0, 9.0 * scale);
                         painter.line_segment(
@@ -4599,8 +4719,8 @@ impl Desktop {
                             ui.id().with(("device", id.get())),
                             Sense::click_and_drag(),
                         );
-                        if navigation {
-                            // Navigation does not select or move devices, even over their icon.
+                        if navigation || self.placement_tool.is_some() {
+                            // Navigation/placement does not select or move devices, even over their icon.
                         } else if self.cable_tool.active() {
                             if tile.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -4609,6 +4729,7 @@ impl Desktop {
                                 self.cable_tool.open_picker(
                                     id,
                                     tile.interact_pointer_pos().unwrap_or(card.center()),
+                                    repeat_click || self.repeat_tool,
                                 );
                             }
                         } else {
@@ -4622,7 +4743,7 @@ impl Desktop {
                             }
                         }
                         let focused = self.workspace.selected == Some(id)
-                            || self.cable_tool.source.is_some_and(|e| e.node == id);
+                            || self.cable_tool.source_node() == Some(id);
                         if focused || (!navigation && tile.hovered()) {
                             painter.rect(
                                 canvas_ui::node_hit_rect(card, scale),
@@ -4652,8 +4773,22 @@ impl Desktop {
                             FontId::proportional(font_size),
                             ui.visuals().text_color(),
                         );
-                        if !navigation && !self.cable_tool.active() {
+                        if !navigation && !self.cable_tool.active() && self.placement_tool.is_none() {
                             tile.on_hover_text(&node.name);
+                        }
+                    }
+                    if let Some(tool) = self.placement_tool
+                        && !navigation && self.pending_file.is_none()
+                        && let Some(pointer) = pointer
+                        && clipped.contains(pointer)
+                        && ui.ctx().layer_id_at(pointer) == Some(ui.layer_id())
+                    {
+                        let position = canvas_ui::Placement::position(camera, rect, pointer);
+                        let card = egui::Rect::from_min_size(to_screen(position), tile_size);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        canvas_ui::device_glyph(&painter, canvas_ui::node_icon_rect(card, scale), tool.kind, tool.model, tool.kind.color().gamma_multiply(0.65), ui.visuals().dark_mode);
+                        if ui.input(|input| input.pointer.primary_clicked()) && !over_device {
+                            place_at = Some((position, repeat_click || self.repeat_tool));
                         }
                     }
                     for (anchor, position, caption) in labels {
@@ -4677,13 +4812,30 @@ impl Desktop {
                     }
                 });
         });
-        if let Some(link) = self
-            .cable_tool
-            .show_picker(ctx, &mut self.workspace, self.locale)
+        if let Some((position, repeat)) = place_at
+            && let Some(tool) = self.placement_tool
         {
+            self.selected_cable = None;
+            self.notice = (!tool.place(
+                &mut self.workspace,
+                position,
+                repeat,
+                &mut self.placement_tool,
+            ))
+            .then_some(Text::QueueError);
+        }
+        if let Some(link) = self.cable_tool.show_picker(
+            ctx,
+            &mut self.workspace,
+            self.locale,
+            repeat_click || self.repeat_tool,
+        ) {
             self.selected_cable = Some(link);
             self.workspace.selected = None;
             self.notice = None;
+        }
+        if self.placement_tool.is_none() && !self.cable_tool.active() {
+            self.repeat_tool = false;
         }
     }
 }
@@ -4858,18 +5010,42 @@ fn format_ipv4(value: Option<netlab_topology::HostIpv4>) -> String {
     })
 }
 
+/// Legacy classful defaults apply only when the user omitted a mask.
+/// Never use them for computed routes or replace a supplied CIDR prefix.
+fn classful_prefix(address: std::net::Ipv4Addr) -> Option<u8> {
+    match address.octets()[0] {
+        1..=126 => Some(8),
+        128..=191 => Some(16),
+        192..=223 => Some(24),
+        _ => None,
+    }
+}
+
+fn autofill_ipv4_prefix(input: &mut String) {
+    if !input.contains('/')
+        && let Ok(Some(ip)) = parse_ipv4(input)
+    {
+        *input = format_ipv4(Some(ip));
+    }
+}
+
 fn parse_ipv4(input: &str) -> Result<Option<netlab_topology::HostIpv4>, ()> {
     let input = input.trim();
     if input.is_empty() {
         return Ok(None);
     }
-    let (address, prefix) = input.split_once('/').ok_or(())?;
-    netlab_topology::HostIpv4::new(
-        address.trim().parse().map_err(|_| ())?,
-        prefix.trim().parse().map_err(|_| ())?,
-    )
-    .map(Some)
-    .map_err(|_| ())
+    let (address, prefix) = input
+        .split_once('/')
+        .map_or((input, None), |(address, prefix)| (address, Some(prefix)));
+    let address = address.trim().parse().map_err(|_| ())?;
+    let prefix = match prefix {
+        Some(prefix) if !prefix.contains('/') => router_config_ui::parse_mask(prefix).ok_or(())?,
+        Some(_) => return Err(()),
+        None => classful_prefix(address).ok_or(())?,
+    };
+    netlab_topology::HostIpv4::new(address, prefix)
+        .map(Some)
+        .map_err(|_| ())
 }
 
 fn pick_pdu_device(
@@ -5147,11 +5323,9 @@ impl eframe::App for Desktop {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("NETLAB")
-                        .strong()
-                        .size(20.0)
-                        .color(ui.visuals().hyperlink_color),
+                ui.add(
+                    egui::Image::new((self.brand.id(), egui::vec2(120.0, 36.0)))
+                        .alt_text("CardBoard NetLab"),
                 );
                 ui.separator();
                 ui.menu_button(self.locale.get(Text::File), |ui| {
@@ -5191,6 +5365,42 @@ impl eframe::App for Desktop {
                     if ui.button(self.locale.get(Text::SaveAs)).clicked() {
                         ui.close();
                         self.save(true);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.workspace.topology.nodes().next().is_some(),
+                            egui::Button::new(services::label(
+                                self.locale,
+                                "Save as Packet Tracer (.pkt, experimental)…",
+                                "Сохранить как Packet Tracer (.pkt, эксперимент)…",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.native_pkt_status = None;
+                        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                        self.native_pkt_path.clear();
+                        self.native_pkt_export = Some(netlab_project_format::native_pkt::preview(
+                            &self.workspace.topology,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(
+                            self.workspace.topology.nodes().next().is_some(),
+                            egui::Button::new(services::label(
+                                self.locale,
+                                "Export for Packet Tracer (experimental)…",
+                                "Экспорт для Packet Tracer (эксперимент)…",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.packet_tracer_export =
+                            Some(netlab_project_format::packet_tracer::script_preview(
+                                &self.workspace.topology,
+                            ));
                     }
                     #[cfg(any(target_os = "macos", target_os = "windows"))]
                     if ui
@@ -5325,6 +5535,58 @@ impl eframe::App for Desktop {
         self.presentation
             .show(ctx, &self.workspace.topology, self.locale);
         let locale = self.locale;
+        if let Some(result) = &self.native_pkt_export {
+            let mut shown = true;
+            egui::Window::new(services::label(locale,"Standalone Packet Tracer export","Автономный экспорт Packet Tracer")).id(egui::Id::new("native-pkt-export")).open(&mut shown).collapsible(false).default_width(490.0).show(ctx,|ui| {
+                ui.label(services::label(locale,"Creates a real PKT directly, without Cisco or an external process. Target: Packet Tracer 8.2.2. Experimental subset, not full compatibility.","Создаёт настоящий PKT напрямую, без Cisco и стороннего процесса. Целевая версия: Packet Tracer 8.2.2. Экспериментальное подмножество, не полная совместимость."));
+                match result {
+                    Ok(preview)=>{
+                        ui.separator();
+                        ui.label(format!("{}: {} B",services::label(locale,"File size","Размер файла"),preview.size()));
+                        if !preview.warnings.is_empty(){ui.heading(services::label(locale,"Substitutions and limitations","Замены и ограничения"));egui::ScrollArea::vertical().max_height(210.0).show(ui,|ui|{for item in &preview.warnings {ui.label(item);}});}
+                        ui.label(services::label(locale,"Existing files will never be overwritten.","Существующие файлы не будут перезаписаны."));
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        let destination=if ui.button(services::label(locale,"Save .pkt…","Сохранить .pkt…")).clicked(){rfd::FileDialog::new().add_filter("Cisco Packet Tracer",&["pkt"]).set_file_name("project.pkt").save_file()}else{None};
+                        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                        let destination={ui.label(services::label(locale,"Output file path","Путь к файлу"));ui.text_edit_singleline(&mut self.native_pkt_path);if ui.add_enabled(!self.native_pkt_path.trim().is_empty(),egui::Button::new(services::label(locale,"Save .pkt","Сохранить .pkt"))).clicked(){Some(PathBuf::from(self.native_pkt_path.trim()))}else{None}};
+                        if let Some(path)=destination {let path=if path.extension().is_none(){path.with_extension("pkt")}else{path};self.native_pkt_status=Some(match preview.save(&path){Ok(())=>format!("{}: {}",services::label(locale,"Saved","Сохранено"),path.display()),Err(reason)=>format!("{}: {reason}",services::label(locale,"Export failed","Ошибка экспорта"))});}
+                    }
+                    Err(reason)=>{ui.heading(services::label(locale,"Export blocked to prevent data loss","Экспорт заблокирован, чтобы не потерять данные"));ui.label(reason);}
+                }
+                if let Some(status)=&self.native_pkt_status{ui.separator();ui.label(status);}
+            });
+            if !shown {
+                self.native_pkt_export = None;
+                self.native_pkt_status = None;
+            }
+        }
+        if let Some(result) = &self.packet_tracer_export {
+            let mut shown = true;
+            egui::Window::new(services::label(locale, "Packet Tracer bridge", "Мост Packet Tracer"))
+                .id(egui::Id::new("packet-tracer-export"))
+                .collapsible(false).default_width(480.0).open(&mut shown)
+                .show(ctx, |ui| match result {
+                    Ok(script) => {
+                        ui.heading(services::label(locale, "Experimental export via Cisco", "Экспериментальный экспорт через Cisco"));
+                        ui.label(services::label(locale,
+                            "Packet Tracer 8.2.2 must be open. The script constructs a new blank Cisco document. It does not write a fake PKT. Features not represented by the bridge are refused.",
+                            "Нужен открытый Packet Tracer 8.2.2. Скрипт создаёт новую пустую схему Cisco. Не подменяет формат PKT. Неподдерживаемые настройки блокируются."));
+                        ui.label(services::label(locale,
+                            "1. Open a new blank document in Cisco. 2. Open your manually started PT Script Module (Application, Change User Interface, Get/Change Network Info, Miscellaneous UI). 3. In Debug paste the copied expression and press Enter. 4. Check the result; use File → Save As → .pkt only if import succeeded.",
+                            "1. Откройте пустой документ Cisco. 2. Запустите свой PT Script Module вручную (Application, Change User Interface, Get/Change Network Info, Miscellaneous UI). 3. В Debug вставьте скопированное выражение и нажмите Enter. 4. Проверьте результат; только при успешном импорте: File → Save As → .pkt."));
+                        if ui.button(services::label(locale,"Copy import expression","Скопировать выражение импорта")).clicked(){ctx.copy_text(script.expression.clone());}
+                        for warning in &script.warnings { ui.label(warning); }
+                        ui.label(services::label(locale,"Model, port and speed substitutions are listed in the import result. Full compatibility is not yet verified.","Замены моделей, портов и скоростей указаны в результате импорта. Полная совместимость пока не подтверждена."));
+                    }
+                    Err(reason) => {
+                        ui.heading(services::label(locale,"Export blocked to prevent data loss","Экспорт заблокирован, чтобы не терять данные"));
+                        ui.label(reason);
+                    }
+                });
+            if !shown {
+                self.packet_tracer_export = None;
+            }
+        }
         if let Some(assessment) = self.file_compatibility {
             let (title, detail) = assessment.describe(locale);
             let mut shown = true;
@@ -5483,11 +5745,12 @@ impl eframe::App for Desktop {
             let name = node.name.clone();
             let supports_cli = matches!(node.profile, Profile::Router | Profile::Switch);
             let is_phone = node.model == Some(EquipmentModel::IpPhone);
+            let is_ap = node.model == Some(EquipmentModel::WirelessAccessPoint);
             let is_pc = node.profile == Profile::Computer && !is_phone;
             let is_router = node.profile == Profile::Router;
             let is_server = node.profile == Profile::Server;
             let is_switch = node.profile == Profile::Switch;
-            let supports_svi = node.supports_svi();
+            let supports_svi = node.supports_management_svi();
             let page = device_pages
                 .entry(id)
                 .or_insert_with(|| DevicePage::new(node.profile, node.model));
@@ -5498,7 +5761,7 @@ impl eframe::App for Desktop {
                     .with_title(&name)
                     .with_inner_size(if is_router {
                         [840.0, 660.0]
-                    } else if is_server || supports_cli || is_pc || is_phone {
+                    } else if is_server || supports_cli || is_pc || is_phone || is_ap {
                         [650.0, 500.0]
                     } else {
                         [420.0, 320.0]
@@ -5571,7 +5834,7 @@ impl eframe::App for Desktop {
                                     } else if is_server {
                                         ui.selectable_value(&mut mode, 1, tr("Services", "Службы"));
                                     }
-                                    if supports_cli || is_pc || is_server {
+                                    if supports_cli || is_pc || is_server || is_ap {
                                         ui.selectable_value(
                                             &mut mode,
                                             2,
@@ -5614,6 +5877,15 @@ impl eframe::App for Desktop {
                                     crate::physical_ui::show(ui, workspace, id, locale);
                                 });
                             }
+                            return;
+                        }
+                        if is_ap {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                wireless_editors
+                                    .entry(id)
+                                    .or_default()
+                                    .show(ui, workspace, id, locale);
+                            });
                             return;
                         }
                         if is_pc {
@@ -6569,7 +6841,27 @@ mod tests {
         let ip = parse_ipv4("192.0.2.9 / 24").unwrap();
         assert_eq!(format_ipv4(ip), "192.0.2.9/24");
         assert_eq!(parse_ipv4(" "), Ok(None));
-        assert!(parse_ipv4("192.0.2.9").is_err());
+        assert_eq!(
+            format_ipv4(parse_ipv4("192.0.2.9").unwrap()),
+            "192.0.2.9/24"
+        );
+        assert_eq!(format_ipv4(parse_ipv4("10.0.0.1").unwrap()), "10.0.0.1/8");
+        assert_eq!(
+            format_ipv4(parse_ipv4("172.16.0.1").unwrap()),
+            "172.16.0.1/16"
+        );
+        assert_eq!(
+            format_ipv4(parse_ipv4("10.1.2.3/27").unwrap()),
+            "10.1.2.3/27"
+        );
+        assert!(parse_ipv4("224.0.0.1").is_err());
+        assert!(parse_ipv4("192.0.2.9/").is_err());
+        let mut field = String::from("10.2.3.4");
+        autofill_ipv4_prefix(&mut field);
+        assert_eq!(field, "10.2.3.4/8");
+        let mut field = String::from("10.2.3.4/24");
+        autofill_ipv4_prefix(&mut field);
+        assert_eq!(field, "10.2.3.4/24");
         assert!(parse_ipv4("192.0.2.9/99").is_err());
     }
 

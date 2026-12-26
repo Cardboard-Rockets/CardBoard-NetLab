@@ -22,6 +22,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --offline --target x86_64-pc-windows-msvc -- -D warnings
       - run: cargo test --workspace --locked --offline --target x86_64-pc-windows-msvc
       - run: cargo test -p netlab-desktop --example stage08_report_variants --example stage09_fixtures --example stage13_nat --example stage13_console --example stage15_voice --example stage18_rehearsal --locked --offline --target x86_64-pc-windows-msvc
+      - run: cargo test -p netlab-project-format --example pr9_complete --locked --offline --target x86_64-pc-windows-msvc
       - run: cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | python scripts/check-dependency-licenses.py
       - name: Native release build
         run: cargo build --release --workspace --locked --offline --target x86_64-pc-windows-msvc
@@ -37,10 +38,16 @@ jobs:
           cargo run --release --locked --offline --target x86_64-pc-windows-msvc -p netlab-desktop --example stage09_fixtures -- "$env:RUNNER_TEMP/netlab-smoke"
           if ($LASTEXITCODE -ne 0) { throw "Fixture generation failed" }
           $exe = Join-Path (Get-Location) "target/x86_64-pc-windows-msvc/release/netlab-desktop.exe"
-          $cnl = Join-Path $env:RUNNER_TEMP "netlab-smoke/LAB-08A.cnl"
-          $process = Start-Process -FilePath $exe -ArgumentList "--open",('"' + $cnl + '"'),"--smoke-test" -PassThru
-          if (-not $process.WaitForExit(30000)) {
-              $process.Kill()
-              throw "Native Windows smoke test timed out"
+          $regular = Join-Path $env:RUNNER_TEMP "netlab-smoke/LAB-08A.cnl"
+          $pr9 = Join-Path $env:RUNNER_TEMP "netlab-smoke/PR9.cnl"
+          cargo run --release --locked --offline --target x86_64-pc-windows-msvc -p netlab-project-format --example pr9_complete -- "$pr9"
+          if ($LASTEXITCODE -ne 0) { throw "PR9 fixture generation failed" }
+          $http = Join-Path (Get-Location) "practicals/HTTP-Multi-Asset.cnl"
+          foreach ($cnl in @($regular, $pr9, $http)) {
+              $process = Start-Process -FilePath $exe -ArgumentList "--open",('"' + $cnl + '"'),"--smoke-test" -PassThru
+              if (-not $process.WaitForExit(30000)) {
+                  $process.Kill()
+                  throw "Native Windows smoke test timed out: $cnl"
+              }
+              if ($process.ExitCode -ne 0) { throw "Native Windows smoke test failed: $cnl ($($process.ExitCode))" }
           }
-          if ($process.ExitCode -ne 0) { throw "Native Windows smoke test failed: $($process.ExitCode)" }

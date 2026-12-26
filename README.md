@@ -41,11 +41,79 @@ fixture does not configure routes. For a routed IPv4 example see
 LAB-05 in [TESTING.md](TESTING.md). Copper counters include Ethernet
 FCS but not the preamble. General external packet import is not supported.
 
-Packet Tracer 8.2.2 compatibility is still under investigation. A separate
-topology created through Cisco's documented scripting interface was saved and
-reopened in Packet Tracer. Successful traffic in that file and two-way
-exchange with NetLab have not been verified. NetLab does not offer standalone
-`.pkt`, `.pka` or `.pkz` import/export.
+### Experimental autonomous Packet Tracer export
+
+Choose **File → Save as Packet Tracer (.pkt, experimental)**. NetLab writes a
+native file directly from the current validated project with its built-in Rust
+writer and standard RustCrypto components. No running/installed Cisco app,
+Python, script, native template, vendor firmware, external process, or network
+access is needed for generation. The target reader tested is Packet Tracer
+8.2.2 (macOS). It does not import PKT/PKA/PKZ.
+
+The standalone writer constructs its own XML model, including device and port
+references, logical positions, copper cable wiring, IPv4, VLAN, static routes,
+DHCP server pools and CME configuration. Native 8.2.2 testing covers:
+
+- 2811, 2960-24TT, PC-PT, Server-PT, 7960: direct ICMP, cross-VLAN isolation,
+  DHCP and routed ICMP, both CME extensions (6000 and 7000) registered, rang,
+  connected and disconnected across two network segments in an autonomously
+  generated PKT. Initial ARP/STP/DHCP convergence can take simulated time.
+- 1941, 2911 and ISR4331: standalone two-port routing and a combined three-router
+  network with static routes, including the third GigabitEthernet port on 2911.
+  Routers are assigned separate physical racks to prevent native rack-power
+  allocation crashes without altering the logical topology.
+- Router-PT: custom modular router with four GigabitEthernet and two
+  FastEthernet interfaces; all six connections and routed ICMP verified.
+- 3650-24PS (with AC power supply), Switch-PT, Hub-PT, Bridge-PT and Repeater-PT:
+  both individual and combined copper-path ICMP tests passed; 3650's empty SFP
+  slots are not counted as usable copper ports. Advanced L3/PoE, fiber/serial,
+  router DHCP/relay and other device/protocol combinations require validation.
+
+Model selection ranks compatible existing devices by capacity and actual port
+speed; substitutions, port renames and downgrades are surfaced before saving.
+Unsupported configurations fail explicitly; an existing file is never overwritten. The new Wi-Fi AP and management/HTTP asset configurations are not yet validated for native PKT export; unsupported states are rejected rather than silently downgraded.
+A manually configured SCCP handset with DHCP is translated to Cisco option-150
+provisioning only if the virtual network verifies the same CME and unique
+assigned extension. The conversion is reported; the original CNL is unchanged.
+Do not advertise 100% compatibility or distribute the experimental writer as
+release-grade until remaining native validation and format licensing review.
+
+Container interoperability documentation: [python-pka-to-xml](https://github.com/izerhaf7/python-pka-to-xml)
+(MIT; tested commit `23f1387f8bf5725c98215be7d7bb611c681a9484`); the NetLab writer
+is independently implemented and only constructs own unprotected network files.
+No proprietary Cisco binary, image, code, or assessment material is bundled.
+
+Developer command:
+
+```sh
+cargo run --locked --offline -p netlab-project-format --example export_native_pkt -- practicals/PR8-VLAN10-20.cnl /tmp/lab.pkt
+```
+
+### Optional app-assisted bridge (fallback)
+
+A generated script uses the documented Packet Tracer Script Module API to
+construct a blank native document, select available models by required port
+count/type and report port substitutions and speed downgrades. Save the
+resulting document from Packet Tracer itself after checking the import result
+and behavior. Unsupported CNL configurations are rejected, not silently stripped.
+
+In NetLab choose File → Export for Packet Tracer (experimental) → Copy import
+expression. In Packet Tracer create a **new empty document** and a temporary,
+manually started PT Script Module (Application, Change User Interface,
+Get Network Info, Change Network Info, Miscellaneous UI; no external network or
+file privileges required). Open Debug, paste the expression and press Enter.
+If it reports success, review the mappings, test the network and use File → Save
+As `.pkt`. Remove the temporary module afterward. Never run on an existing project.
+For developers, generate a script file with:
+
+```sh
+cargo run --locked --offline -p netlab-project-format --example export_packet_tracer -- practicals/PR8-VLAN10-20.cnl /tmp/lab.js
+```
+
+Import that JavaScript file into the module, choose Run File and invoke
+`netlabImport()` in Debug explicitly. Native testing: the VLAN10/20 classroom
+fixture was created in Packet Tracer 8.2.2 and reopened; within-VLAN ping passed
+4/4 and cross-VLAN ping was blocked 0/4. The 10-device/9-link DHCP/CME classroom fixture was also generated by the bridge, saved in Packet Tracer and reopened. Both DHCP ranges and option 150 were retained; PC/Server Gigabit modules and phone power adapters were retained. DHCP renewal on all four clients succeeded, routed ping passed 4/4 after ARP convergence, and a GUI call from extension 6000 to 7000 rang, connected, and disconnected. The 7960 is limited to FastEthernet, so the simulated 1 Gbit/s handset port is reported as a downgrade. Other device models, cable media and application/protocol combinations still require native validation; release-level PKT support is not established.
 
 ## macOS editor prototype
 
@@ -55,11 +123,11 @@ sh scripts/package-dev-macos.sh
 open 'target/local-ui/CardBoard NetLab.app'
 ```
 
-The development app uses Metal and works offline once dependencies are downloaded. Add devices from the catalog, select them to inspect, or double-click to open separate windows. Choose a cable type under Connections, click the first device and pick a compatible free interface, then click the second device and pick its interface. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
+The development app uses Metal and works offline once dependencies are downloaded. Select a device from the catalog and click the workspace to place it; hold Shift during placement or enable Repeat to place another of the same type. Esc cancels the tool. Select existing devices to inspect, or double-click to open separate windows. Automatic cable chooses both compatible free data interfaces itself; explicit cable types always display both port pickers. Shift or Repeat keeps the cable tool selected after a completed connection. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
 
 ## Supplied classroom exercises
 
-Editable VLAN, IP telephony and opt-in WAN examples are in [practicals/](practicals/README.md). PR8.5 uses a simulated two-controller CME lesson, not a real telephony service.
+Editable VLAN, IP telephony, multi-resource HTTP and opt-in WAN examples are in [practicals/](practicals/README.md). PR8.5 uses a simulated two-controller CME lesson, not a real telephony service.
 
 ## Offline virtual device CLI
 
@@ -68,11 +136,11 @@ or previews a pasted config before updating the running device. Only the
 supported text fields are replaced; save to startup separately.
 
 On a PC, IP Configuration changes the same IPv4 settings as the inspector.
-Command Prompt supports local IPv4 ping and shows the most recently learned
-neighbor with `arp -a`. To manage a router or switch from the PC, join their
-Console ports and open the PC's Console tab. It uses a separate terminal session
-from the device window. The virtual link and both device configurations survive
-saving and reopening a project; terminal history does not.
+Command Prompt uses four actual virtual ICMP probes by default, reports received bytes, measured simulated RTT, IPv4 TTL and loss, and shows the learned neighbor with `arp -a`. Traceroute probes successive TTLs and reports only returned hops. Duplicate IP addresses on disconnected LANs/VLANs do not conflict globally. When an IPv4 mask is omitted, the classful /8, /16 or /24 is suggested; explicit prefixes and masks are preserved.
+
+To manage a router or switch from a PC, join their Console ports and open Desktop → Terminal. The separate Remote console app (or PC commands `ssh -l admin <IPv4>` and `telnet <IPv4>`) supports virtual management over actual simulated TCP, with `enable secret`, `username ... privilege ... secret`, `line console 0`, `line vty 0 4`, `login local`, `transport input ssh telnet`, and standard named/numeric `access-class ... in` restrictions. SSH requires the virtual domain/key setup. These are NetLab teaching sessions, not real encrypted SSH or real Telnet sockets. Credentials are lab-only; use no real passwords. The links and settings survive reopening; terminal sessions/history do not. File/project editor access is intentionally not restricted by virtual CLI passwords.
+
+A dedicated Wi-Fi access point is available in the catalog. Configure its virtual SSID and protection, connect its FastEthernet uplink to a LAN, then associate a PC in Desktop → Wireless using matching lab credentials. The AP acts as a Layer-2 bridge, so DHCP, DNS and packet routing follow the wired LAN, not a separate fake network. Radio authentication is an educational association model, not an RF or WPA encryption implementation.
 
 To use the same interpreter without the editor, pass commands over stdin:
 
@@ -125,8 +193,9 @@ DNS lookups never use the Mac's DNS or the internet.
 To serve a virtual page, open the server's **HTTP** tab, enable the service,
 and save `/index.html`. After the PC has a lease, open its **Web Browser**
 tab and enter `http://lab.example/` (or use the server's virtual IPv4).
-Go sends the request; Reload repeats it. The browser renders simple headings
-and text without external assets or scripts. A missing file returns 404.
+Go sends the request; Reload repeats it. Use New text file to edit HTML/CSS directly, Import file to copy a local asset, Import into path to choose its virtual path, or Import website folder to copy a full static directory. The native browser renders a bounded static HTML/CSS subset, PNG/JPEG/BMP images, links and explicit controls for supported audio files. Each resource travels through virtual TCP. JavaScript and automatic host/external traffic are not supported. Unknown binary types may be served without a preview. Text has no fixed character cap, but storage is bounded to 8 MiB per file, 16 MiB per server and 32 MiB per project. A missing file returns 404.
+
+Try `practicals/HTTP-Multi-Asset.cnl`, then browse `http://192.168.50.20/` from Browser-PC.
 
 ## Optional real Internet (macOS)
 
@@ -144,11 +213,13 @@ no automatic external traffic or full host-network bridge.
 
 Apache License 2.0. See [LICENSE](LICENSE).
 
-## Windows 10/11 x64 development build (`platform/windows`)
+IP phones expose two Ethernet ports: `Switch` (uplink, original port index 0) and `PC` (downstream, index 1). Existing CNL files keep their links. A powered handset passes untagged Ethernet traffic from the attached PC, while a distinct configured voice VLAN uses tagged frames on the uplink; the PC cannot inject those tags. Both Packet Tracer export paths map the jacks by name. Native PT validation of a phone with an attached PC remains separate from the NetLab packet-engine tests.
+
+## Windows 10/11 x64 development build 30 (`platform/windows`)
 
 The portable package contains `CardBoard NetLab.exe` (desktop) and
 `netlab.exe` (CLI). Extract the ZIP to a normal local directory and launch
-the desktop executable. No administrator access or installation is required.
+the desktop executable. The launcher and shortcut icon use the NetLab flask artwork. No administrator access or installation is required.
 Windows 10 22H2 / Windows 11 x64 with a current Direct3D 12 or Vulkan graphics
 driver is the target; this is a development build, not a certified release.
 If Windows reports a missing Visual C++ runtime, install the official
@@ -165,8 +236,7 @@ cargo run --locked --target x86_64-pc-windows-msvc -p netlab-desktop
 
 The ZIP and SHA-256 checksum are produced in `target/packages`. The
 Windows-only GitHub Actions workflow checks, tests, builds and packages
-this branch; the native GUI smoke opens an actual generated project and
-renders it before exiting. A real Windows desktop walkthrough remains
+this branch; the native GUI smoke opens generated VLAN/routing and PR9 projects plus the virtual HTTP multi-asset project, rendering each before exiting. A real Windows desktop walkthrough remains
 necessary for graphics-driver, DPI, dialog and VPN validation.
 
 - Projects use the same CNL format and atomic replacement as macOS. Native
@@ -175,6 +245,7 @@ necessary for graphics-driver, DPI, dialog and VPN validation.
   Windows host-file validation rejects UNC/device namespaces, alternate
   data streams, DOS reserved names, and reparse points. Pick ordinary
   local files instead of symlinks or OneDrive placeholders.
+- The updated virtual HTTP editor imports a local file or a website folder using the native picker, rejects unsafe Windows paths and converts nested Windows directory separators into virtual URL paths. The experimental standalone Packet Tracer exporter also uses the native save dialog and the same no-overwrite/local-file boundary. Virtual browser audio playback supports PCM WAV on Windows via a fixed local player; other audio assets can be imported and served but are not playable on Windows yet. Native playback remains unverified.
 - Per-user preferences and recovery files are in
   `%LOCALAPPDATA%\CardBoard NetLab` (no registry writes).
 - Windows shortcuts use Ctrl rather than Command. In a focused virtual

@@ -687,6 +687,7 @@ mod tests {
             role,
             network: network.clone(),
             lesson: wireless::Lesson::Open,
+            passphrase: None,
             ipv4: Some(wireless::Ipv4::new(address.parse().unwrap(), 24).unwrap()),
         };
         let before = ws.topology.clone();

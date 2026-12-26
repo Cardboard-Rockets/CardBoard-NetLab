@@ -104,6 +104,11 @@ impl Lab<'_> {
         if frame.target == address && self.accept_device_echo(arrival, frame) {
             return true;
         }
+        if frame.target == address
+            && self.receive_management_tcp(crate::management::endpoint(id), frame.clone())
+        {
+            return true;
+        }
         if frame.kind == Protocol::ArpReply && frame.target == address && valid_source {
             self.accept_neighbor_on(Lane::Switch(id), frame);
         } else if frame.target == address && frame.kind == Protocol::EchoRequest && valid_source {
@@ -113,6 +118,10 @@ impl Lab<'_> {
             self.forward_switch_vlan(id, None, reply);
         } else if frame.target != address && frame.kind != Protocol::ArpReply {
             if valid_source
+                && self
+                    .project
+                    .node(id.switch)
+                    .is_some_and(|node| node.supports_svi())
                 && matches!(
                     frame.kind,
                     Protocol::EchoRequest

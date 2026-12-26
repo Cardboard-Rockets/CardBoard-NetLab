@@ -380,9 +380,11 @@ impl Editor {
         let old_form = self.form.clone();
         let mut operation = None;
         ui.add_enabled_ui(!busy, |ui| {
+            let connected = workspace.service_component(client);
             let peers = workspace
                 .topology
                 .nodes()
+                .filter(|(id, _)| connected.contains(id))
                 .filter_map(|(id, node)| {
                     let ip = workspace.topology.host_ipv4(id, false)?;
                     (node.profile == Profile::Server).then_some((id, &node.name, ip.address()))
@@ -392,6 +394,9 @@ impl Editor {
             let selected = peers
                 .iter()
                 .find(|(id, _, _)| Some(*id) == self.form.server);
+            if selected.is_none() {
+                self.form.server = None;
+            }
             egui::ComboBox::from_id_salt(("ftp-peer", client.get()))
                 .width(ui.available_width())
                 .truncate()

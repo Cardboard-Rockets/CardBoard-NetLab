@@ -102,7 +102,7 @@ impl Session {
             if !existing && self.dot1q != Some((device, id)) {
                 return Err(Error::new(ErrorKind::IncompleteCommand, column));
             }
-            Some(parse_address(args[0], args[1])?)
+            Some(parse_interface_address(args)?)
         } else {
             None
         };

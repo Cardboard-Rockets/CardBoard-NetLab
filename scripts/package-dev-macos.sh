@@ -8,14 +8,16 @@ case "${1:-}" in
     --isolated) app="$PWD/target/local-ui/CardBoard NetLab QA.app" ;;
     *) printf 'Usage: %s [--isolated]\n' "$0" >&2; exit 2 ;;
 esac
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/debug/netlab-desktop "$app/Contents/MacOS/netlab-desktop"
+cp apps/desktop/assets/netlab.icns "$app/Contents/Resources/netlab.icns"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>netlab-desktop</string>
+  <key>CFBundleIconFile</key><string>netlab.icns</string>
   <key>CFBundleIdentifier</key><string>org.cardboardrockets.netlab.development</string>
   <key>CFBundleName</key><string>CardBoard NetLab</string>
   <key>CFBundlePackageType</key><string>APPL</string>

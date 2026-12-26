@@ -128,6 +128,7 @@ pub(crate) struct DnsClientContext {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ServiceStamp {
     revision: u64,
+    wireless_revision: u64,
     transaction: u32,
     dhcp: Option<crate::Tick>,
     rip: (u64, Option<u64>),
@@ -188,6 +189,7 @@ impl Workspace {
         use netlab_device_cli::{EigrpView, OspfView};
         ServiceStamp {
             revision: self.revision,
+            wireless_revision: self.wireless.revision(),
             transaction: self.transaction,
             dhcp: self
                 .dhcp
@@ -219,7 +221,11 @@ impl Workspace {
             let lease = self.dhcp_address(id)?;
             HostIpv4::new(lease.lease.address, lease.prefix).ok()
         } else {
-            self.topology.host_ipv4(id, false)
+            self.topology.host_ipv4(id, false).or_else(|| {
+                self.wireless.access_point(&self.topology, id)?;
+                let cfg = self.topology.wireless(id, false)?.ipv4?;
+                HostIpv4::new(cfg.address(), cfg.prefix()).ok()
+            })
         }
     }
 
@@ -231,7 +237,7 @@ impl Workspace {
         use netlab_packet_core::ospf::NetworkPrefix;
         use netlab_topology::routing::{Network, Static, resolve_next_hop};
         use std::{collections::BTreeMap, net::IpAddr};
-        let mut project = self.leased_project();
+        let mut project = self.bridged_project();
         let ospf = self
             .ospf
             .view(netlab_topology::ospf::Version::V2, self.revision);
@@ -404,9 +410,7 @@ impl Workspace {
             )
         } else {
             (
-                self.topology
-                    .host_ipv4(id, false)
-                    .ok_or(DnsQueryProblem::NoIpv4)?,
+                self.service_host_ipv4(id).ok_or(DnsQueryProblem::NoIpv4)?,
                 self.topology.host_gateway(id, false),
             )
         };
@@ -564,13 +568,39 @@ impl Workspace {
 
     /// Packet/diagnostic snapshot; never changes the saved configuration.
     pub(crate) fn leased_project(&self) -> netlab_topology::Project {
-        self.dhcp
+        let mut project = self
+            .dhcp
             .as_ref()
             .filter(|(revision, _)| *revision == self.revision)
             .map_or_else(
                 || self.topology.clone(),
                 |(_, runtime)| runtime.project_for_probes(&self.topology),
-            )
+            );
+        // AP radio links exist only in the packet snapshot, not saved topology;
+        // the runtime's normal link identity check therefore cannot overlay
+        // these specific leases on the editable graph.
+        for (client, _) in self.topology.nodes() {
+            if self
+                .wireless
+                .access_point(&self.topology, client)
+                .is_some_and(|ap| {
+                    self.topology.node(ap).is_some_and(|n| {
+                        n.model == Some(netlab_topology::EquipmentModel::WirelessAccessPoint)
+                    })
+                })
+                && let Some(lease) = self.dhcp_address(client)
+                && let Ok(ip) = netlab_topology::HostIpv4::new(lease.lease.address, lease.prefix)
+                && project.set_running_host_ipv4(client, Some(ip)).is_ok()
+            {
+                let _ = project.set_running_host_gateway(client, lease.router);
+            }
+        }
+        project
+    }
+
+    pub(crate) fn bridged_project(&self) -> netlab_topology::Project {
+        let project = self.leased_project();
+        self.wireless.bridge_snapshot(&project).unwrap_or(project)
     }
 
     pub(crate) fn refresh_dhcp_runtime(&mut self) {
@@ -584,7 +614,11 @@ impl Workspace {
     }
 
     fn dhcp_runtime(&self) -> Result<DhcpSession<'static>, DhcpProblem> {
-        let project = &self.topology;
+        let projected = self
+            .wireless
+            .bridge_snapshot(&self.topology)
+            .map_err(|_| DhcpProblem::InvalidService)?;
+        let project = &projected;
         let endpoints = || {
             project.nodes().flat_map(|(node, device)| {
                 device

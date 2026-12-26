@@ -24,7 +24,10 @@ pub(super) fn edit(
     edit: Edit,
     column: usize,
 ) -> Result<(), Error> {
-    if !project.node(device).is_some_and(|node| node.supports_svi()) {
+    if !project
+        .node(device)
+        .is_some_and(|node| node.supports_management_svi())
+    {
         return Err(Error::new(ErrorKind::UnsupportedInterface, column));
     }
     let mut config = project
@@ -173,15 +176,14 @@ mod tests {
                 .contains(&"20".into())
         );
         assert!(
-            !cli.suggestions(&project, layer2, "interface ")
+            cli.suggestions(&project, layer2, "interface ")
                 .contains(&"vlan".into())
         );
-        assert_eq!(
+        assert!(
             cli.execute(&mut project, layer2, "interface vlan 10")
-                .unwrap_err()
-                .kind,
-            ErrorKind::UnsupportedInterface
+                .is_ok()
         );
+        cli.mode = Mode::Global;
         for cmd in ["no interface vlan 10", "end"] {
             exec(&mut cli, &mut project, cmd).unwrap();
         }

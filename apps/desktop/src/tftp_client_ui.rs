@@ -287,9 +287,11 @@ impl ClientEditor {
         let busy = self.job.is_some();
         let mut operation = None;
         ui.add_enabled_ui(!busy, |ui| {
+            let connected = workspace.service_component(client);
             let servers: Vec<_> = workspace
                 .topology
                 .nodes()
+                .filter(|(id, _)| connected.contains(id))
                 .filter_map(|(id, node)| {
                     let ip = workspace.topology.host_ipv4(id, false)?;
                     (node.profile == Profile::Server).then_some((id, &node.name, ip.address()))

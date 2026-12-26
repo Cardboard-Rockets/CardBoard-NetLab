@@ -307,6 +307,25 @@ impl Lab<'_> {
                 if self.accept_device_echo(at, &frame) {
                     return;
                 }
+                if matches!(frame.kind, Protocol::Tcp(_)) {
+                    let endpoint = self.project.node(at.node).and_then(|node| {
+                        node.ports().iter().find_map(|(port, _)| {
+                            let endpoint = Endpoint {
+                                node: at.node,
+                                port,
+                            };
+                            self.project
+                                .interface_ipv4(endpoint, false)
+                                .filter(|ip| ip.address() == frame.target)
+                                .map(|_| endpoint)
+                        })
+                    });
+                    if let Some(endpoint) = endpoint
+                        && self.receive_management_tcp(endpoint, frame.clone())
+                    {
+                        return;
+                    }
+                }
                 if frame.kind == Protocol::EchoRequest
                     && let Some((out, sender, next_hop)) = self.route_for(at.node, frame.source)
                 {
@@ -572,6 +591,9 @@ impl Lab<'_> {
 pub struct TraceHop {
     pub ttl: u8,
     pub outcome: TraceOutcome,
+    /// Round trip from the actual Echo transmission to the accepted ICMP reply
+    /// (Echo Reply or Time Exceeded); absent for silent hops.
+    pub response_rtt: Option<Tick>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -636,12 +658,16 @@ pub(super) fn trace_route(
                 address: destination,
                 rtt,
             }
-        } else if let Some(hop) = lab.expired_at {
+        } else if let Some((hop, _)) = lab.expired_at {
             TraceOutcome::ExpiredAt(hop)
         } else {
             TraceOutcome::NoResponse
         };
-        result.push(TraceHop { ttl, outcome });
+        result.push(TraceHop {
+            ttl,
+            outcome,
+            response_rtt: lab.rtt.or_else(|| lab.expired_at.map(|(_, rtt)| rtt)),
+        });
         if matches!(outcome, TraceOutcome::Reached { .. }) {
             break;
         }
@@ -2430,30 +2456,15 @@ mod tests {
         let limit = NonZeroU16::new(4).unwrap();
         let trace = project_trace_route(&p, pc.node, SERVER, limit).unwrap();
         assert_eq!(trace.len(), 3);
-        assert_eq!(
-            trace[0],
-            TraceHop {
-                ttl: 1,
-                outcome: TraceOutcome::ExpiredAt(LEFT)
-            }
+        assert_eq!(trace[0].ttl, 1);
+        assert_eq!(trace[0].outcome, TraceOutcome::ExpiredAt(LEFT));
+        assert!(trace[0].response_rtt.is_some_and(|rtt| rtt.0 > 0));
+        assert_eq!(trace[1].ttl, 2);
+        assert_eq!(trace[1].outcome, TraceOutcome::ExpiredAt(TRANSIT_RIGHT));
+        assert!(trace[1].response_rtt.is_some_and(|rtt| rtt.0 > 0));
+        assert!(
+            matches!(trace[2], TraceHop { ttl: 3, outcome: TraceOutcome::Reached { address: SERVER, rtt }, response_rtt: Some(measured) } if rtt == measured)
         );
-        assert_eq!(
-            trace[1],
-            TraceHop {
-                ttl: 2,
-                outcome: TraceOutcome::ExpiredAt(TRANSIT_RIGHT)
-            }
-        );
-        assert!(matches!(
-            trace[2],
-            TraceHop {
-                ttl: 3,
-                outcome: TraceOutcome::Reached {
-                    address: SERVER,
-                    ..
-                }
-            }
-        ));
         p.set_running_static_routes(r1.node, Table::default())
             .unwrap();
         let trace = project_trace_route(&p, pc.node, SERVER, limit).unwrap();

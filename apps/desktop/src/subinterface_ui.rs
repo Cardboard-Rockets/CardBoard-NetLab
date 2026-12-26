@@ -255,16 +255,17 @@ impl Draft {
                                 ui.end_row();
                                 ui.label(tr(Text::SubifIp));
                                 ui.end_row();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut form.ipv4)
-                                            .char_limit(32)
-                                            .hint_text("192.0.2.1/24")
-                                            .desired_width(154.0),
-                                    )
-                                    .changed()
-                                {
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut form.ipv4)
+                                        .char_limit(32)
+                                        .hint_text("192.0.2.1/24")
+                                        .desired_width(154.0),
+                                );
+                                if response.changed() {
                                     form.error = None;
+                                }
+                                if response.lost_focus() {
+                                    crate::autofill_ipv4_prefix(&mut form.ipv4);
                                 }
                                 ui.end_row();
                             });

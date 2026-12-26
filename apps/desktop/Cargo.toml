@@ -12,6 +12,7 @@ eframe = { version = "=0.33.3", default-features = false, features = ["wgpu", "d
 netlab-simulation-core = { path = "../../crates/simulation-core" }
 netlab-topology = { path = "../../crates/topology" }
 netlab-project-format = { path = "../../crates/project-format" }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 
 [lints]
 workspace = true

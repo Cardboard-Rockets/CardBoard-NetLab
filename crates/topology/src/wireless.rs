@@ -1,5 +1,6 @@
 //! Settings for an offline wireless association lesson. No real radios,
-//! host networking, authentication handshakes, or credentials.
+//! host networking or authentication handshakes. Optional educational
+//! passphrases are project configuration, not real network credentials.
 use crate::{Error, HostIpv4};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -94,12 +95,39 @@ impl TryFrom<HostIpv4> for Ipv4 {
     }
 }
 
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Passphrase(String);
+
+impl Passphrase {
+    pub fn new(value: &str) -> Option<Self> {
+        (8..=63).contains(&value.len()).then_some(())?;
+        (!value.chars().any(char::is_control)).then(|| Self(value.to_owned()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl TryFrom<String> for Passphrase {
+    type Error = &'static str;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::new(&s).ok_or("wireless passphrase must be 8–63 bytes without controls")
+    }
+}
+impl std::fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Passphrase([redacted])")
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub role: Role,
     pub network: NetworkName,
     pub lesson: Lesson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Passphrase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<Ipv4>,
 }

@@ -306,6 +306,7 @@ fn routed_case(gateway: bool, renew: bool) -> (Vec<u8>, String) {
         let Err(DirectError::Icmp {
             from,
             reason: netlab_packet_core::ipv6::IcmpError::HopLimitExceeded,
+            ..
         }) = send(pc, remote, now, 1, &[lease])
         else {
             panic!("router did not report expiry")

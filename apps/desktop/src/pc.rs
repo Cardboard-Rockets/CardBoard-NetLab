@@ -41,6 +41,8 @@ pub(crate) struct ComputerDesktop {
     history: VecDeque<String>,
     line_editor: crate::terminal_ui::LineEditor,
     continuous_ping: Option<(String, std::time::Instant)>,
+    continuous_stats: PingStats,
+    last_ping_measurement: Option<Option<netlab_simulation_core::Tick>>,
     last_probe: Option<ProbeSnapshot>,
     dhcp_error: Option<(u64, crate::services::DhcpProblem)>,
 }
@@ -125,15 +127,12 @@ fn console_link(workspace: &Workspace, pc: NodeId) -> Option<ConsoleLink> {
     if project.node(pc)?.profile != Profile::Computer || project.powered(pc) != Some(true) {
         return None;
     }
-    let (port, _) = Profile::Computer
+    let (port, _) = project
+        .node(pc)?
         .ports()
         .iter()
-        .enumerate()
-        .find(|(_, medium)| **medium == Medium::Console)?;
-    let local = Endpoint {
-        node: pc,
-        port: port as u16,
-    };
+        .find(|(_, descriptor)| descriptor.medium == Medium::Console)?;
+    let local = Endpoint { node: pc, port };
     for (id, link) in project.links() {
         if link.medium != Medium::Console {
             continue;
@@ -251,15 +250,16 @@ pub(crate) fn show_ip_config(
     ui.label(locale.get(Text::HostAddress));
     if ui
         .horizontal(|ui| {
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut draft.input)
-                        .desired_width(140.0)
-                        .char_limit(24),
-                )
-                .changed()
-            {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut draft.input)
+                    .desired_width(140.0)
+                    .char_limit(24),
+            );
+            if response.changed() {
                 draft.invalid = false;
+            }
+            if response.lost_focus() {
+                crate::autofill_ipv4_prefix(&mut draft.input);
             }
             ui.button(locale.get(Text::HostApply)).clicked()
         })
@@ -685,6 +685,92 @@ fn ipv6_routes_pending(workspace: &Workspace, locale: Locale) -> Option<String> 
     })
 }
 
+fn milliseconds(tick: netlab_simulation_core::Tick) -> f64 {
+    tick.0 as f64 * netlab_simulation_core::MICROS_PER_TICK as f64 / 1000.0
+}
+
+fn reply_line(
+    locale: Locale,
+    ip: impl std::fmt::Display,
+    bytes: usize,
+    rtt: netlab_simulation_core::Tick,
+    ttl: Option<u8>,
+) -> String {
+    let tr = |en, ru| word(locale, en, ru);
+    let elapsed = milliseconds(rtt);
+    let timing = if elapsed > 0.0 && elapsed < 1.0 {
+        format!("{}<1{}", tr("time", "время"), tr("ms", "мс"))
+    } else {
+        format!("{}={elapsed:.1}{}", tr("time", "время"), tr("ms", "мс"))
+    };
+    let ttl = ttl.map_or_else(String::new, |value| format!(" TTL={value}"));
+    format!(
+        "{} {ip}: {}={bytes} {timing}{ttl}",
+        tr("Reply from", "Ответ от"),
+        tr("bytes", "байт")
+    )
+}
+
+fn hop_line(
+    locale: Locale,
+    hop: u8,
+    address: impl std::fmt::Display,
+    rtt: Option<netlab_simulation_core::Tick>,
+) -> String {
+    let ms = rtt.map_or_else(
+        || "—".into(),
+        |tick| format!("{:.1} {}", milliseconds(tick), word(locale, "ms", "мс")),
+    );
+    format!("{hop:>2}  {ms:>9}  {address}")
+}
+
+fn trace_summary(locale: Locale, reached: bool, max_hops: u8) -> String {
+    if reached {
+        word(locale, "Trace complete.", "Трассировка завершена.").into()
+    } else {
+        format!(
+            "{} {max_hops}.",
+            word(
+                locale,
+                "Destination not reached; maximum hops:",
+                "Назначение недоступно; максимум переходов:"
+            )
+        )
+    }
+}
+
+#[derive(Default)]
+struct PingStats {
+    sent: usize,
+    received: usize,
+}
+impl PingStats {
+    fn observe(&mut self, measured: Option<Option<netlab_simulation_core::Tick>>) {
+        if let Some(reply) = measured {
+            self.sent = self.sent.saturating_add(1);
+            self.received = self.received.saturating_add(usize::from(reply.is_some()));
+        }
+    }
+    fn line(&self, locale: Locale) -> String {
+        let tr = |en, ru| word(locale, en, ru);
+        let lost = self.sent.saturating_sub(self.received);
+        let loss = lost
+            .saturating_mul(100)
+            .checked_div(self.sent)
+            .unwrap_or_default();
+        format!(
+            "{}: {}: {}, {}: {}, {}: {lost} ({loss}% {})",
+            tr("Packets", "Пакеты"),
+            tr("Sent", "Отправлено"),
+            self.sent,
+            tr("Received", "Получено"),
+            self.received,
+            tr("Lost", "Потеряно"),
+            tr("loss", "потерь")
+        )
+    }
+}
+
 fn ping_ipv6(
     workspace: &Workspace,
     id: NodeId,
@@ -692,6 +778,7 @@ fn ping_ipv6(
     size: usize,
     mtu: Option<usize>,
     locale: Locale,
+    measured: &mut Option<Option<netlab_simulation_core::Tick>>,
 ) -> String {
     use netlab_packet_core::ipv6::DirectError;
     let tr = |en, ru| word(locale, en, ru);
@@ -702,21 +789,27 @@ fn ping_ipv6(
         return message;
     }
     let port = Endpoint { node: id, port: 0 };
-    match desktop_echo(
+    let result = desktop_echo(
         workspace,
         port,
         ip,
         size,
         std::num::NonZeroU8::new(64).unwrap(),
         mtu,
-    ) {
-        Ok(report) => format!(
-            "{} {ip}: {} {}",
-            tr("Reply from", "Ответ от"),
-            report.echo_rtt.0,
-            tr("virtual ticks", "вирт. такта")
-        ),
-        Err(DirectError::Icmp { from, reason }) => {
+    );
+    *measured = match &result {
+        Ok(report) => Some(Some(report.echo_rtt)),
+        Err(
+            DirectError::InvalidAddress
+            | DirectError::UnsupportedEndpoint
+            | DirectError::Frame
+            | DirectError::Scheduler,
+        ) => None,
+        Err(_) => Some(None),
+    };
+    match result {
+        Ok(report) => reply_line(locale, ip, size, report.echo_rtt, None),
+        Err(DirectError::Icmp { from, reason, .. }) => {
             use netlab_packet_core::ipv6::IcmpError;
             let source = tr("IPv6 error from", "Ошибка IPv6 от");
             match reason {
@@ -803,25 +896,27 @@ fn trace_ipv6(
     }
     let port = Endpoint { node: id, port: 0 };
     let mut rows = Vec::new();
+    let mut reached = false;
     for ttl in 1..=max_hops.min(30) {
         let limit = std::num::NonZeroU8::new(ttl).expect("positive trace limit");
         match desktop_echo(workspace, port, ip, 32, limit, None) {
             Ok(report) => {
-                rows.push(format!(
-                    "{ttl:>2}  {ip}  {}: {} t",
-                    tr("destination", "назначение"),
-                    report.echo_rtt.0
-                ));
+                rows.push(hop_line(locale, ttl, ip, Some(report.echo_rtt)));
+                reached = true;
                 break;
             }
             Err(DirectError::Icmp {
                 from,
                 reason: IcmpError::HopLimitExceeded,
+                rtt,
             }) => {
-                rows.push(format!("{ttl:>2}  {from}"));
+                rows.push(hop_line(locale, ttl, from, rtt));
             }
             Err(DirectError::NoEchoReply | DirectError::NoNeighbor | DirectError::LinkLoss(_)) => {
-                rows.push(format!("{ttl:>2}  *"));
+                rows.push(format!(
+                    "{ttl:>2}  *  {}",
+                    tr("Request timed out.", "Превышено время ожидания.")
+                ));
             }
             Err(_) => {
                 rows.push(
@@ -835,11 +930,13 @@ fn trace_ipv6(
             }
         }
     }
+    rows.push(trace_summary(locale, reached, max_hops));
     rows
 }
 
 impl ComputerDesktop {
     pub(crate) fn cancel_transfers(&mut self) {
+        self.browser.cancel();
         self.continuous_ping = None;
         self.mail.cancel();
         self.snmp.cancel();
@@ -1201,6 +1298,11 @@ impl ComputerDesktop {
                 } else {
                     self.append(format!("PC> {line}"));
                     let args: Vec<_> = line.split_ascii_whitespace().collect();
+                    if self.remote_console.command(&args) {
+                        self.tab = Tab::RemoteConsole;
+                        self.line_editor.clear_queue();
+                        return;
+                    }
                     let target = match args.as_slice() {
                         [cmd, flag, target]
                             if cmd.eq_ignore_ascii_case("ping")
@@ -1218,6 +1320,7 @@ impl ComputerDesktop {
                     };
                     if let Some(target) = target {
                         self.line_editor.clear_queue();
+                        self.continuous_stats = PingStats::default();
                         self.continuous_ping =
                             Some((format!("ping {target}"), std::time::Instant::now()));
                     } else if !line.trim().is_empty() {
@@ -1229,9 +1332,12 @@ impl ComputerDesktop {
                 self.line_editor.cursor_to_end(ui, salt, &self.input);
             }
             Action::Interrupt => {
-                self.continuous_ping = None;
+                let interrupted_ping = self.continuous_ping.take().is_some();
                 let input = std::mem::take(&mut self.input);
                 self.append(format!("{prompt} {input}^C"));
+                if interrupted_ping && self.continuous_stats.sent > 0 {
+                    self.append(self.continuous_stats.line(locale));
+                }
             }
             Action::Clear => self.history.clear(),
             Action::PasteRejected => self.append(
@@ -1246,9 +1352,10 @@ impl ComputerDesktop {
         if let Some((line, next)) = self.continuous_ping.clone() {
             let now = std::time::Instant::now();
             if now >= next {
-                for output in self.command(workspace, id, &line, locale) {
+                for output in self.command_inner(workspace, id, &line, locale, false) {
                     self.append(output);
                 }
+                self.continuous_stats.observe(self.last_ping_measurement);
                 self.continuous_ping = Some((line, now + std::time::Duration::from_millis(750)));
             }
             ui.ctx()
@@ -1316,25 +1423,32 @@ impl ComputerDesktop {
         } else if let Some(runtime) = dhcp {
             runtime.trace_route(Endpoint { node: id, port: 0 }, target, limit)
         } else {
-            netlab_packet_core::project_trace_route(project, id, target, limit)
+            netlab_packet_core::project_trace_route(&workspace.bridged_project(), id, target, limit)
         };
         match result {
             Ok(hops) => {
                 use netlab_packet_core::TraceOutcome;
-                hops.into_iter()
-                    .map(|hop| {
-                        let ttl = hop.ttl;
-                        match hop.outcome {
-                            TraceOutcome::ExpiredAt(ip) => format!("{ttl:>2}  {ip}"),
-                            TraceOutcome::Reached { address, rtt } => format!(
-                                "{ttl:>2}  {address}  {}: {} t",
-                                tr("destination", "назначение"),
-                                rtt.0
-                            ),
-                            TraceOutcome::NoResponse => format!("{ttl:>2}  *"),
+                let reached = hops
+                    .iter()
+                    .any(|hop| matches!(hop.outcome, TraceOutcome::Reached { .. }));
+                let mut lines: Vec<_> = hops
+                    .into_iter()
+                    .map(|hop| match hop.outcome {
+                        TraceOutcome::ExpiredAt(ip) => {
+                            hop_line(locale, hop.ttl, ip, hop.response_rtt)
                         }
+                        TraceOutcome::Reached { address, rtt } => {
+                            hop_line(locale, hop.ttl, address, Some(rtt))
+                        }
+                        TraceOutcome::NoResponse => format!(
+                            "{:>2}  *  {}",
+                            hop.ttl,
+                            tr("Request timed out.", "Превышено время ожидания.")
+                        ),
                     })
-                    .collect()
+                    .collect();
+                lines.push(trace_summary(locale, reached, limit.get().min(30) as u8));
+                lines
             }
             Err(error) => vec![format!(
                 "{}: {error:?}",
@@ -1353,6 +1467,18 @@ impl ComputerDesktop {
         input: &str,
         locale: Locale,
     ) -> Vec<String> {
+        self.command_inner(workspace, id, input, locale, true)
+    }
+
+    fn command_inner(
+        &mut self,
+        workspace: &mut Workspace,
+        id: NodeId,
+        input: &str,
+        locale: Locale,
+        allow_series: bool,
+    ) -> Vec<String> {
+        self.last_ping_measurement = None;
         let tr = |en, ru| word(locale, en, ru);
         let one = |text: &'static str| vec![text.into()];
         if input.len() > INPUT_LIMIT || input.chars().any(|c| c.is_control() && c != '\t') {
@@ -1381,10 +1507,12 @@ impl ComputerDesktop {
         }
         let lower = input.to_ascii_lowercase();
         let args: Vec<_> = lower.split_ascii_whitespace().collect();
-        if args.first() == Some(&"ping")
-            && args
-                .iter()
-                .any(|arg| matches!(*arg, "-n" | "-c" | "-4" | "-l"))
+        if allow_series
+            && args.first() == Some(&"ping")
+            && (matches!(args.as_slice(), ["ping", _] | ["ping", "-6", _])
+                || args
+                    .iter()
+                    .any(|arg| matches!(*arg, "-n" | "-c" | "-4" | "-l")))
         {
             let Some(series) = command_options::ping(&args[1..]) else {
                 return one("ping [-4|-6] [-n 1-20] [-l bytes (IPv6)] <target>");
@@ -1403,24 +1531,19 @@ impl ComputerDesktop {
                 return one(tr("An IPv4 target is required.", "Требуется адрес IPv4."));
             }
             let mut lines = Vec::new();
-            let mut received = 0usize;
-            let reply = tr("Reply from", "Ответ от");
+            let mut stats = PingStats::default();
             for _ in 0..series.count {
-                let output = self.command(workspace, id, &canonical, locale);
-                if output.first().is_some_and(|line| line.starts_with(reply)) {
-                    received += 1;
-                }
+                let output = self.command_inner(workspace, id, &canonical, locale, false);
+                let measurement = self.last_ping_measurement;
                 lines.extend(output);
+                if measurement.is_none() {
+                    break;
+                }
+                stats.observe(measurement);
             }
-            lines.push(format!(
-                "{}: {}, {}: {received}, {}: {} ({}%)",
-                tr("Attempts", "Попыток"),
-                series.count,
-                tr("Received", "Получено"),
-                tr("No reply", "Без ответа"),
-                series.count - received,
-                (series.count - received) * 100 / series.count
-            ));
+            if stats.sent > 0 {
+                lines.push(stats.line(locale));
+            }
             return lines;
         }
         match args.as_slice() {
@@ -1727,15 +1850,39 @@ impl ComputerDesktop {
                 } else {
                     None
                 };
-                vec![ping_ipv6(workspace, id, target, size, mtu, locale)]
+                vec![ping_ipv6(
+                    workspace,
+                    id,
+                    target,
+                    size,
+                    mtu,
+                    locale,
+                    &mut self.last_ping_measurement,
+                )]
             }
             ["ping", "-6", target] => {
                 self.last_probe = None;
-                vec![ping_ipv6(workspace, id, target, 32, None, locale)]
+                vec![ping_ipv6(
+                    workspace,
+                    id,
+                    target,
+                    32,
+                    None,
+                    locale,
+                    &mut self.last_ping_measurement,
+                )]
             }
             ["ping", target] if target.contains(':') => {
                 self.last_probe = None;
-                vec![ping_ipv6(workspace, id, target, 32, None, locale)]
+                vec![ping_ipv6(
+                    workspace,
+                    id,
+                    target,
+                    32,
+                    None,
+                    locale,
+                    &mut self.last_ping_measurement,
+                )]
             }
             ["ping", "-6", ..] => one("ping -6 <IPv6> [bytes [--mtu <1280–1500>]]"),
             ["ping", target] => {
@@ -1835,7 +1982,11 @@ impl ComputerDesktop {
                             } else if let Some(runtime) = dhcp {
                                 runtime.echo(Endpoint { node: id, port: 0 }, ip)
                             } else {
-                                netlab_packet_core::project_echo(project, id, ip)
+                                netlab_packet_core::project_echo(
+                                    &workspace.bridged_project(),
+                                    id,
+                                    ip,
+                                )
                             }
                         }
                     }
@@ -1846,13 +1997,24 @@ impl ComputerDesktop {
                             revision: workspace.revision,
                             neighbor: report.neighbor,
                         });
+                        self.last_ping_measurement = Some(report.rtt);
                         if let Some(rtt) = report.rtt {
-                            vec![format!(
-                                "{} {ip}: {} {}",
-                                tr("Reply from", "Ответ от"),
-                                rtt.0,
-                                tr("virtual ticks", "вирт. такта")
-                            )]
+                            let ttl =
+                                report
+                                    .trace
+                                    .iter()
+                                    .rev()
+                                    .find_map(|event| match event.action {
+                                        Action::Received {
+                                            at,
+                                            protocol: netlab_packet_core::Protocol::EchoReply,
+                                            headers,
+                                        } if at.node == id && headers.addresses().0 == ip => {
+                                            headers.ipv4().map(|(ttl, _)| ttl)
+                                        }
+                                        _ => None,
+                                    });
+                            vec![reply_line(locale, ip, 32, rtt, ttl)]
                         } else {
                             let drop =
                                 report
@@ -1863,10 +2025,10 @@ impl ComputerDesktop {
                                         Action::Dropped { reason, .. } => Some(reason),
                                         _ => None,
                                     });
-                            let label = tr("No virtual reply", "Нет ответа в виртуальной сети");
+                            let label = tr("Request timed out.", "Превышено время ожидания.");
                             vec![drop.map_or_else(
                                 || label.into(),
-                                |reason| format!("{label}: {reason:?}"),
+                                |reason| format!("{label} ({reason:?})"),
                             )]
                         }
                     }
@@ -1916,6 +2078,49 @@ mod tests {
     use netlab_topology::{Command, Medium};
 
     #[test]
+    fn pc_prompt_keeps_duplicate_disconnected_networks_isolated() {
+        let mut ws = Workspace::new();
+        let mut pairs = Vec::new();
+        for _ in 0..2 {
+            assert!(ws.add(crate::Kind::Pc));
+            let a = ws.selected.unwrap();
+            assert!(ws.add(crate::Kind::Pc));
+            let b = ws.selected.unwrap();
+            let ends = [Endpoint { node: a, port: 0 }, Endpoint { node: b, port: 0 }];
+            assert!(ws.change(Command::Connect {
+                a: ends[0],
+                b: ends[1],
+                cable: Some(Medium::Copper)
+            }));
+            set_ip(&mut ws, a, "10.1.2.3/24").unwrap();
+            set_ip(&mut ws, b, "10.1.2.4/24").unwrap();
+            pairs.push((a, ends[1]));
+        }
+        let mut pc = ComputerDesktop::default();
+        for &(node, _) in &pairs {
+            let rows = pc.command(&mut ws, node, "ping -n 2 10.1.2.4", Locale::En);
+            assert!(rows.last().unwrap().contains("Received: 2"), "{rows:?}");
+            let trace = pc.command(&mut ws, node, "tracert -h 2 10.1.2.4", Locale::En);
+            assert_eq!(trace.len(), 2);
+            assert!(trace[0].contains("10.1.2.4"));
+        }
+        ws.topology.set_running_port(pairs[0].1, false).unwrap();
+        let failed = pc.command(&mut ws, pairs[0].0, "ping -n 2 10.1.2.4", Locale::En);
+        assert!(failed.last().unwrap().contains("Received: 0"));
+        let trace = pc.command(&mut ws, pairs[0].0, "tracert -h 2 10.1.2.4", Locale::En);
+        assert_eq!(
+            trace,
+            [
+                " 1  *  Request timed out.",
+                " 2  *  Request timed out.",
+                "Destination not reached; maximum hops: 2."
+            ]
+        );
+        let other = pc.command(&mut ws, pairs[1].0, "ping -n 2 10.1.2.4", Locale::En);
+        assert!(other.last().unwrap().contains("Received: 2"));
+    }
+
+    #[test]
     fn pc_prompt_options_use_real_virtual_path_and_report_current_config() {
         let mut ws = Workspace::new();
         assert!(ws.add(crate::Kind::Pc));
@@ -1936,6 +2141,18 @@ mod tests {
         set_ip(&mut ws, peer, "10.1.2.4/24").unwrap();
         let before = ws.topology.clone();
         let mut pc = ComputerDesktop::default();
+        let default = pc.command(&mut ws, id, "ping 10.1.2.4", Locale::En);
+        assert_eq!(default.len(), 5);
+        assert!(
+            default[..4]
+                .iter()
+                .all(|line| line == "Reply from 10.1.2.4: bytes=32 time<1ms TTL=64"),
+            "{default:?}"
+        );
+        assert_eq!(
+            default[4],
+            "Packets: Sent: 4, Received: 4, Lost: 0 (0% loss)"
+        );
         let rows = pc.command(&mut ws, id, "ping -n 3 10.1.2.4", Locale::En);
         assert_eq!(
             rows.iter()
@@ -1945,7 +2162,7 @@ mod tests {
         );
         assert!(rows.last().unwrap().contains("Received: 3"));
         let trace = pc.command(&mut ws, id, "traceroute -d -h 1 10.1.2.4", Locale::En);
-        assert_eq!(trace.len(), 1);
+        assert_eq!(trace.len(), 2);
         assert!(trace[0].contains("10.1.2.4"));
         assert!(
             pc.command(&mut ws, id, "route print -4", Locale::En)
@@ -1962,7 +2179,14 @@ mod tests {
         let blocked = pc.command(&mut ws, id, "ping -n 2 10.1.2.4", Locale::En);
         assert!(blocked.last().unwrap().contains("Received: 0"));
         let trace = pc.command(&mut ws, id, "tracert -h 2 10.1.2.4", Locale::En);
-        assert_eq!(trace, [" 1  *", " 2  *"]);
+        assert_eq!(
+            trace,
+            [
+                " 1  *  Request timed out.",
+                " 2  *  Request timed out.",
+                "Destination not reached; maximum hops: 2."
+            ]
+        );
         let invalid = pc.command(&mut ws, id, "ping -n 9999 10.1.2.4", Locale::En);
         assert_eq!(invalid.len(), 1);
         assert!(invalid[0].contains("1-20"));
@@ -2056,7 +2280,11 @@ mod tests {
             vec![key(egui::Key::C, egui::Modifiers::CTRL)],
         );
         assert!(pc.continuous_ping.is_none());
-        assert!(pc.history.back().unwrap().ends_with("^C"));
+        assert!(pc.history.iter().any(|line| line.ends_with("^C")));
+        assert_eq!(
+            pc.history.back().unwrap(),
+            "Packets: Sent: 2, Received: 2, Lost: 0 (0% loss)"
+        );
         let stopped = pc.history.len();
         run(&mut pc, &mut workspace, vec![]);
         assert_eq!(pc.history.len(), stopped);
@@ -2226,10 +2454,7 @@ mod tests {
                 "nslookup -type=AAAA {} 192.0.2.222",
                 dns_aaaa_lab::DUAL_NAME
             );
-            assert!(
-                app.command(&mut workspace, id, &outside, Locale::En)[0]
-                    .contains("does not belong")
-            );
+            assert!(app.command(&mut workspace, id, &outside, Locale::En)[0].contains("timed out"));
             assert_eq!(workspace.topology, project);
         }
     }
@@ -2458,7 +2683,7 @@ mod tests {
                 "nslookup -type=CNAME portal.example 192.0.2.222",
                 Locale::En
             )[0]
-            .contains("does not belong")
+            .contains("timed out")
         );
         assert_eq!(
             desktop.command(&mut ws, id, "dns-time 29", Locale::En),
@@ -2926,12 +3151,18 @@ mod tests {
         );
         assert_eq!(
             view.command(&mut reopened, a, "ping -6 2001:db8:2::b", Locale::Ru),
-            ["Ответ от 2001:db8:2::b: 10 вирт. такта"]
+            [
+                "Ответ от 2001:db8:2::b: байт=32 время=1.0мс",
+                "Ответ от 2001:db8:2::b: байт=32 время=1.0мс",
+                "Ответ от 2001:db8:2::b: байт=32 время=1.0мс",
+                "Ответ от 2001:db8:2::b: байт=32 время=1.0мс",
+                "Пакеты: Отправлено: 4, Получено: 4, Потеряно: 0 (0% потерь)"
+            ]
         );
-        assert_eq!(
-            view.command(&mut reopened, a, "tracert -6 2001:db8:2::b", Locale::En),
-            [" 1  2001:db8:1::1", " 2  2001:db8:2::b  destination: 10 t"]
-        );
+        let trace = view.command(&mut reopened, a, "tracert -6 2001:db8:2::b", Locale::En);
+        assert!(trace[0].contains("2001:db8:1::1") && trace[0].contains("ms"));
+        assert!(trace[1].contains("2001:db8:2::b") && trace[1].contains("1.0 ms"));
+        assert_eq!(trace.last().unwrap(), "Trace complete.");
         assert_eq!(
             view.command(&mut reopened, a, "tracert -6 example.com", Locale::En),
             ["Enter a numeric unicast IPv6 address."]
@@ -2991,7 +3222,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             view.command(&mut reopened, a, "ping -6 2001:db8:2::b", Locale::En),
-            ["No IPv6 Echo Reply. Check the destination and return route."]
+            [
+                "No IPv6 Echo Reply. Check the destination and return route.",
+                "No IPv6 Echo Reply. Check the destination and return route.",
+                "No IPv6 Echo Reply. Check the destination and return route.",
+                "No IPv6 Echo Reply. Check the destination and return route.",
+                "Packets: Sent: 4, Received: 0, Lost: 4 (100% loss)"
+            ]
         );
         assert_eq!(
             view.command(&mut reopened, a, ipv6_ping, Locale::En),
@@ -3026,7 +3263,13 @@ mod tests {
         let mut view = ComputerDesktop::default();
         assert_eq!(
             view.command(&mut reopened, a, "ping -6 2001:db8:5::b", Locale::En),
-            ["Reply from 2001:db8:5::b: 4 virtual ticks"]
+            [
+                "Reply from 2001:db8:5::b: bytes=32 time<1ms",
+                "Reply from 2001:db8:5::b: bytes=32 time<1ms",
+                "Reply from 2001:db8:5::b: bytes=32 time<1ms",
+                "Reply from 2001:db8:5::b: bytes=32 time<1ms",
+                "Packets: Sent: 4, Received: 4, Lost: 0 (0% loss)"
+            ]
         );
         assert!(reopened.topology.host_ipv4(a, false).is_none());
     }
@@ -3076,11 +3319,23 @@ mod tests {
         );
         assert_eq!(
             view.command(&mut reopened, a, "ping -6 fe80::b", Locale::En),
-            ["Reply from fe80::b: 2 virtual ticks"]
+            [
+                "Reply from fe80::b: bytes=32 time<1ms",
+                "Reply from fe80::b: bytes=32 time<1ms",
+                "Reply from fe80::b: bytes=32 time<1ms",
+                "Reply from fe80::b: bytes=32 time<1ms",
+                "Packets: Sent: 4, Received: 4, Lost: 0 (0% loss)"
+            ]
         );
         assert_eq!(
             view.command(&mut reopened, a, "ping 2001:DB8::B", Locale::Ru),
-            ["Ответ от 2001:db8::b: 2 вирт. такта"]
+            [
+                "Ответ от 2001:db8::b: байт=32 время<1мс",
+                "Ответ от 2001:db8::b: байт=32 время<1мс",
+                "Ответ от 2001:db8::b: байт=32 время<1мс",
+                "Ответ от 2001:db8::b: байт=32 время<1мс",
+                "Пакеты: Отправлено: 4, Получено: 4, Потеряно: 0 (0% потерь)"
+            ]
         );
         assert_eq!(
             view.command(&mut reopened, a, "ping -6 example.com", Locale::En),
@@ -3139,7 +3394,7 @@ mod tests {
         assert!(pc.command(&mut workspace, a, "arp -a", Locale::En)[0].starts_with("No ARP"));
         assert!(
             pc.command(&mut workspace, a, "ping 10.1.2.4", Locale::En)[0]
-                .starts_with("No virtual reply")
+                .starts_with("Request timed out.")
         );
         assert!(workspace.history(false));
         assert!(pc.command(&mut workspace, a, "ping 10.1.2.4", Locale::En)[0].starts_with("Reply"));

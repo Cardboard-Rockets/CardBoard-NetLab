@@ -110,9 +110,14 @@ fn stage(
     let rejected = |_| ConfigError::Device(ErrorKind::ConfigurationRejected);
     let mut next = project.clone();
     next.set_running_hostname(device, None).map_err(rejected)?;
+    next.set_running_management(device, Default::default())
+        .map_err(rejected)?;
     next.set_running_discovery(device, Default::default())
         .map_err(rejected)?;
-    if project.node(device).is_some_and(|node| node.supports_svi()) {
+    if project
+        .node(device)
+        .is_some_and(|node| node.supports_management_svi())
+    {
         next.set_running_switch_interfaces(device, Default::default())
             .map_err(rejected)?;
     }
@@ -182,10 +187,10 @@ fn stage(
                 .map_err(rejected)?;
         }
     }
+    next.set_running_acl(device, Default::default())
+        .map_err(rejected)?;
     if kind == Profile::Router {
         next.set_running_subinterfaces(device, Default::default())
-            .map_err(rejected)?;
-        next.set_running_acl(device, Default::default())
             .map_err(rejected)?;
         next.set_running_inspection(device, Default::default())
             .map_err(rejected)?;
@@ -251,7 +256,10 @@ fn stage(
                         | Mode::Telephony
                         | Mode::EphoneDn(_)
                         | Mode::DialPeer(_)
+                        | Mode::Line(_)
                 ) => {}
+            Op::Management(operation) if operation != super::management_cli::Operation::ShowSsh => {
+            }
             Op::DhcpEnter
             | Op::DhcpRemove
             | Op::DhcpExclude

@@ -50,6 +50,7 @@ impl Camera {
         self.origin(viewport) + world * self.zoom
     }
 
+    #[cfg(test)]
     pub(super) fn visible_world(self, viewport: Rect) -> Rect {
         Rect::from_min_max(
             self.world_at(viewport, viewport.min).to_pos2(),
@@ -230,6 +231,7 @@ impl Camera {
 
     /// Keep the initial grid placement when visible; otherwise add in the
     /// current viewport instead of silently placing off-screen at world origin.
+    #[cfg(test)]
     pub(super) fn placement(self, project: &Project) -> Option<crate::Position> {
         let view = self.visible_world(self.viewport?);
         if !view.is_positive() || self.fit_next {
@@ -348,16 +350,102 @@ pub(super) fn medium_color(medium: Medium) -> Color32 {
     }
 }
 
+/// Preserve the modifier of the actual primary-button click. Some backends
+/// deliver the key-up before the pointer-up (or only report modifiers in the
+/// pointer event), so sampling the frame's global modifiers alone loses Shift.
+#[derive(Default)]
+pub(super) struct ShiftClick {
+    pressed: bool,
+    during_press: bool,
+}
+
+impl ShiftClick {
+    pub(super) fn observe(&mut self, input: &egui::InputState) -> bool {
+        let mut repeat = input.modifiers.shift;
+        if self.pressed && input.modifiers.shift {
+            self.during_press = true;
+        }
+        for event in &input.events {
+            match event {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    self.pressed = true;
+                    self.during_press = modifiers.shift || input.modifiers.shift;
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => {
+                    repeat |= modifiers.shift || self.during_press;
+                    self.pressed = false;
+                    self.during_press = false;
+                }
+                egui::Event::Key { modifiers, .. } if self.pressed => {
+                    self.during_press |= modifiers.shift;
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    self.pressed = false;
+                    self.during_press = false;
+                }
+                _ => {}
+            }
+        }
+        repeat
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Placement {
+    pub(super) kind: Kind,
+    pub(super) model: Option<EquipmentModel>,
+    pub(super) layout: Option<netlab_topology::CustomLayout>,
+}
+
+impl Placement {
+    pub(super) fn position(camera: Camera, viewport: Rect, pointer: Pos2) -> crate::Position {
+        let world = camera.world_at(viewport, pointer) - CANVAS_TILE * 0.5;
+        crate::Position {
+            x: world.x.round() as i32,
+            y: world.y.round() as i32,
+        }
+    }
+
+    pub(super) fn place(
+        self,
+        workspace: &mut Workspace,
+        position: crate::Position,
+        repeat: bool,
+        selected: &mut Option<Self>,
+    ) -> bool {
+        if workspace.add_equipment(self.kind, self.model, self.layout, Some(position)) {
+            if !repeat {
+                *selected = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Picker {
     node: NodeId,
     anchor: Pos2,
+    repeat: bool,
 }
 
 #[derive(Default)]
 pub(super) struct CableTool {
     pub(super) cable: Option<Cable>,
     pub(super) source: Option<Endpoint>,
+    auto_source: Option<NodeId>,
     picker: Option<Picker>,
     failed: bool,
 }
@@ -377,10 +465,26 @@ impl CableTool {
         }
     }
 
-    pub(super) fn open_picker(&mut self, node: NodeId, anchor: Pos2) {
+    pub(super) fn open_picker(&mut self, node: NodeId, anchor: Pos2, repeat: bool) {
         if self.active() {
             self.failed = false;
-            self.picker = Some(Picker { node, anchor });
+            self.picker = Some(Picker {
+                node,
+                anchor,
+                repeat,
+            });
+        }
+    }
+
+    pub(super) fn source_node(&self) -> Option<NodeId> {
+        self.auto_source.or(self.source.map(|end| end.node))
+    }
+
+    fn finish(&mut self, repeat: bool) {
+        let cable = self.cable;
+        self.cancel();
+        if repeat {
+            self.cable = cable;
         }
     }
 
@@ -389,6 +493,13 @@ impl CableTool {
     }
 
     pub(super) fn reconcile(&mut self, topology: &Project) {
+        if self
+            .auto_source
+            .is_some_and(|node| available_ports(topology, node, Cable::Auto, None).is_empty())
+        {
+            self.auto_source = None;
+            self.picker = None;
+        }
         if self.source.is_some_and(|end| {
             topology
                 .node(end.node)
@@ -416,7 +527,24 @@ impl CableTool {
             )
             .into();
         };
-        let prompt = if let Some(source) = self.source {
+        let prompt = if self.failed && cable == Cable::Auto {
+            label(
+                locale,
+                "No free compatible ports; select another device.",
+                "Нет свободных совместимых портов; выберите другое устройство.",
+            )
+            .into()
+        } else if let Some(node) = self.auto_source {
+            format!(
+                "{}  ->  {}",
+                topology.node(node).map_or("?", |n| n.name.as_str()),
+                label(
+                    locale,
+                    "Select another device",
+                    "Выберите второе устройство"
+                )
+            )
+        } else if let Some(source) = self.source {
             let node = topology.node(source.node);
             let name = node.map_or("?", |n| n.name.as_str());
             let port = node
@@ -438,7 +566,12 @@ impl CableTool {
             )
             .into()
         };
-        format!("{}  ·  {}", cable.caption(locale), prompt)
+        format!(
+            "{}  ·  {}  ·  {}",
+            cable.caption(locale),
+            prompt,
+            label(locale, "Shift: repeat", "Shift: повтор")
+        )
     }
 
     /// Popup state is presentation-only. The model changes only on successful second selection.
@@ -447,10 +580,15 @@ impl CableTool {
         ctx: &egui::Context,
         workspace: &mut Workspace,
         locale: Locale,
+        repeat_click: bool,
     ) -> Option<LinkId> {
         let (Some(cable), Some(picker)) = (self.cable, self.picker) else {
             return None;
         };
+        let repeat = picker.repeat || repeat_click;
+        if cable == Cable::Auto {
+            return self.select_auto(workspace, picker.node, repeat);
+        }
         let Some(node) = workspace.topology.node(picker.node) else {
             self.picker = None;
             return None;
@@ -511,10 +649,39 @@ impl CableTool {
         if !open {
             self.picker = None;
         }
-        selected.and_then(|end| self.select_port(workspace, end))
+        selected.and_then(|end| self.select_port(workspace, end, repeat))
     }
 
-    fn select_port(&mut self, workspace: &mut Workspace, end: Endpoint) -> Option<LinkId> {
+    fn select_auto(
+        &mut self,
+        workspace: &mut Workspace,
+        node: NodeId,
+        repeat: bool,
+    ) -> Option<LinkId> {
+        self.picker = None;
+        if let Some(source) = self.auto_source {
+            if let Some((a, b)) = automatic_pair(&workspace.topology, source, node)
+                && let Some(id) = connect(workspace, Cable::Auto, a, b)
+            {
+                self.finish(repeat);
+                return Some(id);
+            }
+            self.failed = true;
+        } else if available_ports(&workspace.topology, node, Cable::Auto, None).is_empty() {
+            self.failed = true;
+        } else {
+            self.auto_source = Some(node);
+            self.failed = false;
+        }
+        None
+    }
+
+    fn select_port(
+        &mut self,
+        workspace: &mut Workspace,
+        end: Endpoint,
+        repeat: bool,
+    ) -> Option<LinkId> {
         let (Some(cable), Some(picker)) = (self.cable, self.picker) else {
             return None;
         };
@@ -528,7 +695,7 @@ impl CableTool {
         }
         if let Some(a) = self.source {
             if let Some(id) = connect(workspace, cable, a, end) {
-                self.cancel();
+                self.finish(repeat || picker.repeat);
                 return Some(id);
             }
             self.failed = true;
@@ -577,6 +744,54 @@ fn available_ports(
             Some((endpoint, descriptor))
         })
         .collect()
+}
+
+/// Choose only free pairs that the explicit picker would accept. Prioritize
+/// data Ethernet, then fiber/serial, and use console only as a last resort.
+fn automatic_pair(project: &Project, from: NodeId, to: NodeId) -> Option<(Endpoint, Endpoint)> {
+    if from == to {
+        return None;
+    }
+    let from_node = project.node(from)?;
+    let to_node = project.node(to)?;
+    let phone_rank = |node: &netlab_topology::Node, peer: &netlab_topology::Node, port: u16| {
+        if node.model == Some(EquipmentModel::IpPhone) {
+            let preferred = if peer.profile == Profile::Computer
+                && peer.model != Some(EquipmentModel::IpPhone)
+            {
+                1
+            } else {
+                0
+            };
+            u8::from(port != preferred)
+        } else {
+            0
+        }
+    };
+    available_ports(project, from, Cable::Auto, None)
+        .into_iter()
+        .flat_map(|(a, descriptor)| {
+            available_ports(project, to, Cable::Auto, Some(a))
+                .into_iter()
+                .map(move |(b, _)| {
+                    let medium_rank = match descriptor.medium {
+                        Medium::Copper => 0,
+                        Medium::Fiber => 1,
+                        Medium::Serial => 2,
+                        Medium::Console => 3,
+                    };
+                    let rank = (
+                        medium_rank,
+                        phone_rank(from_node, to_node, a.port)
+                            + phone_rank(to_node, from_node, b.port),
+                        a.port,
+                        b.port,
+                    );
+                    (rank, a, b)
+                })
+        })
+        .min_by_key(|(rank, _, _)| *rank)
+        .map(|(_, a, b)| (a, b))
 }
 
 fn connect(workspace: &mut Workspace, cable: Cable, a: Endpoint, b: Endpoint) -> Option<LinkId> {
@@ -697,7 +912,24 @@ pub(super) fn device_glyph(
     };
     let body = |r: Rect, radius: u8| p.rect(r, radius, base, edge, StrokeKind::Inside);
     let line = |a: Pos2, b: Pos2| p.line_segment([a, b], edge);
-    if model == Some(EquipmentModel::InternetCloud) {
+    if model == Some(EquipmentModel::WirelessAccessPoint) {
+        body(box_at(-25.0, 0.0, 50.0, 15.0), 5);
+        for x in [-19.0, 19.0] {
+            line(at(x, 0.0), at(x, -15.0));
+        }
+        for r in [7.0_f32, 13.0] {
+            p.line_segment(
+                [at(-r, -9.0), at(0.0, -15.0 - r * 0.25)],
+                Stroke::new((1.5 * scale).max(0.7), accent),
+            );
+            p.line_segment(
+                [at(0.0, -15.0 - r * 0.25), at(r, -9.0)],
+                Stroke::new((1.5 * scale).max(0.7), accent),
+            );
+        }
+        p.circle_filled(at(0.0, -6.0), 2.0 * scale, accent);
+        p.circle_filled(at(18.0, 8.0), 1.8 * scale, accent);
+    } else if model == Some(EquipmentModel::InternetCloud) {
         let outline = |p: &Painter, color: Color32, growth: f32| {
             for (x, y, radius) in [
                 (-19.0, 2.0, 11.0),
@@ -1099,8 +1331,16 @@ pub(super) fn endpoint_label(
 pub(super) fn link_caption(project: &Project, endpoint: Endpoint) -> String {
     project
         .node(endpoint.node)
-        .and_then(|node| node.port(endpoint.port))
-        .map_or_else(|| "?".into(), |port| port.short.unwrap_or(port.name).into())
+        .and_then(|node| {
+            let port = node.port(endpoint.port)?;
+            Some(if node.model == Some(EquipmentModel::IpPhone) {
+                port.name
+            } else {
+                port.short.unwrap_or(port.name)
+            })
+        })
+        .unwrap_or("?")
+        .into()
 }
 
 pub(super) fn node_icon_rect(card: Rect, scale: f32) -> Rect {
@@ -1404,21 +1644,21 @@ mod tests {
         let history = ws.undo.len();
         let mut tool = CableTool::default();
         tool.choose(Cable::Crossover);
-        tool.open_picker(ids[0], Pos2::ZERO);
-        assert!(tool.select_port(&mut ws, a).is_none());
+        tool.open_picker(ids[0], Pos2::ZERO, false);
+        assert!(tool.select_port(&mut ws, a, false).is_none());
         assert_eq!(tool.source, Some(a));
         assert!(!tool.picking());
-        tool.open_picker(ids[1], Pos2::ZERO);
+        tool.open_picker(ids[1], Pos2::ZERO, false);
         tool.cancel();
         assert!(!tool.active());
         assert_eq!(ws.topology, before);
         tool.choose(Cable::Crossover);
-        tool.open_picker(ids[0], Pos2::ZERO);
-        assert!(tool.select_port(&mut ws, a).is_none());
-        tool.open_picker(ids[1], Pos2::ZERO);
-        assert!(tool.select_port(&mut ws, a).is_none());
+        tool.open_picker(ids[0], Pos2::ZERO, false);
+        assert!(tool.select_port(&mut ws, a, false).is_none());
+        tool.open_picker(ids[1], Pos2::ZERO, false);
+        assert!(tool.select_port(&mut ws, a, false).is_none());
         assert!(tool.failed);
-        let id = tool.select_port(&mut ws, b).unwrap();
+        let id = tool.select_port(&mut ws, b, false).unwrap();
         assert!(!tool.active());
         assert_eq!(ws.undo.len(), history + 1);
         let link = ws
@@ -1436,6 +1676,233 @@ mod tests {
         assert_eq!(ws.topology.links().count(), 0);
         assert!(ws.history(true));
         assert_eq!(ws.topology.links().count(), 1);
+    }
+    #[test]
+    fn actual_canvas_clicks_place_and_auto_connect_without_opening_a_picker() {
+        let ctx = egui::Context::default();
+        let mut app = crate::Desktop::new(&ctx, "test".into());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 710.0));
+        let run = |app: &mut crate::Desktop, events, modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| app.canvas(ctx),
+            );
+        };
+        let click = |app: &mut crate::Desktop, pos, modifiers| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            run(app, vec![egui::Event::PointerMoved(pos)], modifiers);
+            run(app, vec![button(true)], modifiers);
+            run(app, vec![button(false)], modifiers);
+        };
+        let click_event_shift = |app: &mut crate::Desktop, pos, on_press: bool| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: if pressed == on_press {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
+            };
+            run(
+                app,
+                vec![egui::Event::PointerMoved(pos)],
+                egui::Modifiers::NONE,
+            );
+            run(app, vec![button(true)], egui::Modifiers::NONE);
+            run(app, vec![button(false)], egui::Modifiers::NONE);
+        };
+        assert!(app.add_catalog_equipment(Kind::Pc, None, None));
+        assert_eq!(app.workspace.topology.nodes().count(), 0);
+        run(&mut app, vec![], egui::Modifiers::NONE);
+        let viewport = app.camera.viewport.unwrap();
+        let a = viewport.center() - vec2(190.0, 70.0);
+        let b = viewport.center() + vec2(180.0, -70.0);
+        let expected = Placement::position(app.camera, viewport, a);
+        click_event_shift(&mut app, a, true);
+        assert!(app.placement_tool.is_some());
+        assert_eq!(
+            app.workspace.topology.nodes().next().unwrap().1.position,
+            expected
+        );
+        click(&mut app, b, egui::Modifiers::NONE);
+        assert!(app.placement_tool.is_none());
+        assert_eq!(app.workspace.topology.nodes().count(), 2);
+        assert!(app.add_catalog_equipment(Kind::Switch, None, None));
+        click(
+            &mut app,
+            viewport.center() + vec2(0.0, 110.0),
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.workspace.topology.nodes().count(), 3);
+        let positions: Vec<_> = app
+            .workspace
+            .topology
+            .nodes()
+            .map(|(id, node)| {
+                let top_left = app.camera.screen_at(
+                    app.camera.viewport.unwrap(),
+                    vec2(node.position.x as f32, node.position.y as f32),
+                );
+                let hit = node_icon_rect(
+                    Rect::from_min_size(top_left, CANVAS_TILE * app.camera.zoom),
+                    app.camera.zoom,
+                )
+                .center();
+                (id, hit)
+            })
+            .collect();
+        app.cable_tool.choose(Cable::Auto);
+        click(&mut app, positions[2].1, egui::Modifiers::NONE);
+        assert_eq!(app.cable_tool.source_node(), Some(positions[2].0));
+        assert!(!app.cable_tool.picking());
+        click_event_shift(&mut app, positions[0].1, false);
+        assert_eq!(app.workspace.topology.links().count(), 1);
+        assert_eq!(app.cable_tool.cable, Some(Cable::Auto));
+        assert!(!app.cable_tool.picking());
+        click(&mut app, positions[2].1, egui::Modifiers::NONE);
+        click(&mut app, positions[1].1, egui::Modifiers::NONE);
+        assert_eq!(app.workspace.topology.links().count(), 2);
+        assert!(!app.cable_tool.active());
+    }
+
+    #[test]
+    fn selected_placement_uses_world_position_and_shift_repeats() {
+        let mut ws = Workspace::new();
+        let tool = Placement {
+            kind: Kind::Pc,
+            model: None,
+            layout: None,
+        };
+        let mut active = Some(tool);
+        let a = crate::Position { x: -180, y: 80 };
+        let b = crate::Position { x: 200, y: -70 };
+        assert!(tool.place(&mut ws, a, true, &mut active));
+        assert_eq!(active, Some(tool));
+        assert!(tool.place(&mut ws, b, false, &mut active));
+        assert_eq!(active, None);
+        let positions: Vec<_> = ws.topology.nodes().map(|(_, node)| node.position).collect();
+        assert_eq!(positions, [a, b]);
+    }
+
+    #[test]
+    fn auto_connects_without_port_picker_and_manual_cables_keep_explicit_choice() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Switch));
+        let switch = ws.selected.unwrap();
+        assert!(ws.add(Kind::Pc));
+        let pc1 = ws.selected.unwrap();
+        assert!(ws.add(Kind::Pc));
+        let pc2 = ws.selected.unwrap();
+        let mut tool = CableTool::default();
+        tool.choose(Cable::Auto);
+        tool.open_picker(switch, Pos2::ZERO, false);
+        assert!(tool.select_auto(&mut ws, switch, true).is_none());
+        assert_eq!(tool.source_node(), Some(switch));
+        assert!(!tool.picking());
+        assert!(tool.select_auto(&mut ws, switch, true).is_none());
+        assert!(tool.failed);
+        assert_eq!(ws.topology.links().count(), 0);
+        let first = tool.select_auto(&mut ws, pc1, true).unwrap();
+        assert_eq!(tool.cable, Some(Cable::Auto));
+        assert_eq!(tool.source_node(), None);
+        assert!(!tool.picking());
+        let first_link = ws.topology.links().find(|(id, _)| *id == first).unwrap().1;
+        assert_eq!(first_link.medium, Medium::Copper);
+        let first_switch = first_link
+            .ends
+            .iter()
+            .find(|e| e.node == switch)
+            .unwrap()
+            .port;
+        tool.select_auto(&mut ws, switch, false);
+        let second = tool.select_auto(&mut ws, pc2, false).unwrap();
+        assert!(!tool.active());
+        let second_link = ws.topology.links().find(|(id, _)| *id == second).unwrap().1;
+        let second_switch = second_link
+            .ends
+            .iter()
+            .find(|e| e.node == switch)
+            .unwrap()
+            .port;
+        assert_ne!(first_switch, second_switch);
+        assert!(ws.add(Kind::Pc));
+        let pc3 = ws.selected.unwrap();
+        tool.choose(Cable::Straight);
+        tool.open_picker(switch, Pos2::ZERO, false);
+        assert!(tool.picking());
+        let a = available_ports(&ws.topology, switch, Cable::Straight, None)[0].0;
+        tool.select_port(&mut ws, a, false);
+        tool.open_picker(pc3, Pos2::ZERO, true);
+        assert!(tool.picking());
+        let b = available_ports(&ws.topology, pc3, Cable::Straight, Some(a))[0].0;
+        assert!(tool.select_port(&mut ws, b, false).is_some());
+        assert_eq!(tool.cable, Some(Cable::Straight));
+        assert_eq!(tool.source_node(), None);
+        assert!(!tool.picking());
+    }
+
+    #[test]
+    fn phone_picker_allows_switch_and_pc_connections_independently() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Switch));
+        let switch = ws.selected.unwrap();
+        assert!(ws.add_model(EquipmentModel::IpPhone));
+        let phone = ws.selected.unwrap();
+        assert!(ws.add(Kind::Pc));
+        let pc = ws.selected.unwrap();
+        let uplink = Endpoint {
+            node: phone,
+            port: 0,
+        };
+        let downstream = Endpoint {
+            node: phone,
+            port: 1,
+        };
+        let ports = available_ports(&ws.topology, phone, Cable::Straight, None);
+        assert_eq!(
+            ports.iter().map(|(_, p)| p.name).collect::<Vec<_>>(),
+            ["Switch", "PC"]
+        );
+        assert!(
+            connect(
+                &mut ws,
+                Cable::Straight,
+                Endpoint {
+                    node: switch,
+                    port: 0
+                },
+                uplink
+            )
+            .is_some()
+        );
+        assert_eq!(
+            available_ports(&ws.topology, phone, Cable::Straight, None)[0].0,
+            downstream
+        );
+        assert!(
+            connect(
+                &mut ws,
+                Cable::Straight,
+                downstream,
+                Endpoint { node: pc, port: 0 }
+            )
+            .is_some()
+        );
+        assert!(available_ports(&ws.topology, phone, Cable::Straight, None).is_empty());
+        assert_eq!(link_caption(&ws.topology, uplink), "Switch");
+        assert_eq!(link_caption(&ws.topology, downstream), "PC");
     }
     #[test]
     fn console_requires_computer_and_network_device() {

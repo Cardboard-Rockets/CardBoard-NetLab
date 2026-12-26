@@ -118,12 +118,41 @@ impl Default for Form {
 #[derive(Default)]
 pub(crate) struct Editor {
     form: Form,
+    address: String,
+    username: String,
+    password: String,
+    telnet: bool,
+    management_status: Option<String>,
+    terminal: Option<(
+        netlab_packet_core::management::Target,
+        netlab_topology::management::Config,
+        crate::DeviceTerminal,
+    )>,
     revision: Option<crate::services::ServiceStamp>,
     status: Option<Problem>,
     view: Option<DeviceView>,
 }
 
 impl Editor {
+    pub(crate) fn command(&mut self, args: &[&str]) -> bool {
+        match args {
+            [cmd, address] if cmd.eq_ignore_ascii_case("telnet") => {
+                self.telnet = true;
+                self.address = (*address).into();
+                self.username.clear();
+            }
+            [cmd, flag, user, address] if cmd.eq_ignore_ascii_case("ssh") && *flag == "-l" => {
+                self.telnet = false;
+                self.address = (*address).into();
+                self.username = (*user).into();
+            }
+            _ => return false,
+        }
+        self.password.clear();
+        self.management_status = None;
+        self.terminal = None;
+        true
+    }
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -132,6 +161,115 @@ impl Editor {
         locale: Locale,
     ) {
         let tr = |en, ru| label(locale, en, ru);
+        use netlab_packet_core::management;
+        use netlab_topology::management::Protocol;
+        if let Some((target, policy, terminal)) = &mut self.terminal {
+            let snapshot = ws.service_project();
+            if management::policy(&snapshot, *target) != *policy {
+                self.terminal = None;
+                self.management_status = Some(
+                    tr(
+                        "Management policy changed; reconnect.",
+                        "Политика доступа изменена; подключитесь заново.",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            if ui.button(tr("Disconnect", "Отключиться")).clicked() {
+                self.terminal = None;
+                return;
+            }
+            terminal.prompt_ui(ui, ws, target.endpoint.node, locale, None);
+            return;
+        }
+        ui.heading(tr(
+            "Device remote terminal",
+            "Удалённый терминал устройства",
+        ));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.telnet, false, "SSH");
+            ui.selectable_value(&mut self.telnet, true, "Telnet");
+        });
+        ui.horizontal(|ui| {
+            ui.label("IPv4");
+            ui.add(egui::TextEdit::singleline(&mut self.address).char_limit(15));
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr("Username", "Пользователь"));
+            ui.add(egui::TextEdit::singleline(&mut self.username).char_limit(32));
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr("Password", "Пароль"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.password)
+                    .password(true)
+                    .char_limit(64),
+            );
+        });
+        if ui.button(tr("Connect", "Подключиться")).clicked() {
+            let snapshot = ws.service_project();
+            let protocol = if self.telnet {
+                Protocol::Telnet
+            } else {
+                Protocol::Ssh
+            };
+            let result = self
+                .address
+                .parse()
+                .map_err(|_| tr("Invalid IPv4 address", "Неверный IPv4-адрес").to_string())
+                .and_then(|address| {
+                    use management::ConnectFailure;
+                    management::connect_address(
+                        &snapshot,
+                        pc,
+                        address,
+                        protocol,
+                        &self.username,
+                        &self.password,
+                    )
+                    .map_err(|problem| {
+                        match problem {
+                            ConnectFailure::Network => tr(
+                                "Check your IPv4 address and network configuration.",
+                                "Проверьте IPv4-адрес и настройки сети.",
+                            ),
+                            ConnectFailure::Refused => tr(
+                                "Connection refused. Check SSH/Telnet configuration.",
+                                "Подключение отклонено. Проверьте конфигурацию SSH/Telnet.",
+                            ),
+                            ConnectFailure::Timeout => tr(
+                                "Connection timed out or blocked by an ACL/firewall.",
+                                "Нет ответа или доступ заблокирован ACL/фаерволом.",
+                            ),
+                            ConnectFailure::Authentication => tr(
+                                "Access denied: check credentials.",
+                                "Доступ запрещён: проверьте логин и пароль.",
+                            ),
+                        }
+                        .to_owned()
+                    })
+                });
+            self.password.clear();
+            match result {
+                Ok((target, privilege)) => {
+                    let terminal = crate::DeviceTerminal {
+                        initialized: true,
+                        session: netlab_device_cli::Session::remote(privilege),
+                        remote: Some((pc, target, protocol)),
+                        ..Default::default()
+                    };
+                    self.terminal = Some((target, management::policy(&snapshot, target), terminal));
+                    self.management_status = None;
+                }
+                Err(error) => self.management_status = Some(error),
+            }
+        }
+        if let Some(error) = &self.management_status {
+            ui.colored_label(ui.visuals().warn_fg_color, error);
+        }
+        ui.separator();
+        ui.strong(tr("Server read-only lesson", "Учебный просмотр сервера"));
         ui.label(tr(
             "A read-only lesson inside this scheme. No real SSH, Telnet or account.",
             "Урок внутри схемы, только просмотр. Без настоящего SSH, Telnet и учётных записей.",
@@ -216,10 +354,14 @@ impl Editor {
             ));
             return;
         }
+        let component = ws.service_component(pc);
         let targets = ws
             .topology
             .nodes()
             .filter_map(|(id, node)| {
+                if !component.contains(&id) {
+                    return None;
+                }
                 let ipv4 = ws.topology.host_ipv4(id, false)?;
                 (node.profile == Profile::Server && ws.topology.remote_console(id, false).is_some())
                     .then(|| (id, format!("{} · {}", node.name, ipv4.address())))

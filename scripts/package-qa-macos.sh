@@ -36,12 +36,14 @@ info="$app/Contents/Info.plist"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out/recovery"
 cp "$binary" "$app/Contents/MacOS/netlab-desktop"
 cp LICENSE "$app/Contents/Resources/LICENSE"
+cp apps/desktop/assets/netlab.icns "$app/Contents/Resources/netlab.icns"
 cat > "$info" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>netlab-desktop</string>
+  <key>CFBundleIconFile</key><string>netlab.icns</string>
   <key>CFBundleName</key><string>CardBoard NetLab QA</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>

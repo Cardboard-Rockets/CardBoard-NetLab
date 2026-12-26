@@ -196,7 +196,16 @@ impl Session {
                                     );
                                 }
                                 TraceOutcome::ExpiredAt(address) => {
-                                    let _ = writeln!(output, "{:2}  {address}", hop.ttl);
+                                    if let Some(rtt) = hop.response_rtt {
+                                        let _ = writeln!(
+                                            output,
+                                            "{:2}  {address}  {:.1} ms",
+                                            hop.ttl,
+                                            rtt_ms(rtt.0)
+                                        );
+                                    } else {
+                                        let _ = writeln!(output, "{:2}  {address}", hop.ttl);
+                                    }
                                 }
                                 TraceOutcome::NoResponse => {
                                     let _ = writeln!(output, "{:2}  *", hop.ttl);
@@ -466,6 +475,15 @@ mod tests {
     #[test]
     fn router_terminal_ping_traces_actual_routed_packets_and_fails_on_link_down() {
         let mut project = Project::default();
+        // A lower-ID disconnected station has the exact destination IP.
+        // Router diagnostics must follow the configured route, not a global lookup.
+        let disconnected = add(&mut project, Profile::Computer, "Isolated duplicate");
+        project
+            .set_running_host_ipv4(
+                disconnected,
+                Some(HostIpv4::new("20.0.0.10".parse().unwrap(), 24).unwrap()),
+            )
+            .unwrap();
         let left = add(&mut project, Profile::Router, "R1");
         let right = add(&mut project, Profile::Router, "R2");
         let host = add(&mut project, Profile::Computer, "PC");
@@ -532,6 +550,10 @@ mod tests {
         let ping = cli.execute(&mut project, left, "ping 20.0.0.10").unwrap();
         assert!(ping.output.contains("100 percent (5/5)"), "{}", ping.output);
         assert!(cli.diagnostic_trace.iter().any(|entry|matches!(entry.action,Action::Sent{from,protocol:Protocol::EchoRequest,headers,..} if from == at(left,1) && headers.addresses().0 == "10.0.0.1".parse::<std::net::Ipv4Addr>().unwrap())));
+        assert!(!cli.diagnostic_trace.iter().any(|entry| matches!(
+            entry.action,
+            Action::Sent { to, .. } | Action::Received { at: to, .. } if to.node == disconnected
+        )));
         let arp = cli
             .execute(&mut project, left, "show ip arp")
             .unwrap()

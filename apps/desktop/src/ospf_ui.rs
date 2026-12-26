@@ -742,11 +742,20 @@ mod tests {
                 port,
                 &format!("tracert {destination}"),
             );
-            assert_eq!(trace.lines().count(), 4, "{trace}");
-            assert!(
-                trace.contains(&format!("4  {destination}  destination")),
-                "{trace}"
+            let hops: Vec<_> = trace.lines().collect();
+            assert_eq!(hops.len(), 5, "{trace}");
+            for (index, hop) in hops[..4].iter().enumerate() {
+                let fields: Vec<_> = hop.split_ascii_whitespace().collect();
+                assert_eq!(fields.len(), 4, "{trace}");
+                assert_eq!(fields[0].parse::<usize>().unwrap(), index + 1);
+                assert!(fields[1].parse::<f64>().unwrap() > 0.0, "{trace}");
+                assert_eq!(fields[2], "ms");
+            }
+            assert_eq!(
+                hops[3].split_ascii_whitespace().last(),
+                Some(destination.to_string().as_str())
             );
+            assert_eq!(hops[4], "Trace complete.");
         }
         assert_eq!(workspace.ospf.v2.session.as_ref().unwrap().now(), before);
         assert_eq!(workspace.topology, topology);
@@ -864,11 +873,20 @@ mod tests {
                 port,
                 &format!("tracert -6 {destination}"),
             );
-            assert_eq!(trace.lines().count(), 4, "{trace}");
-            assert!(
-                trace.contains(&format!("4  {destination}  destination")),
-                "{trace}"
+            let hops: Vec<_> = trace.lines().collect();
+            assert_eq!(hops.len(), 5, "{trace}");
+            for (index, hop) in hops[..4].iter().enumerate() {
+                let fields: Vec<_> = hop.split_ascii_whitespace().collect();
+                assert_eq!(fields.len(), 4, "{trace}");
+                assert_eq!(fields[0].parse::<usize>().unwrap(), index + 1);
+                assert!(fields[1].parse::<f64>().unwrap() > 0.0, "{trace}");
+                assert_eq!(fields[2], "ms");
+            }
+            assert_eq!(
+                hops[3].split_ascii_whitespace().last(),
+                Some(destination.to_string().as_str())
             );
+            assert_eq!(hops[4], "Trace complete.");
         }
         assert_eq!(workspace.ospf.v3.session.as_ref().unwrap().now(), before);
 

@@ -17,7 +17,7 @@ fn reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & 0x400 != 0
 }
 
-pub fn validate_windows_file(path: &Path, allow_missing: bool) -> io::Result<()> {
+fn validate_local_path(path: &Path, allow_missing: bool, directory: bool) -> io::Result<()> {
     let full = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -73,7 +73,7 @@ pub fn validate_windows_file(path: &Path, allow_missing: bool) -> io::Result<()>
         match fs::symlink_metadata(&checked) {
             Ok(metadata)
                 if !reparse(&metadata)
-                    && (if final_part {
+                    && (if final_part && !directory {
                         metadata.is_file()
                     } else {
                         metadata.is_dir()
@@ -86,6 +86,14 @@ pub fn validate_windows_file(path: &Path, allow_missing: bool) -> io::Result<()>
         return Err(denied());
     }
     Ok(())
+}
+
+pub fn validate_windows_file(path: &Path, allow_missing: bool) -> io::Result<()> {
+    validate_local_path(path, allow_missing, false)
+}
+
+pub fn validate_windows_directory(path: &Path) -> io::Result<()> {
+    validate_local_path(path, false, true)
 }
 
 pub fn open_windows_file(path: &Path) -> io::Result<File> {
@@ -125,5 +133,8 @@ mod tests {
         fs::write(&file, b"test").unwrap();
         assert!(open_windows_file(&file).is_ok());
         assert!(open_windows_file(tmp.path()).is_err());
+        assert!(validate_windows_directory(tmp.path()).is_ok());
+        assert!(validate_windows_directory(&file).is_err());
+        assert!(validate_windows_directory(Path::new(r"\\server\share")).is_err());
     }
 }

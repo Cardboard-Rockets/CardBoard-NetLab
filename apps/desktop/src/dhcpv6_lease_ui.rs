@@ -514,8 +514,15 @@ mod tests {
         );
         assert!(one.command(&mut ws, host.node, outgoing, Locale::En)[0].starts_with("Reply from"));
         let trace = one.command(&mut ws, host.node, "tracert -6 2001:db8:41::b", Locale::En);
-        assert!(trace[0].contains("2001:db8:40::ff"), "{trace:?}");
-        assert!(trace[1].contains("destination"), "{trace:?}");
+        assert_eq!(trace.len(), 3, "{trace:?}");
+        for (index, address) in [(0, "2001:db8:40::ff"), (1, "2001:db8:41::b")] {
+            let fields: Vec<_> = trace[index].split_ascii_whitespace().collect();
+            assert_eq!(fields.len(), 4, "{trace:?}");
+            assert_eq!(fields[0].parse::<usize>().unwrap(), index + 1);
+            assert!(fields[1].parse::<f64>().unwrap() > 0.0, "{trace:?}");
+            assert_eq!(&fields[2..], ["ms", address]);
+        }
+        assert_eq!(trace[2], "Trace complete.");
         assert!(two.command(&mut ws, peer.node, incoming, Locale::En)[0].starts_with("Reply from"));
 
         ws.ipv6_host.advance();

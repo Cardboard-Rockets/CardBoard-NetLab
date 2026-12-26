@@ -288,8 +288,17 @@ impl ClientEditor {
         ));
         let busy = self.job.is_some();
         let server_before = self.server;
-        let selection =
-            |id| configured_host(&workspace.topology, id).map(|host| host.address.to_string());
+        let connected = workspace.service_component(pc);
+        if self.server.is_some_and(|id| !connected.contains(&id)) {
+            self.server = None;
+        }
+        let selection = |id| {
+            connected
+                .contains(&id)
+                .then(|| configured_host(&workspace.topology, id))
+                .flatten()
+                .map(|host| host.address.to_string())
+        };
         let target = self.server.and_then(selection);
         let large = workspace.topology.nodes().take(LIMIT + 1).count() > LIMIT;
         let mut edited = false;
