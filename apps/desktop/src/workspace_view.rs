@@ -100,6 +100,11 @@ impl Preference {
         self.mode
     }
 
+    #[cfg(test)]
+    pub(super) fn advanced_for_test(&mut self) {
+        self.mode = Mode::Advanced;
+    }
+
     fn set(&mut self, mode: Mode) {
         if self.mode != mode || self.save_failed {
             self.mode = mode;

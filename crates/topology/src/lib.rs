@@ -68,6 +68,27 @@ impl LinkId {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct NoteId(u64);
+
+impl NoteId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Display-only annotation, never interpreted as a command or markup.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanvasNote {
+    pub position: Position,
+    pub text: String,
+}
+
+pub const MAX_NOTES: usize = 256;
+pub const MAX_NOTE_CHARS: usize = 512;
+pub const MAX_NOTE_LINES: usize = 12;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Endpoint {
     pub node: NodeId,
     /// Zero-based index in the profile's ordered port manifest.
@@ -838,6 +859,7 @@ pub enum Error {
     PortOccupied,
     InvalidConsolePair,
     InvalidSnapshot,
+    InvalidNote,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -881,12 +903,27 @@ pub enum Command {
         effects: LinkEffects,
     },
     Disconnect(LinkId),
+    AddNote {
+        position: Position,
+        text: String,
+    },
+    EditNote {
+        note: NoteId,
+        position: Position,
+        text: String,
+    },
+    RemoveNote(NoteId),
+    SetCableBend {
+        link: LinkId,
+        bend: Option<Position>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Applied {
     NodeAdded(NodeId),
     LinkAdded(LinkId),
+    NoteAdded(NoteId),
     Updated,
 }
 
@@ -897,6 +934,9 @@ pub struct Topology {
     nodes: BTreeMap<NodeId, Node>,
     links: BTreeMap<LinkId, Link>,
     occupied: BTreeMap<Endpoint, LinkId>,
+    next_note: u64,
+    notes: BTreeMap<NoteId, CanvasNote>,
+    bends: BTreeMap<LinkId, Position>,
 }
 
 impl Default for Topology {
@@ -907,6 +947,9 @@ impl Default for Topology {
             nodes: BTreeMap::new(),
             links: BTreeMap::new(),
             occupied: BTreeMap::new(),
+            next_note: 1,
+            notes: BTreeMap::new(),
+            bends: BTreeMap::new(),
         }
     }
 }
@@ -918,6 +961,22 @@ pub struct TopologySnapshot {
     next_link: u64,
     nodes: Vec<(NodeId, Node)>,
     links: Vec<(LinkId, Link)>,
+    #[serde(
+        default = "first_annotation_id",
+        skip_serializing_if = "is_first_annotation_id"
+    )]
+    next_note: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<(NoteId, CanvasNote)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bends: Vec<(LinkId, Position)>,
+}
+
+fn first_annotation_id() -> u64 {
+    1
+}
+fn is_first_annotation_id(value: &u64) -> bool {
+    *value == 1
 }
 
 pub const MAX_NODES: usize = 4096;
@@ -928,11 +987,16 @@ impl Topology {
     pub fn historical(mut self, current: &Self) -> Self {
         self.next_node = self.next_node.max(current.next_node);
         self.next_link = self.next_link.max(current.next_link);
+        self.next_note = self.next_note.max(current.next_note);
         self
     }
 
     fn same_graph(&self, other: &Self) -> bool {
-        self.nodes == other.nodes && self.links == other.links && self.occupied == other.occupied
+        self.nodes == other.nodes
+            && self.links == other.links
+            && self.occupied == other.occupied
+            && self.notes == other.notes
+            && self.bends == other.bends
     }
 
     pub fn snapshot(&self) -> TopologySnapshot {
@@ -941,6 +1005,13 @@ impl Topology {
             next_link: self.next_link,
             nodes: self.nodes().map(|(id, node)| (id, node.clone())).collect(),
             links: self.links().map(|(id, link)| (id, *link)).collect(),
+            next_note: self.next_note,
+            notes: self.notes().map(|(id, note)| (id, note.clone())).collect(),
+            bends: self
+                .bends
+                .iter()
+                .map(|(&id, &position)| (id, position))
+                .collect(),
         }
     }
 
@@ -949,6 +1020,9 @@ impl Topology {
             || snapshot.links.len() > MAX_LINKS
             || snapshot.next_node == 0
             || snapshot.next_link == 0
+            || snapshot.next_note == 0
+            || snapshot.notes.len() > MAX_NOTES
+            || snapshot.bends.len() > MAX_LINKS
         {
             return Err(Error::InvalidSnapshot);
         }
@@ -997,6 +1071,21 @@ impl Topology {
             }
         }
         topology.next_link = snapshot.next_link;
+        topology.next_note = snapshot.next_note;
+        for (id, note) in snapshot.notes {
+            if id.0 == 0
+                || id.0 >= topology.next_note
+                || Self::note_text(note.text.clone())? != note.text
+                || topology.notes.insert(id, note).is_some()
+            {
+                return Err(Error::InvalidSnapshot);
+            }
+        }
+        for (id, position) in snapshot.bends {
+            if !topology.links.contains_key(&id) || topology.bends.insert(id, position).is_some() {
+                return Err(Error::InvalidSnapshot);
+            }
+        }
         Ok(topology)
     }
 
@@ -1022,6 +1111,30 @@ impl Topology {
         self.links.iter().map(|(&id, link)| (id, link))
     }
 
+    pub fn notes(&self) -> impl Iterator<Item = (NoteId, &CanvasNote)> {
+        self.notes.iter().map(|(&id, note)| (id, note))
+    }
+
+    pub fn note(&self, id: NoteId) -> Option<&CanvasNote> {
+        self.notes.get(&id)
+    }
+
+    pub fn cable_bend(&self, id: LinkId) -> Option<Position> {
+        self.bends.get(&id).copied()
+    }
+
+    fn note_text(text: String) -> Result<String, Error> {
+        let text = text.trim();
+        if text.is_empty()
+            || text.chars().count() > MAX_NOTE_CHARS
+            || text.lines().count() > MAX_NOTE_LINES
+            || text.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return Err(Error::InvalidNote);
+        }
+        Ok(text.to_owned())
+    }
+
     fn name(name: String) -> Result<String, Error> {
         let trimmed = name.trim();
         if trimmed.is_empty()
@@ -1041,6 +1154,7 @@ impl Topology {
 
     fn remove_link(&mut self, id: LinkId) -> Result<(), Error> {
         let link = self.links.remove(&id).ok_or(Error::UnknownLink)?;
+        self.bends.remove(&id);
         for end in link.ends {
             self.occupied.remove(&end);
         }
@@ -1150,6 +1264,7 @@ impl Topology {
                     }
                     !remove
                 });
+                self.bends.retain(|id, _| self.links.contains_key(id));
                 Ok(Applied::Updated)
             }
             Command::Connect { a, b, cable } => {
@@ -1212,6 +1327,41 @@ impl Topology {
                 self.remove_link(id)?;
                 Ok(Applied::Updated)
             }
+            Command::AddNote { position, text } => {
+                if self.notes.len() >= MAX_NOTES {
+                    return Err(Error::IdExhausted);
+                }
+                let text = Self::note_text(text)?;
+                let id = NoteId(self.next_note);
+                self.next_note = self.next_note.checked_add(1).ok_or(Error::IdExhausted)?;
+                self.notes.insert(id, CanvasNote { position, text });
+                Ok(Applied::NoteAdded(id))
+            }
+            Command::EditNote {
+                note,
+                position,
+                text,
+            } => {
+                let text = Self::note_text(text)?;
+                *self.notes.get_mut(&note).ok_or(Error::InvalidNote)? =
+                    CanvasNote { position, text };
+                Ok(Applied::Updated)
+            }
+            Command::RemoveNote(note) => {
+                self.notes.remove(&note).ok_or(Error::InvalidNote)?;
+                Ok(Applied::Updated)
+            }
+            Command::SetCableBend { link, bend } => {
+                if !self.links.contains_key(&link) {
+                    return Err(Error::UnknownLink);
+                }
+                if let Some(position) = bend {
+                    self.bends.insert(link, position);
+                } else {
+                    self.bends.remove(&link);
+                }
+                Ok(Applied::Updated)
+            }
         }
     }
 }
@@ -1234,6 +1384,78 @@ mod tests {
     }
     fn end(node: NodeId, port: u16) -> Endpoint {
         Endpoint { node, port }
+    }
+
+    #[test]
+    fn annotation_snapshot_is_bounded_and_dangling_bends_rejected() {
+        let mut t = Topology::default();
+        let a = add(&mut t, Profile::Computer);
+        let b = add(&mut t, Profile::Switch);
+        let Applied::LinkAdded(link) = t
+            .apply(Command::Connect {
+                a: end(a, 0),
+                b: end(b, 0),
+                cable: Some(Medium::Copper),
+            })
+            .unwrap()
+        else {
+            panic!("link")
+        };
+        let position = Position { x: -23, y: 40 };
+        let before = t.clone();
+        assert_eq!(
+            t.apply(Command::AddNote {
+                position,
+                text: "x".repeat(MAX_NOTE_CHARS + 1)
+            }),
+            Err(Error::InvalidNote)
+        );
+        assert_eq!(t, before);
+        assert!(
+            t.apply(Command::AddNote {
+                position,
+                text: "  ".into()
+            })
+            .is_err()
+        );
+        let Applied::NoteAdded(note) = t
+            .apply(Command::AddNote {
+                position,
+                text: "LAN\nтекст".into(),
+            })
+            .unwrap()
+        else {
+            panic!("note")
+        };
+        assert_eq!(t.note(note).unwrap().text, "LAN\nтекст");
+        t.apply(Command::SetCableBend {
+            link,
+            bend: Some(position),
+        })
+        .unwrap();
+        let mut snapshot = t.snapshot();
+        snapshot.bends.push((link, position));
+        assert_eq!(Topology::restore(snapshot), Err(Error::InvalidSnapshot));
+        let mut snapshot = t.snapshot();
+        snapshot.bends[0].0 = LinkId(99999);
+        assert_eq!(Topology::restore(snapshot), Err(Error::InvalidSnapshot));
+        let mut snapshot = t.snapshot();
+        snapshot.notes[0].1.text = "\0bad".into();
+        assert!(Topology::restore(snapshot).is_err());
+        t.apply(Command::Disconnect(link)).unwrap();
+        assert_eq!(t.cable_bend(link), None);
+        t.apply(Command::RemoveNote(note)).unwrap();
+        assert_eq!(t.notes().count(), 0);
+        let restored = Topology::restore(t.snapshot()).unwrap();
+        assert_eq!(restored, t);
+        // Old archives do not need any annotation fields.
+        let old_json = serde_json::to_value(before.snapshot()).unwrap();
+        assert!(old_json.get("notes").is_none());
+        assert!(old_json.get("bends").is_none());
+        assert_eq!(
+            Topology::restore(serde_json::from_value(old_json).unwrap()).unwrap(),
+            before
+        );
     }
 
     #[test]
