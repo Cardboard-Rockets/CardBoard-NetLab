@@ -690,10 +690,11 @@ mod tests {
         let mut modified = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..original.len() {
             let mut member = original.by_index(i).unwrap();
+            let name = member.name().unwrap().into_owned();
             modified
-                .start_file(member.name(), SimpleFileOptions::default())
+                .start_file(&name, SimpleFileOptions::default())
                 .unwrap();
-            if member.name() == LEASE_HINTS {
+            if name == LEASE_HINTS {
                 modified.write_all(b"{\"ipv4\":[],\"ipv6\":[]}").unwrap();
             } else {
                 std::io::copy(&mut member, &mut modified).unwrap();
