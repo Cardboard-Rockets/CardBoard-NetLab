@@ -8,7 +8,11 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     defaults:
       run:
         shell: pwsh
@@ -26,18 +30,47 @@ jobs:
       - run: cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | python scripts/check-dependency-licenses.py
       - name: Native release build
         run: cargo build --release --workspace --locked --offline --target x86_64-pc-windows-msvc
-      - name: Package portable ZIP
+      - name: Ensure trusted NSIS and 7-Zip
+        run: |
+          $nsis = Join-Path ([Environment]::GetEnvironmentVariable("ProgramFiles(x86)")) "NSIS/makensis.exe"
+          if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue) -and !(Test-Path $nsis)) {
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "NSIS installation failed" }
+          }
+          $seven = Join-Path $env:ProgramFiles "7-Zip/7z.exe"
+          if (!(Get-Command 7z.exe -ErrorAction SilentlyContinue) -and !(Test-Path $seven)) {
+              choco install 7zip -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "7-Zip installation failed" }
+          }
+      - name: Package and independently verify genuine NSIS setup
         run: ./scripts/package-windows.ps1 -NoBuild
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: CardBoard-NetLab-windows-x86_64
-          path: target/packages/*.zip*
-          if-no-files-found: error
-      - name: Native renderer and project-open smoke test
+      - name: Install setup and verify actual installed payload
+        run: |
+          $setups = @(Get-ChildItem target/packages/*-Setup.exe)
+          if ($setups.Count -ne 1) { throw "Expected exactly one verified setup" }
+          $install = Join-Path $env:RUNNER_TEMP "netlab-install"
+          $process = Start-Process -FilePath $setups[0].FullName -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Setup failed: $($process.ExitCode)" }
+          $exe = Join-Path $install "CardBoard NetLab.exe"
+          $cli = Join-Path $install "netlab.exe"
+          $desktopBuilt = Join-Path (Get-Location) "target/x86_64-pc-windows-msvc/release/netlab-desktop.exe"
+          $cliBuilt = Join-Path (Get-Location) "target/x86_64-pc-windows-msvc/release/netlab.exe"
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash $desktopBuilt).Hash) { throw "Installed desktop changed" }
+          if ((Get-FileHash $cli).Hash -ne (Get-FileHash $cliBuilt).Hash) { throw "Installed CLI changed" }
+          foreach ($line in Get-Content -Encoding UTF8 (Join-Path $install "payload.sha256")) {
+              if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Invalid payload manifest" }
+              $hash = $Matches[1]
+              $file = Join-Path $install $Matches[2]
+              if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $hash) { throw "Installed file hash mismatch: $file" }
+          }
+          & $cli lab-dhcp
+          if ($LASTEXITCODE -ne 0) { throw "Installed CLI DHCP smoke failed" }
+      - name: Native renderer and project-open smoke test from installed application
         run: |
           cargo run --release --locked --offline --target x86_64-pc-windows-msvc -p netlab-desktop --example stage09_fixtures -- "$env:RUNNER_TEMP/netlab-smoke"
           if ($LASTEXITCODE -ne 0) { throw "Fixture generation failed" }
-          $exe = Join-Path (Get-Location) "target/x86_64-pc-windows-msvc/release/netlab-desktop.exe"
+          $install = Join-Path $env:RUNNER_TEMP "netlab-install"
+          $exe = Join-Path $install "CardBoard NetLab.exe"
           $regular = Join-Path $env:RUNNER_TEMP "netlab-smoke/LAB-08A.cnl"
           $pr9 = Join-Path $env:RUNNER_TEMP "netlab-smoke/PR9.cnl"
           cargo run --release --locked --offline --target x86_64-pc-windows-msvc -p netlab-project-format --example pr9_complete -- "$pr9"
@@ -51,3 +84,22 @@ jobs:
               }
               if ($process.ExitCode -ne 0) { throw "Native Windows smoke test failed: $cnl ($($process.ExitCode))" }
           }
+      - name: Uninstall and verify preservation of unrelated user files
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP "netlab-install"
+          $sentinel = Join-Path $install "unrelated-user-file.txt"
+          Set-Content -Path $sentinel -Value "preserve me"
+          $uninstaller = Join-Path $install "Uninstall.exe"
+          $process = Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstall failed" }
+          $exe = Join-Path $install "CardBoard NetLab.exe"
+          for ($i = 0; $i -lt 50 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 200 }
+          if (Test-Path $exe) { throw "Installed app was not removed" }
+          if (!(Test-Path $sentinel)) { throw "Uninstaller removed unrelated user data" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CardBoard-NetLab-windows-x86_64
+          path: |
+            target/packages/*-Setup.exe*
+            target/packages/*.zip*
+          if-no-files-found: error

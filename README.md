@@ -293,27 +293,38 @@ IP phones expose two Ethernet ports: `Switch` (uplink, original port index 0) an
 
 ## Windows 10/11 x64 — version 3.3.0 (`platform/windows`)
 
-The portable package contains `CardBoard NetLab.exe` (desktop) and
-`netlab.exe` (CLI). Extract the ZIP to a normal local directory and launch
-the desktop executable. The launcher and shortcut icon use the NetLab flask artwork. No administrator access or installation is required.
-Windows 10 22H2 / Windows 11 x64 with a current Direct3D 12 or Vulkan graphics
-driver is the target; this is a development build, not a certified release.
-If Windows reports a missing Visual C++ runtime, install the official
-Microsoft Visual C++ x64 Redistributable.
+The release setup is a genuine per-user NSIS installer
+(CardBoard-NetLab-3.3.0-windows-x86_64-Setup.exe). It installs to
+%LOCALAPPDATA%/Programs/CardBoard NetLab, adds a Start menu entry and
+registered uninstaller, and does not require administrator access. The
+uninstaller removes only the installed files; project/preferences/recovery
+data and unrelated files are not removed. The optional portable ZIP contains
+the same x64 desktop CardBoard NetLab.exe and CLI netlab.exe.
+Both packages are unsigned (Windows may show a SmartScreen warning).
 
-Build on Windows with Rust 1.100.1 and the Visual Studio C++ Build Tools
-(MSVC x64 and Windows SDK):
+Windows 10 22H2 / Windows 11 x64 with a Direct3D 12 or Vulkan graphics driver
+is the target. Build on Windows with Rust 1.100.1, the Visual Studio C++ Build
+Tools (MSVC x64 and Windows SDK), NSIS and 7-Zip:
 
-```powershell
-rustup target add x86_64-pc-windows-msvc
-cargo run --locked --target x86_64-pc-windows-msvc -p netlab-desktop
-./scripts/package-windows.ps1
-```
+    rustup target add x86_64-pc-windows-msvc
+    cargo run --locked --target x86_64-pc-windows-msvc -p netlab-desktop
+    ./scripts/package-windows.ps1
 
-The ZIP and SHA-256 checksum are produced in `target/packages`. The
-Windows-only GitHub Actions workflow checks, tests, builds and packages
-this branch; the native GUI smoke opens generated VLAN/routing and PR9 projects plus the virtual HTTP multi-asset project, rendering each before exiting. A real Windows desktop walkthrough remains
-necessary for graphics-driver, DPI, dialog and VPN validation.
+For a genuine GNU Windows x64 cross-build on macOS/Linux, install
+MinGW-w64, NSIS, 7-Zip and Rust's official Windows GNU target:
+
+    rustup target add x86_64-pc-windows-gnu
+    ./scripts/package-windows-gnu.sh /absolute/path/to/release-directory
+
+The packaging script verifies the x64 PE desktop/CLI architecture, their
+subsystems and imported libraries, compiles the NSIS installer, independently
+extracts it with 7-Zip and compares every installed payload file byte. A
+SHA-256 checksum, build provenance and original dependency/toolchain notices
+are included. The native Windows CI runs tests, creates the installer,
+installs it silently, checks payload hashes, launches the installed CLI and
+desktop with fixtures, and tests uninstallation without deleting unrelated
+user files. Actual Windows native GUI/driver, VPN, audio and installation
+validation are still necessary before claiming verified Windows support.
 
 - Projects use the same CNL format and atomic replacement as macOS. Native
   dialogs support project open/save, SVG export, and virtual-device file
