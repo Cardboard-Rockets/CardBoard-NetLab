@@ -936,6 +936,20 @@ fn trace_ipv6(
 }
 
 impl ComputerDesktop {
+    /// Raising a managed panel must not leave the previous computer's text
+    /// input active. Restore only the terminal that is actually displayed.
+    pub(crate) fn refocus_terminal(&mut self) {
+        match self.tab {
+            Tab::Prompt => self.line_editor.refocus(),
+            Tab::Console => {
+                if let Some(session) = &mut self.console {
+                    session.terminal.editor.refocus();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn cancel_transfers(&mut self) {
         self.browser.cancel();
         self.continuous_ping = None;
