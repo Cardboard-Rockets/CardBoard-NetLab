@@ -47,6 +47,13 @@ pub(super) struct Preference {
 
 impl Preference {
     pub(super) fn system() -> Self {
+        match crate::preview_profile::PreviewProfile::resolve() {
+            crate::preview_profile::PreviewProfile::Isolated(directory) => {
+                return Self::open(directory.join("workspace-view-v1"));
+            }
+            crate::preview_profile::PreviewProfile::Disabled => return Self::default(),
+            crate::preview_profile::PreviewProfile::Standard => {}
+        }
         // Test desktop constructors remain isolated; the real app opts in at startup.
         #[cfg(debug_assertions)]
         if let Some(directory) = std::env::var_os("NETLAB_DEV_RECOVERY_DIR").map(PathBuf::from)

@@ -29,6 +29,13 @@ struct Pending {
 
 impl Recovery {
     pub fn new() -> Self {
+        match crate::preview_profile::PreviewProfile::resolve() {
+            crate::preview_profile::PreviewProfile::Isolated(directory) => {
+                return Self::at(Some(directory.join("Recovery")));
+            }
+            crate::preview_profile::PreviewProfile::Disabled => return Self::at(None),
+            crate::preview_profile::PreviewProfile::Standard => {}
+        }
         // The isolated dev bundle uses its own recovery area during native QA.
         // Release builds always use the standard per-user location.
         #[cfg(debug_assertions)]

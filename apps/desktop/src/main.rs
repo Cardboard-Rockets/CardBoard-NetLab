@@ -35,6 +35,7 @@ mod phone_boot;
 mod physical_ui;
 mod port_security_ui;
 mod presentation;
+mod preview_profile;
 mod recovery;
 mod remote_console_ui;
 mod rip_ui;
