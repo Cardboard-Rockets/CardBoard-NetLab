@@ -323,7 +323,13 @@ impl Editor {
                         self.set_management(ws, node, next);
                     }
                     if ui
-                        .button(tr("Generate virtual RSA", "Создать виртуальный RSA"))
+                        .add_enabled(
+                            cfg.domain.is_some(),
+                            egui::Button::new(tr(
+                                "Generate virtual RSA",
+                                "Создать виртуальный RSA",
+                            )),
+                        )
                         .clicked()
                     {
                         let mut next = cfg.clone();
@@ -363,4 +369,121 @@ fn parse_address(source: &str, wildcard: &str) -> Option<acl::Address> {
         wildcard.trim().parse().ok()?
     };
     Some(acl::Address { address, wildcard })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Kind;
+    fn frame(
+        editor: &mut Editor,
+        ws: &mut Workspace,
+        node: NodeId,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1050.0, 800.0),
+                )),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, ws, node, Locale::En));
+            },
+        )
+    }
+    fn click(
+        editor: &mut Editor,
+        ws: &mut Workspace,
+        node: NodeId,
+        ctx: &egui::Context,
+        text: &str,
+    ) {
+        let output = frame(editor, ws, node, ctx, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Visible button not found: {text}"));
+        for pressed in [true, false] {
+            frame(
+                editor,
+                ws,
+                node,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+    #[test]
+    fn bob_access_panel_buttons_apply_native_commands_and_preserve_other_vty_lines() {
+        let ctx = egui::Context::default();
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Router));
+        let node = ws.selected.unwrap();
+        let mut editor = Editor {
+            acl_name: "1".into(),
+            acl_source: "192.168.44.4".into(),
+            ..Default::default()
+        };
+        frame(&mut editor, &mut ws, node, &ctx, vec![]);
+        click(&mut editor, &mut ws, node, &ctx, "Add rule");
+        assert_eq!(
+            ws.topology
+                .acl(node, false)
+                .unwrap()
+                .list("1")
+                .unwrap()
+                .rules()[0]
+                .source,
+            acl::Address::host("192.168.44.4".parse().unwrap())
+        );
+        editor.line_login = Some(Login::Password);
+        editor.line_password_action = ChangePassword::Set;
+        editor.line_password = "synthetic-line-pass".into();
+        editor.line_acl = Some(Some("1".into()));
+        click(&mut editor, &mut ws, node, &ctx, "Apply line settings");
+        let cfg = ws.topology.management(node, false).unwrap();
+        for i in 0..=4 {
+            let p = cfg.vty_policy(i).unwrap();
+            assert_eq!(p.access_class.as_deref(), Some("1"));
+            assert!(p.line.password.unwrap().matches("synthetic-line-pass"));
+        }
+        for i in 5..=15 {
+            assert!(cfg.vty_policy(i).unwrap().line.password.is_none());
+        }
+        let events = ws.local_console.drain(node);
+        let transcript = events
+            .iter()
+            .map(|e| e.display.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            transcript.contains(&"line vty 0 4"),
+            "ordinary commands: {transcript:?}"
+        );
+        assert!(transcript.contains(&"access-class 1 in"));
+        assert!(!transcript.iter().any(|x| x.contains("synthetic-line-pass")
+            || x.contains("[GUI]")
+            || x.contains("netlab set management")));
+        assert!(ws.undo.len() >= 2);
+    }
 }
