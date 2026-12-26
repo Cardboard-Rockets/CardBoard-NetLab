@@ -238,7 +238,36 @@ public IPv4 DNS and HTTP(S) request buttons. The host system's default route
 is used, including an active VPN. TLS is verified by macOS; access to private
 addresses, local networks, inbound connections and real ICMP is not supported.
 The temporary permission resets on network edits or project close. There is
-no automatic external traffic or full host-network bridge.
+no automatic external traffic unless you explicitly open the visual page action,
+and no full host-network bridge.
+
+**Open real page + assets** is an experimental visual GET browser, distinct
+from the older one-packet raw **Real HTTP(S) GET** diagnostic. Enter an explicit
+`http://` or `https://` URL and click the visual action after allowing WAN.
+It uses native, inert HTML and basic CSS rendering and can fetch linked
+stylesheets, supported PNG/JPEG/BMP images and CSS background-image URLs.
+Each public DNS lookup and resource GET travels through the PC's virtual
+network, router, ACL/NAT and WAN boundary; returned bytes traverse real
+segmented virtual TCP with acknowledgments. Real host TLS is validated.
+The page action permits up to 24 resource/redirect GETs, at most four
+redirects per requested resource, 64 KiB inclusive headers per response,
+1 MiB per page and a bounded 40-second loading window. Oversized, compressed,
+unsupported or inaccessible resources are rejected rather than displayed as
+complete. HTTPS-to-HTTP downgrades and non-public destinations are blocked.
+Navigating an anchor is a separate explicit request; ordinary virtual browser
+links never fall back to the real Internet.
+
+This is **not a full modern browser**: JavaScript, the DOM APIs, login, POST,
+cookies, WebSocket, streamed media, SVG and advanced CSS/browser layout are
+not implemented. Script-dependent sites may show incomplete or blank content.
+A separate throwaway headless Chromium process was evaluated on macOS, but its
+own multiprocess sandbox failed under OS network-denial isolation. We do not
+disable either sandbox, use the user's browser profile, or substitute a
+network-capable host WebView. A future complete browser requires a separately
+validated network-denied rendering process and a request interception bridge,
+not merely proxy flags or a rendering engine with direct sockets. The real
+host adapter is macOS-only in this branch; other platforms fail closed until
+their own adapters are integrated and verified.
 
 ## License
 
