@@ -117,9 +117,20 @@ impl LeaseBook {
         solicit_xid: [u8; 3],
         now: Tick,
     ) -> Result<Offer, LeaseError> {
+        self.offer_preferred(client, solicit_xid, now, None)
+    }
+
+    pub(crate) fn offer_preferred(
+        &mut self,
+        client: ClientBinding,
+        solicit_xid: [u8; 3],
+        now: Tick,
+        preferred: Option<Ipv6Addr>,
+    ) -> Result<Offer, LeaseError> {
         self.advance(now)?;
         if let Some(&offer) = self.offers.get(&client)
             && offer.solicit_xid == solicit_xid
+            && preferred.is_none_or(|address| address == offer.address.address)
         {
             return Ok(offer);
         }
@@ -128,19 +139,30 @@ impl LeaseBook {
             .get(&client)
             .map(|active| active.lease.address.address)
             .or_else(|| self.offers.get(&client).map(|offer| offer.address.address));
-        let address = current
-            .or_else(|| {
-                let used: BTreeSet<_> = self
-                    .active
-                    .values()
-                    .map(|active| active.lease.address.address)
-                    .chain(self.offers.values().map(|offer| offer.address.address))
-                    .collect();
-                self.pool
-                    .addresses()
-                    .find(|address| !used.contains(address) && !self.reserved.contains(address))
-            })
-            .ok_or(LeaseError::Exhausted)?;
+        let used: BTreeSet<_> = self
+            .active
+            .iter()
+            .filter(|(binding, _)| **binding != client)
+            .map(|(_, active)| active.lease.address.address)
+            .chain(
+                self.offers
+                    .iter()
+                    .filter(|(binding, _)| **binding != client)
+                    .map(|(_, offer)| offer.address.address),
+            )
+            .collect();
+        let available =
+            |address: &Ipv6Addr| !used.contains(address) && !self.reserved.contains(address);
+        let address = if let Some(wanted) = preferred {
+            if current.is_some_and(|address| address != wanted) {
+                return Err(LeaseError::Exhausted);
+            }
+            (self.pool.addresses().any(|address| address == wanted) && available(&wanted))
+                .then_some(wanted)
+        } else {
+            current.or_else(|| self.pool.addresses().find(available))
+        }
+        .ok_or(LeaseError::Exhausted)?;
         let expires_at = Tick(
             now.0
                 .checked_add(OFFER_TIMEOUT)

@@ -85,6 +85,17 @@ impl LeaseBook {
             .map(|(&client, active)| (client, active.lease))
     }
 
+    pub(crate) fn forget_conflicting(&mut self, client: ClientId, address: Ipv4Addr) {
+        if self
+            .active
+            .get(&client)
+            .is_some_and(|active| active.lease.address == address)
+        {
+            self.active.remove(&client);
+            self.pending.remove(&client);
+        }
+    }
+
     fn eligible(&self, client: ClientId, address: Ipv4Addr) -> bool {
         self.pool.reserved_address(client.0).map_or_else(
             || self.pool.can_offer(address),
@@ -101,9 +112,23 @@ impl LeaseBook {
         now: Tick,
         in_use: &BTreeSet<Ipv4Addr>,
     ) -> Result<Lease, LeaseError> {
+        self.offer_preferred(client, transaction, now, in_use, None)
+    }
+
+    /// Reopen preference is accepted only if the real server allocator can
+    /// still offer this exact address. Never overwrite another binding.
+    pub(crate) fn offer_preferred(
+        &mut self,
+        client: ClientId,
+        transaction: u32,
+        now: Tick,
+        in_use: &BTreeSet<Ipv4Addr>,
+        preferred: Option<Ipv4Addr>,
+    ) -> Result<Lease, LeaseError> {
         self.advance(now)?;
         if let Some(pending) = self.pending.get(&client)
             && pending.transaction == transaction
+            && preferred.is_none_or(|address| address == pending.offer.address)
             && !in_use.contains(&pending.offer.address)
             && self.eligible(client, pending.offer.address)
         {
@@ -112,7 +137,10 @@ impl LeaseBook {
         let expires = deadline(now, self.offer_ticks)?;
         let address = if let Some(active) = self.active.get(&client) {
             let address = active.lease.address;
-            if in_use.contains(&address) || !self.eligible(client, address) {
+            if preferred.is_some_and(|wanted| wanted != address)
+                || in_use.contains(&address)
+                || !self.eligible(client, address)
+            {
                 return Err(LeaseError::Exhausted);
             }
             address
@@ -129,7 +157,11 @@ impl LeaseBook {
                 .collect();
             let available =
                 |address: &Ipv4Addr| !in_use.contains(address) && !occupied.contains(address);
-            if let Some(reserved) = self.pool.reserved_address(client.0) {
+            if let Some(wanted) = preferred {
+                (self.eligible(client, wanted) && available(&wanted))
+                    .then_some(wanted)
+                    .ok_or(LeaseError::Exhausted)?
+            } else if let Some(reserved) = self.pool.reserved_address(client.0) {
                 // A known client gets its reservation or no offer. A conflict
                 // is not grounds to lease a different address to that client.
                 available(&reserved)

@@ -11,6 +11,7 @@ pub mod ftp;
 pub mod http;
 pub mod inspect;
 pub mod ipv6;
+pub mod lease_hints;
 pub mod mail;
 pub mod management;
 pub mod nat;
