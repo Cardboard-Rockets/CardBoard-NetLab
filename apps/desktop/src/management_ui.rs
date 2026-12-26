@@ -194,8 +194,17 @@ impl Editor {
                 let mut next=cfg.clone();
                 let password=match self.line_password_action {ChangePassword::Keep=>None,ChangePassword::Remove=>Some(None),ChangePassword::Set=>match Secret::from_password(&self.line_password){Some(v)=>Some(Some(v)),None=>{self.invalid();return;}}};
                 let login=self.line_login; let transport=self.line_transport;let access=self.line_acl.clone();
-                let edit_line=|l:&mut management::Line|{if let Some(mode)=login{l.login=mode;} if let Some(p)=&password{l.password=p.clone();}};
-                let ok=if self.line==TargetLine::Vty {next.edit_vty(kind,|p| {edit_line(&mut p.line); if let Some(t)=transport{p.transport=t;} if let Some(a)=&access{p.access_class=a.clone();}})}else{next.edit_line(kind,edit_line)};
+                let edit_line = |l: &mut management::Line| {
+                    if let Some(mode) = login { l.login = mode; }
+                    if let Some(p) = &password { l.password = p.clone(); }
+                };
+                let ok = if self.line == TargetLine::Vty {
+                    next.edit_vty(kind, |p| {
+                        edit_line(&mut p.line);
+                        if let Some(t) = transport { p.transport = t; }
+                        if let Some(a) = &access { p.access_class = a.clone(); }
+                    })
+                } else { next.edit_line(kind, edit_line) };
                 if ok {self.set_management(ws,node,next);if self.notice.is_some_and(|(ok,_,_)|ok){self.clear_line_draft();}}else{self.invalid();}
             }
         });
