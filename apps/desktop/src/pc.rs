@@ -164,6 +164,7 @@ fn console_link(workspace: &Workspace, pc: NodeId) -> Option<ConsoleLink> {
 
 struct ProbeSnapshot {
     revision: u64,
+    wireless_revision: u64,
     neighbor: Option<(Ipv4Addr, [u8; 6])>,
 }
 
@@ -1086,7 +1087,35 @@ impl ComputerDesktop {
                     show_ip_config(ui, workspace, id, &mut self.ipv4, &mut self.gateway, locale);
                     show_dns_config(ui, workspace, id, &mut self.dns, locale);
                 }
-                self.ipv6.show(ui, workspace, id, locale);
+                let radio_only = workspace
+                    .topology
+                    .node(id)
+                    .is_some_and(|n| n.model == Some(netlab_topology::EquipmentModel::Smartphone));
+                if !radio_only {
+                    self.ipv6.show(ui, workspace, id, locale);
+                }
+                if workspace.topology.node(id).is_some_and(|n| {
+                    n.model
+                        .is_some_and(netlab_topology::EquipmentModel::is_mobile_client)
+                }) {
+                    ui.label(
+                        if workspace
+                            .wireless
+                            .access_point(&workspace.topology, id)
+                            .is_some()
+                        {
+                            tr("Wi-Fi connected", "Wi-Fi подключён")
+                        } else {
+                            tr("Wi-Fi not connected", "Wi-Fi не подключён")
+                        },
+                    );
+                    if radio_only {
+                        ui.weak(tr(
+                            "IPv6 over Wi-Fi is not yet simulated.",
+                            "IPv6 через Wi-Fi пока не моделируется.",
+                        ));
+                    }
+                }
                 if let Some(state) = workspace
                     .topology
                     .link_state(Endpoint { node: id, port: 0 })
@@ -1109,7 +1138,11 @@ impl ComputerDesktop {
     ) {
         let tr = |en, ru| word(locale, en, ru);
         if self.tab == Tab::Home {
-            self.launcher(ui, locale);
+            self.launcher(
+                ui,
+                locale,
+                workspace.topology.node(id).and_then(|n| n.model),
+            );
             return;
         }
         let title = self.tab.caption(locale);
@@ -1211,14 +1244,20 @@ impl ComputerDesktop {
         self.show_prompt(ui, workspace, id, locale);
     }
 
-    fn launcher(&mut self, ui: &mut egui::Ui, locale: Locale) {
+    fn launcher(
+        &mut self,
+        ui: &mut egui::Ui,
+        locale: Locale,
+        model: Option<netlab_topology::EquipmentModel>,
+    ) {
         let tr = |en, ru| word(locale, en, ru);
         ui.heading(tr("Applications", "Приложения"));
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let apps = [
+                use netlab_topology::EquipmentModel;
+                let standard = [
                     Tab::Ip,
                     Tab::Prompt,
                     Tab::Console,
@@ -1235,6 +1274,27 @@ impl ComputerDesktop {
                     Tab::Snmp,
                     Tab::Aaa,
                 ];
+                let mobile = [
+                    Tab::Wireless,
+                    Tab::Ip,
+                    Tab::Prompt,
+                    Tab::Browser,
+                    Tab::Phone,
+                    Tab::Mail,
+                    Tab::Files,
+                    Tab::RemoteConsole,
+                    Tab::Ftp,
+                    Tab::Tftp,
+                    Tab::Ntp,
+                    Tab::Syslog,
+                    Tab::Snmp,
+                    Tab::Aaa,
+                ];
+                let apps = if model.is_some_and(EquipmentModel::is_mobile_client) {
+                    mobile.as_slice()
+                } else {
+                    standard.as_slice()
+                };
                 let spacing = 8.0;
                 let cols = ((ui.available_width() + spacing) / (114.0 + spacing))
                     .floor()
@@ -1394,7 +1454,7 @@ impl ComputerDesktop {
             Ok(value) => value,
             Err(message) => return one(message),
         };
-        let radio = project.is_port_free(Endpoint { node: id, port: 0 })
+        let radio = project.wireless_client_available(id)
             && workspace.wireless.access_point(project, id).is_some();
         let result = if radio {
             match workspace
@@ -1498,11 +1558,10 @@ impl ComputerDesktop {
                 "Виртуальный ПК выключен.",
             ));
         }
-        if self
-            .last_probe
-            .as_ref()
-            .is_some_and(|probe| probe.revision != workspace.revision)
-        {
+        if self.last_probe.as_ref().is_some_and(|probe| {
+            probe.revision != workspace.revision
+                || probe.wireless_revision != workspace.wireless.revision()
+        }) {
             self.last_probe = None;
         }
         let lower = input.to_ascii_lowercase();
@@ -1935,7 +1994,7 @@ impl ComputerDesktop {
                         }
                     }
                 };
-                let radio = project.is_port_free(Endpoint { node: id, port: 0 })
+                let radio = project.wireless_client_available(id)
                     && workspace.wireless.access_point(project, id).is_some();
                 let result = if radio {
                     match workspace
@@ -1995,6 +2054,7 @@ impl ComputerDesktop {
                     Ok(report) => {
                         self.last_probe = Some(ProbeSnapshot {
                             revision: workspace.revision,
+                            wireless_revision: workspace.wireless.revision(),
                             neighbor: report.neighbor,
                         });
                         self.last_ping_measurement = Some(report.rtt);
@@ -2208,7 +2268,7 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            pc.launcher(ui, locale);
+                            pc.launcher(ui, locale, None);
                         });
                     },
                 );

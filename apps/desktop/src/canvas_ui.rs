@@ -912,7 +912,37 @@ pub(super) fn device_glyph(
     };
     let body = |r: Rect, radius: u8| p.rect(r, radius, base, edge, StrokeKind::Inside);
     let line = |a: Pos2, b: Pos2| p.line_segment([a, b], edge);
-    if model == Some(EquipmentModel::WirelessAccessPoint) {
+    if model == Some(EquipmentModel::Laptop) {
+        body(box_at(-24.0, -18.0, 48.0, 29.0), 3);
+        p.rect_filled(box_at(-21.0, -15.0, 42.0, 22.0), 2, glass);
+        p.circle_filled(at(0.0, -16.8), 0.9 * scale, accent);
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                at(-25.0, 10.0),
+                at(25.0, 10.0),
+                at(31.0, 18.0),
+                at(-31.0, 18.0),
+            ],
+            base,
+            edge,
+        ));
+        p.rect_filled(box_at(-8.0, 12.0, 16.0, 2.5), 1, ink);
+        p.circle_filled(at(26.0, 15.0), 1.4 * scale, accent);
+    } else if model == Some(EquipmentModel::Smartphone) {
+        body(box_at(-13.0, -21.0, 26.0, 42.0), 6);
+        p.rect_filled(box_at(-10.0, -16.0, 20.0, 32.0), 3, glass);
+        p.rect_filled(box_at(-3.0, -19.0, 6.0, 1.5), 1, ink);
+        p.rect_filled(box_at(-5.0, 18.0, 10.0, 1.3), 1, ink);
+        p.line_segment(
+            [at(-6.0, -7.0), at(0.0, -10.0)],
+            Stroke::new((1.5 * scale).max(0.7), accent),
+        );
+        p.line_segment(
+            [at(0.0, -10.0), at(6.0, -7.0)],
+            Stroke::new((1.5 * scale).max(0.7), accent),
+        );
+        p.circle_filled(at(0.0, -3.0), 1.5 * scale, accent);
+    } else if model == Some(EquipmentModel::WirelessAccessPoint) {
         body(box_at(-25.0, 0.0, 50.0, 15.0), 5);
         for x in [-19.0, 19.0] {
             line(at(x, 0.0), at(x, -15.0));

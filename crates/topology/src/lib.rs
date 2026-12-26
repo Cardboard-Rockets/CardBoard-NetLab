@@ -328,6 +328,10 @@ pub enum EquipmentModel {
     GenericPoeSwitch,
     #[serde(rename = "netlab-access-point")]
     WirelessAccessPoint,
+    #[serde(rename = "netlab-laptop")]
+    Laptop,
+    #[serde(rename = "netlab-smartphone")]
+    Smartphone,
 }
 
 // Port 0 retains its persisted index and legacy aliases.
@@ -337,6 +341,7 @@ const ACCESS_POINT: [PortDescriptor; 1] = [port(
     Some("fa0"),
     &["Port0"],
 )];
+const LAPTOP: [PortDescriptor; 1] = [ge!(0)];
 const IP_PHONE: [PortDescriptor; 2] = [
     port(Medium::Copper, "Switch", Some("eth0"), &["Network"]),
     port(Medium::Copper, "PC", Some("eth1"), &[]),
@@ -510,6 +515,10 @@ impl EquipmentModel {
         self == Self::GenericL3Switch
     }
 
+    pub fn is_mobile_client(self) -> bool {
+        matches!(self, Self::Laptop | Self::Smartphone)
+    }
+
     pub fn profile(self) -> Profile {
         match self {
             Self::Switch2960
@@ -518,7 +527,7 @@ impl EquipmentModel {
             | Self::GenericPoeSwitch => Profile::Switch,
             Self::Router4331 | Self::Router2811 => Profile::Router,
             Self::WirelessAccessPoint => Profile::Bridge,
-            Self::IpPhone => Profile::Computer,
+            Self::IpPhone | Self::Laptop | Self::Smartphone => Profile::Computer,
             Self::InternetCloud => Profile::Server,
         }
     }
@@ -532,6 +541,8 @@ impl EquipmentModel {
             Self::Router2811 => "2811 (2T)",
             Self::WirelessAccessPoint => "Access Point",
             Self::IpPhone => "IP Phone",
+            Self::Laptop => "Laptop",
+            Self::Smartphone => "Smartphone",
             Self::InternetCloud => "Internet Cloud",
             Self::GenericPoeSwitch => "NetLab PoE",
         }
@@ -546,6 +557,8 @@ impl EquipmentModel {
             Self::Router2811 => &ROUTER_2811,
             Self::WirelessAccessPoint => &ACCESS_POINT,
             Self::IpPhone => &IP_PHONE,
+            Self::Laptop => &LAPTOP,
+            Self::Smartphone => &[],
             Self::InternetCloud => &SERVER,
             Self::GenericPoeSwitch => &GENERIC_POE_SWITCH,
         }

@@ -126,7 +126,7 @@ pub(super) fn route_table(
             .or_else(|| project.host_gateway(id, false));
         let mut label = tr("Ethernet", "Ethernet");
         let mut active = project.link_state(end) == Some(LinkState::Up);
-        if project.is_port_free(end)
+        if project.wireless_client_available(id)
             && ws.wireless.access_point(project, id).is_some()
             && let Ok(cell) = ws.wireless.routed_cell(&ws.leased_project(), id)
         {

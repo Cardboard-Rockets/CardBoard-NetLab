@@ -250,6 +250,12 @@ pub fn export_plan(project: &Project) -> Result<Value, String> {
                 node.name
             ));
         }
+        if node.model.is_some_and(EquipmentModel::is_mobile_client) {
+            return Err(format!(
+                "{}: autonomous Packet Tracer export does not yet support Wi-Fi laptops and smartphones",
+                node.name
+            ));
+        }
         if !names.insert(node.name.clone()) {
             return Err(format!("Duplicate display name: {}", node.name));
         }
@@ -435,6 +441,27 @@ mod tests {
         let error = export_plan(&project).unwrap_err();
         assert!(error.contains("wireless access points"));
         assert!(crate::native_pkt::preview(&project).is_err());
+    }
+
+    #[test]
+    fn unsupported_mobile_clients_are_never_silently_exported_as_pc() {
+        use netlab_topology::{Command, Position};
+        for model in [EquipmentModel::Laptop, EquipmentModel::Smartphone] {
+            let mut project = Project::default();
+            project
+                .apply(Command::AddModel {
+                    model,
+                    name: model.name().into(),
+                    position: Position { x: 0, y: 0 },
+                })
+                .unwrap();
+            assert!(
+                export_plan(&project)
+                    .unwrap_err()
+                    .contains("Wi-Fi laptops and smartphones")
+            );
+            assert!(crate::native_pkt::preview(&project).is_err());
+        }
     }
 
     #[test]

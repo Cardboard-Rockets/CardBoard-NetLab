@@ -62,6 +62,7 @@ const ROUTER_DHCP: &str = "router-dhcp";
 const SWITCH_VLAN: &str = "switch-vlan-config";
 const IPV4_ACL: &str = "ipv4-acl";
 const EQUIPMENT_MODELS: &str = "equipment-models";
+const MOBILE_WIRELESS_CLIENTS: &str = "mobile-wireless-clients";
 const CUSTOM_EQUIPMENT: &str = "custom-equipment";
 const INTERNET_CLOUD: &str = "internet-cloud";
 const ROUTER_2811: &str = "router-2811-2t";
@@ -197,6 +198,13 @@ fn required_features(project: &Project) -> Vec<String> {
         (
             project.nodes().any(|(_, node)| node.model.is_some()),
             EQUIPMENT_MODELS,
+        ),
+        (
+            project.nodes().any(|(_, node)| {
+                node.model
+                    .is_some_and(netlab_topology::EquipmentModel::is_mobile_client)
+            }),
+            MOBILE_WIRELESS_CLIENTS,
         ),
         (
             project
@@ -434,6 +442,7 @@ pub fn read_from<R: Read + Seek>(mut reader: R) -> Result<Opened, Error> {
                     | DHCP_SNOOPING
                     | COPPER_EFFECTS
                     | EQUIPMENT_MODELS
+                    | MOBILE_WIRELESS_CLIENTS
                     | IP_PHONE_MODEL
                     | PHONE_POE
                     | CUSTOM_EQUIPMENT
