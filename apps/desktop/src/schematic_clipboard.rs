@@ -116,6 +116,7 @@ impl Workspace {
         self.selected = None;
         for &id in selected {
             self.syslog.clear(id);
+            self.local_console.invalidate(id);
         }
         self.record_history(previous);
         true
