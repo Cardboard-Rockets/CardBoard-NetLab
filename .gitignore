@@ -14,3 +14,11 @@
 *.dmg.sha256
 *.deb.sha256
 *.exe.sha256
+
+# Private/local planning and assistant instructions
+/AGENTS.md
+/ARCHITECTURE.md
+/ROADMAP.md
+/SPECIFICATION.md
+/TESTING.md
+/docs/adr/
