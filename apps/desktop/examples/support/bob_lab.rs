@@ -208,7 +208,10 @@ pub fn build() -> (Project, [NodeId; 12]) {
     ] {
         assert!(dns.zone.put(
             netlab_topology::DnsName::parse(name).unwrap(),
-            netlab_topology::DnsRecord { address, ttl: 30 }
+            netlab_topology::DnsRecord {
+                address,
+                ttl: 86_400
+            }
         ));
     }
     project
@@ -226,6 +229,20 @@ pub fn build() -> (Project, [NodeId; 12]) {
         .unwrap();
     project
         .set_running_http_config(internet_server, Some(site))
+        .unwrap();
+    let mut local_site = http::Config {
+        enabled: true,
+        ..Default::default()
+    };
+    local_site
+        .files
+        .put(
+            http::Path::parse("/index.html").unwrap(),
+            "<h1>Local lab server</h1>".into(),
+        )
+        .unwrap();
+    project
+        .set_running_http_config(local_server, Some(local_site))
         .unwrap();
     project
         .set_running_wireless(
