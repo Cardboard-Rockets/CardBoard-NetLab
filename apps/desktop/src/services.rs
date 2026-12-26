@@ -1,4 +1,5 @@
 use crate::{ConfigDraft, Endpoint, Locale, NodeId, Profile, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{Action, DhcpAddress, DhcpReport, DhcpSession, Drop, UdpBinding, dns};
 use netlab_topology::{DhcpPool, DnsConfig, DnsName, DnsRecord, HostIpv4, ipv6::DhcpDns};
 use std::{
@@ -319,6 +320,59 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn lease_hints(&self) -> netlab_topology::lease_hints::LeaseHints {
+        let ipv4 = self
+            .dhcp
+            .as_ref()
+            .filter(|(rev, _)| *rev == self.revision)
+            .map_or_else(Vec::new, |(_, rt)| rt.lease_hints());
+        let ipv6 = self.dhcpv6_leases.lease_hints(self.ipv6_host.now());
+        netlab_topology::lease_hints::LeaseHints { ipv4, ipv6 }
+    }
+
+    /// Restore saved dynamic address preferences through actual packet
+    /// exchanges. Old CNL files did not contain preferences; for those only,
+    /// run a normal first acquisition on configured, connected DHCP clients.
+    pub(crate) fn restore_lease_hints(
+        &mut self,
+        hints: Option<&netlab_topology::lease_hints::LeaseHints>,
+    ) {
+        if self.topology.nodes().count() <= MAX_INTERACTIVE_NODES
+            && let Ok(mut runtime) = self.dhcp_runtime()
+        {
+            if let Some(hints) = hints {
+                for &hint in &hints.ipv4 {
+                    self.transaction = self.transaction.wrapping_add(1);
+                    let _ = runtime.reacquire_hint(hint, self.transaction);
+                }
+            } else {
+                let clients: Vec<_> = self
+                    .topology
+                    .nodes()
+                    .filter_map(|(node, _)| {
+                        let endpoint = Endpoint { node, port: 0 };
+                        (self.topology.dhcp_client(node, false)
+                            && self.topology.link_state(endpoint)
+                                == Some(netlab_topology::LinkState::Up))
+                        .then_some(endpoint)
+                    })
+                    .collect();
+                for client in clients {
+                    self.transaction = self.transaction.wrapping_add(1);
+                    let _ = runtime.acquire(client, self.transaction);
+                }
+            }
+            if !runtime.lease_hints().is_empty() {
+                self.dhcp = Some((self.revision, runtime));
+            }
+        }
+        if let Some(hints) = hints {
+            self.dhcpv6_leases
+                .restore_hints(&self.topology, &hints.ipv6, &mut self.ipv6_host);
+        }
+        self.reconcile_phone_leases();
+    }
+
     pub(crate) fn dhcp_address(&self, id: NodeId) -> Option<DhcpAddress> {
         let (revision, runtime) = self.dhcp.as_ref()?;
         (*revision == self.revision).then(|| runtime.address(Endpoint { node: id, port: 0 }))?
@@ -473,7 +527,7 @@ impl Workspace {
         let previous = self.topology.clone();
         if self
             .topology
-            .set_running_dns_config(id, Some(config.clone()))
+            .cli_set_running_dns_config(id, Some(config.clone()))
             .is_err()
         {
             return false;
@@ -493,7 +547,11 @@ impl Workspace {
 
     pub(crate) fn auto_ipv4(&mut self, id: NodeId, enabled: bool) -> bool {
         let previous = self.topology.clone();
-        if self.topology.set_running_dhcp_client(id, enabled).is_err() {
+        if self
+            .topology
+            .cli_set_running_dhcp_client(id, enabled)
+            .is_err()
+        {
             return false;
         }
         self.record_if_changed(previous);
@@ -519,6 +577,7 @@ impl Workspace {
             .map(|report| report.released)
             .map_err(|_| DhcpProblem::InvalidService);
         self.reconcile_phone_leases();
+        self.update_lease_dirty();
         result
     }
 
@@ -544,6 +603,7 @@ impl Workspace {
             .request_with_retry(client, self.transaction, renew)
             .map_err(|_| DhcpProblem::InvalidService);
         self.reconcile_phone_leases();
+        self.update_lease_dirty();
         let report = result?;
         if report.address.is_none() {
             let cause = report
@@ -634,8 +694,11 @@ impl Workspace {
             let Some(config) = project.dhcp_relay(ingress, false) else {
                 continue;
             };
+            let island = project.data_island(ingress.node);
             let mut servers = endpoints().filter(|&end| {
-                project.interface_ipv4(end, false).map(|ip| ip.address()) == Some(config.server())
+                island.contains(&end.node)
+                    && project.interface_ipv4(end, false).map(|ip| ip.address())
+                        == Some(config.server())
             });
             let Some(server) = servers.next() else {
                 invalid_relay = true;
@@ -731,7 +794,7 @@ impl Dhcpv6DnsDraft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_dhcpv6_dns(end, next.clone())
+            .cli_set_running_dhcpv6_dns(end, next.clone())
             .is_err()
         {
             return false;
@@ -1256,7 +1319,11 @@ impl ServerDesktop {
 
     fn remove_pool(workspace: &mut Workspace, end: Endpoint) {
         let previous = workspace.topology.clone();
-        if workspace.topology.set_running_dhcp_pool(end, None).is_ok() {
+        if workspace
+            .topology
+            .cli_set_running_dhcp_pool(end, None)
+            .is_ok()
+        {
             workspace.record_if_changed(previous);
         }
     }
@@ -1281,7 +1348,7 @@ impl ServerDesktop {
         let previous = workspace.topology.clone();
         workspace
             .topology
-            .set_running_dhcp_pool(end, Some(pool))
+            .cli_set_running_dhcp_pool(end, Some(pool))
             .map_err(|_| InvalidPool)?;
         workspace.record_if_changed(previous);
         Ok(())
@@ -1530,6 +1597,23 @@ mod tests {
     }
 
     #[test]
+    fn active_relay_lease_is_revoked_when_its_return_route_disappears() {
+        let (project, [a, b], [_, server]) = relay_lab::build(true);
+        let mut ws = Workspace::with_topology(project).unwrap();
+        ws.acquire_ipv4(a.node).unwrap();
+        ws.acquire_ipv4(b.node).unwrap();
+        assert_eq!(ws.lease_hints().ipv4.len(), 2);
+        let before = ws.topology.clone();
+        ws.topology
+            .set_running_static_routes(server.node, netlab_topology::routing::Table::default())
+            .unwrap();
+        ws.record_if_changed(before);
+        assert_eq!(ws.dhcp_address(a.node), None);
+        assert_eq!(ws.dhcp_address(b.node), None);
+        assert!(ws.lease_hints().ipv4.is_empty());
+    }
+
+    #[test]
     fn named_reservation_survives_reopen_and_relay_uses_the_client_mac() {
         use netlab_packet_core::dhcp::Message;
         use std::io::Cursor;
@@ -1627,6 +1711,200 @@ mod tests {
                 .bindings()
                 .any(|(_, lease)| lease.address == relay_lab::clients(20))
         );
+    }
+
+    #[test]
+    fn archived_dhcp_preferences_restore_exact_addresses_and_isolated_duplicate_lans() {
+        use crate::pc::ComputerDesktop;
+        let mut ws = Workspace::new();
+        let mut add = |kind| {
+            assert!(ws.add(kind));
+            ws.selected.unwrap()
+        };
+        let switches = [add(Kind::Switch), add(Kind::Switch)];
+        let servers = [add(Kind::Server), add(Kind::Server)];
+        let clients = [
+            [add(Kind::Pc), add(Kind::Pc)],
+            [add(Kind::Pc), add(Kind::Pc)],
+        ];
+        let end = |node, port| Endpoint { node, port };
+        let ip = |host| Ipv4Addr::new(192, 168, 50, host);
+        for lane in 0..2 {
+            for (port, node) in [servers[lane], clients[lane][0], clients[lane][1]]
+                .into_iter()
+                .enumerate()
+            {
+                assert!(ws.change(Change::Connect {
+                    a: end(node, 0),
+                    b: end(switches[lane], port as u16),
+                    cable: None
+                }));
+            }
+            ws.topology
+                .set_running_host_ipv4(servers[lane], Some(HostIpv4::new(ip(2), 24).unwrap()))
+                .unwrap();
+            ws.topology
+                .set_running_dhcp_pool(
+                    end(servers[lane], 0),
+                    Some(DhcpPool::new(ip(10), 24, 2, None, None, &[]).unwrap()),
+                )
+                .unwrap();
+            for node in clients[lane] {
+                assert!(ws.auto_ipv4(node, true));
+            }
+        }
+        for lane in 0..2 {
+            for (slot, node) in clients[lane].into_iter().enumerate() {
+                assert_eq!(
+                    ws.acquire_ipv4(node)
+                        .unwrap()
+                        .address
+                        .unwrap()
+                        .lease
+                        .address,
+                    ip(10 + slot as u8)
+                );
+            }
+        }
+        // Keep a gap in the first pool: replaying only allocation order would
+        // change the second host from .11 to .10 after reopen.
+        assert_eq!(ws.release_ipv4(clients[0][0]), Ok(true));
+        let hints = ws.lease_hints();
+        assert_eq!(hints.ipv4.len(), 3);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("two-islands.cnl");
+        netlab_project_format::save_with_lease_hints(&path, &ws.topology, &hints).unwrap();
+        let opened = netlab_project_format::open(&path).unwrap();
+        assert_eq!(opened.lease_hints.as_ref(), Some(&hints));
+        let mut reopened = Workspace::with_opened(opened).unwrap();
+        assert!(!reopened.dirty);
+        assert!(
+            reopened.dhcp_address(clients[0][0]).is_none(),
+            "released client must stay released"
+        );
+        assert_eq!(
+            reopened.dhcp_address(clients[0][1]).unwrap().lease.address,
+            ip(11)
+        );
+        assert_eq!(
+            reopened.dhcp_address(clients[1][0]).unwrap().lease.address,
+            ip(10)
+        );
+        assert_eq!(
+            reopened.dhcp_address(clients[1][1]).unwrap().lease.address,
+            ip(11)
+        );
+        for node in clients.into_iter().flatten() {
+            assert!(reopened.topology.dhcp_client(node, false));
+            assert!(reopened.topology.host_ipv4(node, false).is_none());
+        }
+        let mut pc = ComputerDesktop::default();
+        for lane in 0..2 {
+            assert!(
+                pc.command(
+                    &mut reopened,
+                    clients[lane][1],
+                    &format!("ping {}", ip(2)),
+                    Locale::En
+                )[0]
+                .starts_with("Reply from")
+            );
+        }
+
+        // Reopening preferences must not restore a client changed to static,
+        // a disconnected path, or a now incompatible pool.
+        let mut modified = reopened.topology.clone();
+        modified
+            .set_running_host_ipv4(clients[0][1], Some(HostIpv4::new(ip(99), 24).unwrap()))
+            .unwrap();
+        let cable = modified.link_at(end(clients[1][0], 0)).unwrap().0;
+        modified
+            .apply(netlab_topology::Command::Disconnect(cable))
+            .unwrap();
+        let archive = netlab_project_format::write_with_lease_hints(
+            std::io::Cursor::new(Vec::new()),
+            &modified,
+            &hints,
+        )
+        .unwrap();
+        let reopened_changed =
+            Workspace::with_opened(netlab_project_format::read_from(archive).unwrap()).unwrap();
+        assert_eq!(
+            reopened_changed
+                .topology
+                .host_ipv4(clients[0][1], false)
+                .unwrap()
+                .address(),
+            ip(99)
+        );
+        assert!(reopened_changed.dhcp_address(clients[0][1]).is_none());
+        assert!(reopened_changed.dhcp_address(clients[1][0]).is_none());
+        assert_eq!(
+            reopened_changed
+                .dhcp_address(clients[1][1])
+                .unwrap()
+                .lease
+                .address,
+            ip(11)
+        );
+
+        // Joining separate address namespaces with identical leases must
+        // invalidate the duplicate active client IPs, not silently keep both.
+        assert!(reopened.change(Change::Connect {
+            a: end(switches[0], 3),
+            b: end(switches[1], 3),
+            cable: None
+        }));
+        assert!(
+            reopened.dhcp_address(clients[0][1]).is_none()
+                || reopened.dhcp_address(clients[1][1]).is_none()
+        );
+    }
+
+    #[test]
+    fn saved_empty_snapshot_does_not_invent_leases_but_legacy_project_attempts_dhcp() {
+        let mut ws = Workspace::new();
+        ws.add(Kind::Server);
+        let server = ws.selected.unwrap();
+        ws.add(Kind::Pc);
+        let client = ws.selected.unwrap();
+        let end = |node| Endpoint { node, port: 0 };
+        let ip = |host| Ipv4Addr::new(10, 4, 0, host);
+        assert!(ws.change(Change::Connect {
+            a: end(server),
+            b: end(client),
+            cable: None
+        }));
+        ws.topology
+            .set_running_host_ipv4(server, Some(HostIpv4::new(ip(1), 24).unwrap()))
+            .unwrap();
+        ws.topology
+            .set_running_dhcp_pool(
+                end(server),
+                Some(DhcpPool::new(ip(10), 24, 1, None, None, &[]).unwrap()),
+            )
+            .unwrap();
+        assert!(ws.auto_ipv4(client, true));
+        ws.acquire_ipv4(client).unwrap();
+        ws.mark_saved();
+        assert!(!ws.dirty);
+        assert_eq!(ws.release_ipv4(client), Ok(true));
+        assert!(ws.dirty, "release changes persisted hints");
+        let archive = netlab_project_format::write_with_lease_hints(
+            std::io::Cursor::new(Vec::new()),
+            &ws.topology,
+            &ws.lease_hints(),
+        )
+        .unwrap();
+        let reopened =
+            Workspace::with_opened(netlab_project_format::read_from(archive).unwrap()).unwrap();
+        assert!(reopened.dhcp_address(client).is_none());
+        let old_archive =
+            netlab_project_format::write_to(std::io::Cursor::new(Vec::new()), &ws.topology)
+                .unwrap();
+        let legacy =
+            Workspace::with_opened(netlab_project_format::read_from(old_archive).unwrap()).unwrap();
+        assert_eq!(legacy.dhcp_address(client).unwrap().lease.address, ip(10));
     }
 
     #[test]

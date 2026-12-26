@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{dns, http};
 use netlab_topology::http::{Config, FileError, MAX_PAGE_BYTES, Path};
 
@@ -7,7 +8,7 @@ impl Workspace {
         let previous = self.topology.clone();
         if self
             .topology
-            .set_running_http_config(id, Some(config.clone()))
+            .cli_set_running_http_config(id, Some(config.clone()))
             .is_err()
         {
             return false;
@@ -37,7 +38,7 @@ impl Workspace {
     }
 }
 
-mod render;
+pub(crate) mod render;
 
 #[derive(Default)]
 pub(crate) struct SiteEditor {
@@ -435,6 +436,7 @@ impl Browser {
     pub(crate) fn cancel(&mut self) {
         self.worker = None;
         self.render.reset();
+        self.wan.cancel();
     }
 
     fn start(&mut self, workspace: &Workspace, node: NodeId) {

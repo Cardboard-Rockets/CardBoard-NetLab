@@ -1,5 +1,6 @@
 //! Saved EtherChannel settings for virtual switch copper interfaces.
 use super::{Error, ErrorKind, Mode, Op, Reply, Session, Token};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     Medium, NodeId, Project,
     aggregation::{Group, Id, Mode as BundleMode},
@@ -155,7 +156,7 @@ impl Session {
             _ => return Err(rejected),
         }
         project
-            .set_running_aggregation(device, next)
+            .cli_set_running_aggregation(device, next)
             .map_err(|_| rejected)?;
         Ok(Reply::default())
     }

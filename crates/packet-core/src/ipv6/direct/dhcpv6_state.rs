@@ -62,6 +62,9 @@ impl CheckedAddress {
     pub fn endpoint(self) -> Endpoint {
         self.endpoint
     }
+    pub fn server(self) -> Endpoint {
+        self.server
+    }
     pub fn verified_at(self) -> Tick {
         self.verified_at
     }
@@ -134,14 +137,18 @@ impl AddressSession {
             .ok_or(StatefulError::NoServerPool)?;
         let ip = manual_link_local(&project, server).ok_or(StatefulError::NoServerLinkLocal)?;
         let topology = project.as_ref();
-        let reserved = topology.nodes().flat_map(|(node, device)| {
-            device.ports().iter().filter_map(move |(port, _)| {
-                topology
-                    .interface_ipv6(Endpoint { node, port }, false)?
-                    .unicast()
-                    .map(|addr| addr.address())
-            })
-        });
+        let island = topology.data_island(server.node);
+        let reserved = topology
+            .nodes()
+            .filter(|(node, _)| island.contains(node))
+            .flat_map(|(node, device)| {
+                device.ports().iter().filter_map(move |(port, _)| {
+                    topology
+                        .interface_ipv6(Endpoint { node, port }, false)?
+                        .unicast()
+                        .map(|addr| addr.address())
+                })
+            });
         let book = LeaseBook::new(pool, reserved);
         Ok(Self {
             project,
@@ -172,6 +179,17 @@ impl AddressSession {
         solicit_xid: [u8; 3],
         request_xid: [u8; 3],
     ) -> Result<AddressReport, StatefulError> {
+        self.request_preferred(host, iaid, solicit_xid, request_xid, None)
+    }
+
+    fn request_preferred(
+        &mut self,
+        host: Endpoint,
+        iaid: u32,
+        solicit_xid: [u8; 3],
+        request_xid: [u8; 3],
+        preferred: Option<Ipv6Addr>,
+    ) -> Result<AddressReport, StatefulError> {
         if host == self.server.endpoint || !host_port(&self.project, host) {
             return Err(StatefulError::InvalidClient);
         }
@@ -181,7 +199,7 @@ impl AddressSession {
         let client = self.client_peer(host)?;
         let project = Arc::clone(&self.project);
         let mut wire = Wire::new(&project)?;
-        let outcome = self.exchange(&mut wire, client, iaid, solicit_xid, request_xid);
+        let outcome = self.exchange(&mut wire, client, iaid, solicit_xid, request_xid, preferred);
         let completed = self.absolute(wire.now())?;
         self.advance(completed)?;
         Ok(AddressReport {
@@ -200,7 +218,19 @@ impl AddressSession {
         solicit_xid: [u8; 3],
         request_xid: [u8; 3],
     ) -> Result<CheckedAddressReport, StatefulError> {
-        let exchange = self.request(host, iaid, solicit_xid, request_xid)?;
+        self.request_checked_preferred(host, iaid, solicit_xid, request_xid, None)
+    }
+
+    /// Reopen an address only after the actual current DHCPv6 exchange and DAD.
+    pub fn request_checked_preferred(
+        &mut self,
+        host: Endpoint,
+        iaid: u32,
+        solicit_xid: [u8; 3],
+        request_xid: [u8; 3],
+        preferred: Option<Ipv6Addr>,
+    ) -> Result<CheckedAddressReport, StatefulError> {
+        let exchange = self.request_preferred(host, iaid, solicit_xid, request_xid, preferred)?;
         let mut result = CheckedAddressReport {
             exchange,
             dad: None,
@@ -373,6 +403,7 @@ impl AddressSession {
         iaid: u32,
         solicit_xid: [u8; 3],
         request_xid: [u8; 3],
+        preferred: Option<Ipv6Addr>,
     ) -> Result<AddressAssignment, StatefulError> {
         use AddressAssignment::{Acknowledged, NoAvailableAddress, NotDelivered};
         use ExchangeKind::{DhcpAdvertise, DhcpReply, DhcpRequest, DhcpSolicit};
@@ -409,10 +440,12 @@ impl AddressSession {
         )? {
             return Ok(NotDelivered(DhcpSolicit));
         }
-        let offer = match self
-            .book
-            .offer(binding, solicit_xid, self.absolute(wire.now())?)
-        {
+        let offer = match self.book.offer_preferred(
+            binding,
+            solicit_xid,
+            self.absolute(wire.now())?,
+            preferred,
+        ) {
             Ok(offer) => offer,
             Err(LeaseError::Exhausted) => return Ok(NoAvailableAddress),
             Err(error) => return Err(error.into()),

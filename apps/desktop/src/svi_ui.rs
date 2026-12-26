@@ -1,5 +1,6 @@
 use super::{Locale, Text, Workspace, format_ipv4, parse_ipv4};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{
     EchoSession,
     svi::{InterfaceId, State},
@@ -92,7 +93,7 @@ impl Draft {
         let previous = ws.topology.clone();
         if ws
             .topology
-            .set_running_switch_interfaces(node, self.candidate.clone())
+            .cli_set_running_switch_interfaces(node, self.candidate.clone())
             .is_err()
         {
             return false;

@@ -1,5 +1,6 @@
 //! IOS-like local lab access policy and password prompts.
 use super::{Error, ErrorKind, Mode, Reply, Session, Token};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     NodeId, Profile, Project,
     management::{self, Config, LineKind, Login, Secret, Transport, User},
@@ -152,7 +153,7 @@ fn reject(column: usize) -> Error {
 }
 fn store(project: &mut Project, device: NodeId, next: Config, column: usize) -> Result<(), Error> {
     project
-        .set_running_management(device, next)
+        .cli_set_running_management(device, next)
         .map_err(|_| reject(column))
 }
 fn secret(args: &[Token<'_>], column: usize) -> Result<Secret, Error> {
@@ -414,6 +415,9 @@ pub(super) fn write_config(output: &mut String, config: &Config) {
 /// Password configuration commands never enter the interactive history or
 /// transcript in cleartext (including when pasted or mistyped).
 pub fn redact_command(line: &str) -> String {
+    if let Some(redacted) = super::settings::redact(line) {
+        return redacted;
+    }
     let words: Vec<_> = line.split_ascii_whitespace().collect();
     let lower: Vec<_> = words.iter().map(|word| word.to_ascii_lowercase()).collect();
     let index = if lower

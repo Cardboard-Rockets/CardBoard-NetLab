@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 netlab-packet-core = { path = "../packet-core" }
 netlab-topology = { path = "../topology" }
+serde = "1"
+serde_json = "1"
 
 [lints]
 workspace = true

@@ -1,5 +1,6 @@
 //! Management of configured policies on the offline virtual router.
 use super::{Error, ErrorKind, Mode, Op, Reply, SecurityView, Session, Token, interfaces};
+use crate::settings::SettingEditor as _;
 use netlab_packet_core::observations::{SessionKind, TcpPhase};
 use netlab_topology::{
     NodeId, Project,
@@ -190,7 +191,7 @@ impl Session {
             _ => return Err(Error::new(ErrorKind::UnknownCommand, column)),
         }
         project
-            .set_running_inspection(device, config)
+            .cli_set_running_inspection(device, config)
             .map_err(|_| invalid())?;
         Ok(reply)
     }

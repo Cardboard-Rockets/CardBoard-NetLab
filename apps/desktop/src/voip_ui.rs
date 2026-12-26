@@ -1,6 +1,7 @@
 mod call;
 
 use crate::{ConfigDraft, Locale, NodeId, Workspace, egui, pc, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Profile,
     voip::{
@@ -80,7 +81,7 @@ impl Draft {
         };
         let before = ws.topology.clone();
         ws.topology
-            .set_running_voip(node, desired)
+            .cli_set_running_voip(node, desired)
             .map_err(|_| ConfigError::Device)?;
         ws.record_if_changed(before);
         Ok(())
@@ -403,7 +404,7 @@ impl Editor {
             let before = ws.topology.clone();
             self.error = ws
                 .topology
-                .copy_running_to_startup(node)
+                .cli_copy_running_to_startup(node)
                 .err()
                 .map(|_| ConfigError::Device);
             ws.record_if_changed(before);
@@ -458,7 +459,11 @@ fn phone_power(ui: &mut egui::Ui, ws: &mut Workspace, phone: NodeId, locale: Loc
     });
     if source != old {
         let before = ws.topology.clone();
-        if ws.topology.set_phone_power_source(phone, source).is_ok() {
+        if ws
+            .topology
+            .cli_set_phone_power_source(phone, source)
+            .is_ok()
+        {
             ws.record_if_changed(before);
         }
     }

@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui, pc};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Endpoint, PortDescriptor,
     ipv6::{self, AdvertisedPrefix, ConfiguredRoute, Discovery, Interface, Network, RouteTable},
@@ -471,7 +472,7 @@ fn apply_advertisement(workspace: &mut Workspace, at: Endpoint, value: Option<Di
     let previous = workspace.topology.clone();
     if workspace
         .topology
-        .set_running_ipv6_discovery(at, value)
+        .cli_set_running_ipv6_discovery(at, value)
         .is_err()
     {
         return false;
@@ -517,7 +518,7 @@ fn apply_interface(workspace: &mut Workspace, at: Endpoint, config: Option<Inter
     let previous = workspace.topology.clone();
     if workspace
         .topology
-        .set_running_interface_ipv6(at, config)
+        .cli_set_running_interface_ipv6(at, config)
         .is_err()
     {
         return false;
@@ -530,7 +531,7 @@ fn save_table(workspace: &mut Workspace, node: NodeId, table: RouteTable) -> boo
     let previous = workspace.topology.clone();
     if workspace
         .topology
-        .set_running_ipv6_routes(node, table)
+        .cli_set_running_ipv6_routes(node, table)
         .is_err()
     {
         return false;

@@ -123,7 +123,7 @@ sh scripts/package-dev-macos.sh
 open 'target/local-ui/CardBoard NetLab.app'
 ```
 
-The development app uses Metal and works offline once dependencies are downloaded. Select a device from the catalog and click the workspace to place it; hold Shift during placement or enable Repeat to place another of the same type. Esc cancels the tool. Select existing devices to inspect, or double-click to open separate windows. Automatic cable chooses both compatible free data interfaces itself; explicit cable types always display both port pickers. Shift or Repeat keeps the cable tool selected after a completed connection. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
+The development app uses Metal and works offline once dependencies are downloaded. Select a device from the catalog and click the workspace to place it; hold Shift during placement or enable Repeat to place another of the same type. Esc cancels the tool. Select existing devices to inspect, or double-click to open movable, resizable device panels within the main application. Several panels may stay open at once; the toolbar’s Device panels menu brings any opened device to the front or closes one/all panels without changing the saved topology. Device panels share the root renderer rather than creating native child windows, so the desktop window manager cannot hide a new PC window behind the main app. The separate read-only topology presentation is unchanged. Automatic cable chooses both compatible free data interfaces itself; explicit cable types always display both port pickers. Shift or Repeat keeps the cable tool selected after a completed connection. Hover the cable to see both endpoint names; click it to inspect/disconnect. The manual connector list is available in the inspector. Use File → Save or Open for the experimental local `.cnl` format; it preserves topology, not runtime timers. If the app closes with a recovery copy, File → Recover last draft opens it without overwriting the original project. Do not rely on this draft format for long-term storage. Queue a sample timer and use Step or F6. Change the UI language from View → Language / Вид → Язык without restarting.
 
 ## Supplied classroom exercises
 
@@ -135,12 +135,43 @@ Open a router or switch in the editor. CLI is a single terminal window: use `?` 
 or previews a pasted config before updating the running device. Only the
 supported text fields are replaced; save to startup separately.
 
+All local device Config/Services controls and the virtual CLI share the
+typed setting-command interpreter. For ordinary router/switch settings, the
+existing IOS-style commands still work. For settings without an IOS-style
+syntax (including host addresses and server services), use the NetLab
+extension in the CLI tab on any device or PC Command Prompt:
+
+```
+netlab help
+netlab set host-ipv4 {"address":"192.168.10.10","prefix":24}
+netlab set host-gateway "192.168.10.1"
+netlab show host-ipv4
+netlab schema ftp
+netlab set ftp {"enabled":true,"allow_reader":true,"allow_writer":false,"files":[]}
+netlab save
+```
+
+On managed devices, enable or enter global configuration mode before changing
+settings. `netlab set interface-ipv4 0 {"address":"192.168.10.1","prefix":24}`
+is the same typed operation as entering a router interface and setting its
+address in IOS syntax. `netlab batch ["host-ipv4 {\"address\":\"192.168.10.10\",\"prefix\":24}","host-gateway \"192.168.10.1\""]`
+accepts an array of complete setting/value entries and rolls back the full
+batch if one value or device constraint is invalid. The GUI's equivalent
+command log appears in its local CLI, with private payloads redacted.
+`netlab show` reads current values and `netlab schema` provides safe examples
+where available; private configurations intentionally omit current content.
+The JSON extension uses NetLab's own typed schema, not Cisco IOS syntax, and
+has a 64 KiB input cap. Large file assets, module installation, physical power
+switches and topology edits continue to use their dedicated GUI/runtime controls.
+
 On a PC, IP Configuration changes the same IPv4 settings as the inspector.
 Command Prompt uses four actual virtual ICMP probes by default, reports received bytes, measured simulated RTT, IPv4 TTL and loss, and shows the learned neighbor with `arp -a`. Traceroute probes successive TTLs and reports only returned hops. Duplicate IP addresses on disconnected LANs/VLANs do not conflict globally. When an IPv4 mask is omitted, the classful /8, /16 or /24 is suggested; explicit prefixes and masks are preserved.
 
 To manage a router or switch from a PC, join their Console ports and open Desktop → Terminal. The separate Remote console app (or PC commands `ssh -l admin <IPv4>` and `telnet <IPv4>`) supports virtual management over actual simulated TCP, with `enable secret`, `username ... privilege ... secret`, `line console 0`, `line vty 0 4`, `login local`, `transport input ssh telnet`, and standard named/numeric `access-class ... in` restrictions. SSH requires the virtual domain/key setup. These are NetLab teaching sessions, not real encrypted SSH or real Telnet sockets. Credentials are lab-only; use no real passwords. The links and settings survive reopening; terminal sessions/history do not. File/project editor access is intentionally not restricted by virtual CLI passwords.
 
 A dedicated Wi-Fi access point is available in the catalog. Configure its virtual SSID and protection, connect its FastEthernet uplink to a LAN, then associate a PC in Desktop → Wireless using matching lab credentials. The AP acts as a Layer-2 bridge, so DHCP, DNS and packet routing follow the wired LAN, not a separate fake network. Radio authentication is an educational association model, not an RF or WPA encryption implementation.
+
+The Laptop and Smartphone catalog models have built-in virtual Wi-Fi and automatic IPv4 enabled on placement. In Desktop → Wi-Fi (also available in Config), choose a discovered virtual SSID and enter its lab password; authenticated clients use the AP's actual packet-engine bridge and obtain IPv4/DNS from the wired LAN's DHCP server. The laptop has an optional GigabitEthernet connector; plugging in Ethernet disconnects its Wi-Fi association. The smartphone has no Ethernet jack. Their schematic/credentials persist in CNL, not live associations or DHCP leases. Autonomous PKT export rejects both models until native compatibility has been verified; it never silently remaps them to a wired PC.
 
 To use the same interpreter without the editor, pass commands over stdin:
 
@@ -207,7 +238,36 @@ public IPv4 DNS and HTTP(S) request buttons. The host system's default route
 is used, including an active VPN. TLS is verified by macOS; access to private
 addresses, local networks, inbound connections and real ICMP is not supported.
 The temporary permission resets on network edits or project close. There is
-no automatic external traffic or full host-network bridge.
+no automatic external traffic unless you explicitly open the visual page action,
+and no full host-network bridge.
+
+**Open real page + assets** is an experimental visual GET browser, distinct
+from the older one-packet raw **Real HTTP(S) GET** diagnostic. Enter an explicit
+`http://` or `https://` URL and click the visual action after allowing WAN.
+It uses native, inert HTML and basic CSS rendering and can fetch linked
+stylesheets, supported PNG/JPEG/BMP images and CSS background-image URLs.
+Each public DNS lookup and resource GET travels through the PC's virtual
+network, router, ACL/NAT and WAN boundary; returned bytes traverse real
+segmented virtual TCP with acknowledgments. Real host TLS is validated.
+The page action permits up to 24 resource/redirect GETs, at most four
+redirects per requested resource, 64 KiB inclusive headers per response,
+1 MiB per page and a bounded 40-second loading window. Oversized, compressed,
+unsupported or inaccessible resources are rejected rather than displayed as
+complete. HTTPS-to-HTTP downgrades and non-public destinations are blocked.
+Navigating an anchor is a separate explicit request; ordinary virtual browser
+links never fall back to the real Internet.
+
+This is **not a full modern browser**: JavaScript, the DOM APIs, login, POST,
+cookies, WebSocket, streamed media, SVG and advanced CSS/browser layout are
+not implemented. Script-dependent sites may show incomplete or blank content.
+A separate throwaway headless Chromium process was evaluated on macOS, but its
+own multiprocess sandbox failed under OS network-denial isolation. We do not
+disable either sandbox, use the user's browser profile, or substitute a
+network-capable host WebView. A future complete browser requires a separately
+validated network-denied rendering process and a request interception bridge,
+not merely proxy flags or a rendering engine with direct sockets. The real
+host adapter is macOS-only in this branch; other platforms fail closed until
+their own adapters are integrated and verified.
 
 ## License
 
@@ -230,7 +290,7 @@ manifest (`sha256sum -c cardboard-netlab_*.sha256`, with both archives
 present). Install the package:
 
 ```sh
-sudo apt install ./cardboard-netlab_0.1.0-30_amd64.deb
+sudo apt install ./cardboard-netlab_0.1.0-31_amd64.deb
 netlab-desktop
 # Open a project from the desktop file manager, or:
 netlab-desktop --open /absolute/path/project.cnl

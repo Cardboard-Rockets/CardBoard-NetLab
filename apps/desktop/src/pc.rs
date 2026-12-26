@@ -2,6 +2,7 @@ use crate::{
     ConfigDraft, DeviceTerminal, Endpoint, LinkId, Locale, Medium, NodeId, Profile, Text,
     Workspace, egui, format_ipv4, link_state_label, parse_ipv4,
 };
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::Action;
 use netlab_topology::ipv6::{
     Address as AddressV6, Discovery, HostGateway as GatewayV6, Interface as InterfaceV6,
@@ -164,6 +165,7 @@ fn console_link(workspace: &Workspace, pc: NodeId) -> Option<ConsoleLink> {
 
 struct ProbeSnapshot {
     revision: u64,
+    wireless_revision: u64,
     neighbor: Option<(Ipv4Addr, [u8; 6])>,
 }
 
@@ -212,7 +214,7 @@ pub(super) fn show_dns_config(
             .and_then(|desired| {
                 workspace
                     .topology
-                    .set_running_host_dns(id, desired)
+                    .cli_set_running_host_dns(id, desired)
                     .map_err(|_| ())
             })
             .is_err();
@@ -295,7 +297,7 @@ pub(crate) fn show_ip_config(
             .and_then(|value| {
                 workspace
                     .topology
-                    .set_running_host_gateway(id, value)
+                    .cli_set_running_host_gateway(id, value)
                     .map_err(|_| ())
             })
             .is_err();
@@ -310,7 +312,7 @@ fn set_ip(workspace: &mut Workspace, id: NodeId, input: &str) -> Result<(), ()> 
     let previous = workspace.topology.clone();
     workspace
         .topology
-        .set_running_host_ipv4(id, value)
+        .cli_set_running_host_ipv4(id, value)
         .map_err(|_| ())?;
     workspace.record_if_changed(previous);
     Ok(())
@@ -558,13 +560,13 @@ fn set_ipv6_configuration(
     let gateway = parse_gateway_ipv6(gateway, port.port)?;
     let mut candidate = workspace.topology.clone();
     candidate
-        .set_running_interface_ipv6(port, InterfaceV6::new(unicast, link_local))
+        .cli_set_running_interface_ipv6(port, InterfaceV6::new(unicast, link_local))
         .map_err(|_| Ipv6ConfigError::Apply)?;
     candidate
-        .set_running_ipv6_gateway(port.node, gateway)
+        .cli_set_running_ipv6_gateway(port.node, gateway)
         .map_err(|_| Ipv6ConfigError::Apply)?;
     candidate
-        .set_running_ipv6_discovery(port, automatic.then_some(Discovery::Automatic {}))
+        .cli_set_running_ipv6_discovery(port, automatic.then_some(Discovery::Automatic {}))
         .map_err(|_| Ipv6ConfigError::Apply)?;
     let previous = std::mem::replace(&mut workspace.topology, candidate);
     workspace.record_if_changed(previous);
@@ -935,6 +937,20 @@ fn trace_ipv6(
 }
 
 impl ComputerDesktop {
+    /// Raising a managed panel must not leave the previous computer's text
+    /// input active. Restore only the terminal that is actually displayed.
+    pub(crate) fn refocus_terminal(&mut self) {
+        match self.tab {
+            Tab::Prompt => self.line_editor.refocus(),
+            Tab::Console => {
+                if let Some(session) = &mut self.console {
+                    session.terminal.editor.refocus();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn cancel_transfers(&mut self) {
         self.browser.cancel();
         self.continuous_ping = None;
@@ -1086,7 +1102,35 @@ impl ComputerDesktop {
                     show_ip_config(ui, workspace, id, &mut self.ipv4, &mut self.gateway, locale);
                     show_dns_config(ui, workspace, id, &mut self.dns, locale);
                 }
-                self.ipv6.show(ui, workspace, id, locale);
+                let radio_only = workspace
+                    .topology
+                    .node(id)
+                    .is_some_and(|n| n.model == Some(netlab_topology::EquipmentModel::Smartphone));
+                if !radio_only {
+                    self.ipv6.show(ui, workspace, id, locale);
+                }
+                if workspace.topology.node(id).is_some_and(|n| {
+                    n.model
+                        .is_some_and(netlab_topology::EquipmentModel::is_mobile_client)
+                }) {
+                    ui.label(
+                        if workspace
+                            .wireless
+                            .access_point(&workspace.topology, id)
+                            .is_some()
+                        {
+                            tr("Wi-Fi connected", "Wi-Fi подключён")
+                        } else {
+                            tr("Wi-Fi not connected", "Wi-Fi не подключён")
+                        },
+                    );
+                    if radio_only {
+                        ui.weak(tr(
+                            "IPv6 over Wi-Fi is not yet simulated.",
+                            "IPv6 через Wi-Fi пока не моделируется.",
+                        ));
+                    }
+                }
                 if let Some(state) = workspace
                     .topology
                     .link_state(Endpoint { node: id, port: 0 })
@@ -1109,7 +1153,11 @@ impl ComputerDesktop {
     ) {
         let tr = |en, ru| word(locale, en, ru);
         if self.tab == Tab::Home {
-            self.launcher(ui, locale);
+            self.launcher(
+                ui,
+                locale,
+                workspace.topology.node(id).and_then(|n| n.model),
+            );
             return;
         }
         let title = self.tab.caption(locale);
@@ -1211,14 +1259,20 @@ impl ComputerDesktop {
         self.show_prompt(ui, workspace, id, locale);
     }
 
-    fn launcher(&mut self, ui: &mut egui::Ui, locale: Locale) {
+    fn launcher(
+        &mut self,
+        ui: &mut egui::Ui,
+        locale: Locale,
+        model: Option<netlab_topology::EquipmentModel>,
+    ) {
         let tr = |en, ru| word(locale, en, ru);
         ui.heading(tr("Applications", "Приложения"));
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let apps = [
+                use netlab_topology::EquipmentModel;
+                let standard = [
                     Tab::Ip,
                     Tab::Prompt,
                     Tab::Console,
@@ -1235,6 +1289,27 @@ impl ComputerDesktop {
                     Tab::Snmp,
                     Tab::Aaa,
                 ];
+                let mobile = [
+                    Tab::Wireless,
+                    Tab::Ip,
+                    Tab::Prompt,
+                    Tab::Browser,
+                    Tab::Phone,
+                    Tab::Mail,
+                    Tab::Files,
+                    Tab::RemoteConsole,
+                    Tab::Ftp,
+                    Tab::Tftp,
+                    Tab::Ntp,
+                    Tab::Syslog,
+                    Tab::Snmp,
+                    Tab::Aaa,
+                ];
+                let apps = if model.is_some_and(EquipmentModel::is_mobile_client) {
+                    mobile.as_slice()
+                } else {
+                    standard.as_slice()
+                };
                 let spacing = 8.0;
                 let cols = ((ui.available_width() + spacing) / (114.0 + spacing))
                     .floor()
@@ -1285,18 +1360,19 @@ impl ComputerDesktop {
             prompt,
             &mut self.input,
             &self.history,
-            INPUT_LIMIT + 1,
+            netlab_device_cli::settings::MAX_COMMAND_BYTES + 1,
             false,
         );
         match action {
             Action::Submit(line) if self.continuous_ping.is_none() => {
-                if !line.trim().is_empty() {
+                let display = netlab_device_cli::redact_command(&line);
+                if !line.trim().is_empty() && line == display {
                     self.line_editor.remember(&line);
                 }
                 if line.trim().eq_ignore_ascii_case("cls") {
                     self.history.clear();
                 } else {
-                    self.append(format!("PC> {line}"));
+                    self.append(format!("PC> {display}"));
                     let args: Vec<_> = line.split_ascii_whitespace().collect();
                     if self.remote_console.command(&args) {
                         self.tab = Tab::RemoteConsole;
@@ -1334,7 +1410,10 @@ impl ComputerDesktop {
             Action::Interrupt => {
                 let interrupted_ping = self.continuous_ping.take().is_some();
                 let input = std::mem::take(&mut self.input);
-                self.append(format!("{prompt} {input}^C"));
+                self.append(format!(
+                    "{prompt} {}^C",
+                    netlab_device_cli::redact_command(&input)
+                ));
                 if interrupted_ping && self.continuous_stats.sent > 0 {
                     self.append(self.continuous_stats.line(locale));
                 }
@@ -1394,7 +1473,7 @@ impl ComputerDesktop {
             Ok(value) => value,
             Err(message) => return one(message),
         };
-        let radio = project.is_port_free(Endpoint { node: id, port: 0 })
+        let radio = project.wireless_client_available(id)
             && workspace.wireless.access_point(project, id).is_some();
         let result = if radio {
             match workspace
@@ -1481,6 +1560,31 @@ impl ComputerDesktop {
         self.last_ping_measurement = None;
         let tr = |en, ru| word(locale, en, ru);
         let one = |text: &'static str| vec![text.into()];
+        if netlab_device_cli::settings::is_command(input) {
+            if workspace
+                .topology
+                .node(id)
+                .is_none_or(|node| node.profile != Profile::Computer)
+            {
+                return one(tr("Invalid device.", "Недопустимое устройство."));
+            }
+            let before = workspace.topology.clone();
+            return match netlab_device_cli::settings::execute(
+                &mut workspace.topology,
+                id,
+                input,
+                true,
+            ) {
+                Ok(output) => {
+                    workspace.record_cli_change(before);
+                    output.lines().map(str::to_owned).collect()
+                }
+                Err(problem) => vec![format!(
+                    "{}: {problem:?}",
+                    tr("Configuration error", "Ошибка конфигурации")
+                )],
+            };
+        }
         if input.len() > INPUT_LIMIT || input.chars().any(|c| c.is_control() && c != '\t') {
             return one(tr(
                 "Invalid or too long command.",
@@ -1498,11 +1602,10 @@ impl ComputerDesktop {
                 "Виртуальный ПК выключен.",
             ));
         }
-        if self
-            .last_probe
-            .as_ref()
-            .is_some_and(|probe| probe.revision != workspace.revision)
-        {
+        if self.last_probe.as_ref().is_some_and(|probe| {
+            probe.revision != workspace.revision
+                || probe.wireless_revision != workspace.wireless.revision()
+        }) {
             self.last_probe = None;
         }
         let lower = input.to_ascii_lowercase();
@@ -1935,7 +2038,7 @@ impl ComputerDesktop {
                         }
                     }
                 };
-                let radio = project.is_port_free(Endpoint { node: id, port: 0 })
+                let radio = project.wireless_client_available(id)
                     && workspace.wireless.access_point(project, id).is_some();
                 let result = if radio {
                     match workspace
@@ -1995,6 +2098,7 @@ impl ComputerDesktop {
                     Ok(report) => {
                         self.last_probe = Some(ProbeSnapshot {
                             revision: workspace.revision,
+                            wireless_revision: workspace.wireless.revision(),
                             neighbor: report.neighbor,
                         });
                         self.last_ping_measurement = Some(report.rtt);
@@ -2208,7 +2312,7 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            pc.launcher(ui, locale);
+                            pc.launcher(ui, locale, None);
                         });
                     },
                 );

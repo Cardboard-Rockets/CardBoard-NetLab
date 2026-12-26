@@ -62,7 +62,7 @@ pub(super) fn edit(
         }
     }
     project
-        .set_running_switch_interfaces(device, config)
+        .cli_set_running_switch_interfaces(device, config)
         .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, column))
 }
 

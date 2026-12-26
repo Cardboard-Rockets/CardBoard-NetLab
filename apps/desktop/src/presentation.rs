@@ -61,8 +61,22 @@ impl Presentation {
 
     fn content(&mut self, ui: &mut egui::Ui, project: &Project, locale: Locale) -> bool {
         let tr = |en, ru| label(locale, en, ru);
-        let empty = project.nodes().next().is_none();
-        let bounds = minimap::Bounds::around(project.nodes().map(|(_, node)| node.position));
+        let empty = project.nodes().next().is_none() && project.notes().next().is_none();
+        let bounds = minimap::Bounds::around(
+            project
+                .nodes()
+                .map(|(_, node)| node.position)
+                .chain(project.notes().flat_map(|(_, n)| {
+                    [
+                        n.position,
+                        crate::Position {
+                            x: n.position.x.saturating_add(220),
+                            y: n.position.y.saturating_add(400),
+                        },
+                    ]
+                }))
+                .chain(project.links().filter_map(|(id, _)| project.cable_bend(id))),
+        );
         let available = ui.available_size() - vec2(8.0, 38.0);
         let fit = (available.x / bounds.size.x)
             .min(available.y / bounds.size.y)
@@ -121,12 +135,13 @@ impl Presentation {
                 for (id, link) in project.links() {
                     let [a, b] = link.ends;
                     if let (Some(a), Some(b)) = (project.node(a.node), project.node(b.node)) {
-                        let path = canvas_ui::CablePath::presentation(
-                            at(a.position) + tile * 0.5,
-                            at(b.position) + tile * 0.5,
-                            lanes[&id],
-                            scale,
-                        );
+                        let ap = at(a.position) + tile * 0.5;
+                        let bp = at(b.position) + tile * 0.5;
+                        let path = if let Some(bend) = project.cable_bend(id) {
+                            canvas_ui::CablePath::bent(ap, bp, Some(at(bend)), lanes[&id], scale)
+                        } else {
+                            canvas_ui::CablePath::presentation(ap, bp, lanes[&id], scale)
+                        };
                         for points in path.segments() {
                             if Rect::from_two_pos(points[0], points[1])
                                 .expand(1.0)
@@ -163,6 +178,23 @@ impl Presentation {
                             visuals.text_color(),
                         );
                     }
+                }
+                for (_, note) in project.notes() {
+                    let color = visuals.text_color();
+                    let (card, galley) =
+                        canvas_ui::note_card(&painter, at(note.position), scale, &note.text, color);
+                    painter.rect(
+                        card,
+                        4.0,
+                        visuals.panel_fill,
+                        Stroke::new(1.0_f32, canvas_ui::CONNECTING_COLOR),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        card.min + Vec2::splat((9.0 * scale).max(4.0)),
+                        galley,
+                        color,
+                    );
                 }
             });
         close

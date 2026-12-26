@@ -1,4 +1,5 @@
 use crate::{Endpoint, Locale, NodeId, Tick, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_packet_core::{Action, Protocol, rip};
 use netlab_topology::{
     rip::{Config, Version},
@@ -136,7 +137,7 @@ impl Draft {
                             let previous = workspace.topology.clone();
                             if workspace
                                 .topology
-                                .set_running_rip_config(node, None)
+                                .cli_set_running_rip_config(node, None)
                                 .is_ok()
                             {
                                 workspace.record_if_changed(previous);
@@ -262,7 +263,7 @@ impl Draft {
                                 let previous = workspace.topology.clone();
                                 if workspace
                                     .topology
-                                    .set_running_rip_config(node, Some(config))
+                                    .cli_set_running_rip_config(node, Some(config))
                                     .is_err()
                                 {
                                     return true;

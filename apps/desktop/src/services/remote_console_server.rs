@@ -1,5 +1,6 @@
 use super::label;
 use crate::{Locale, NodeId, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Profile,
     remote_console::{Config, MAX_IDLE_SECONDS, MIN_IDLE_SECONDS, Profile as Lesson},
@@ -71,7 +72,7 @@ impl Draft {
             let before = workspace.topology.clone();
             if workspace
                 .topology
-                .set_running_remote_console(self.node, desired)
+                .cli_set_running_remote_console(self.node, desired)
                 .is_err()
             {
                 return Outcome::Invalid;

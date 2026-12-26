@@ -5,6 +5,39 @@ use crate::{Locale, egui, services::label};
 use netlab_packet_core::http::{Resource, Url, Visit};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
+enum PageUrl {
+    Virtual(Url),
+    Real(crate::wan::WebUrl),
+}
+impl PageUrl {
+    fn as_string(&self) -> String {
+        match self {
+            Self::Virtual(url) => url.as_string(),
+            Self::Real(url) => url.as_string(),
+        }
+    }
+    fn resolve_relative(&self, reference: &str) -> Option<Self> {
+        match self {
+            Self::Virtual(url) => url.resolve_relative(reference).map(Self::Virtual),
+            Self::Real(url) => url.resolve(reference).map(Self::Real),
+        }
+    }
+    fn navigate(&self, reference: &str) -> Option<Self> {
+        match self {
+            Self::Virtual(_) if reference.starts_with("http://") => {
+                Url::parse(reference).map(Self::Virtual)
+            }
+            _ => self.resolve_relative(reference),
+        }
+    }
+}
+struct Fetched {
+    resource: Resource,
+    transactions: usize,
+    final_url: PageUrl,
+}
+
 const MAX_NODES: usize = 4096;
 const MAX_DEPTH: usize = 48;
 const MAX_ASSETS: usize = 64;
@@ -301,7 +334,7 @@ fn css_url(value: &str) -> Option<&str> {
     (!inside.is_empty()).then_some(inside)
 }
 
-fn css_references(text: &str, base: &Url, out: &mut Vec<Reference>) {
+fn css_references(text: &str, base: &PageUrl, out: &mut Vec<Reference>) {
     let mut rest = text;
     while let Some((_, after)) = rest.split_once("url(") {
         let Some((inside, tail)) = after.split_once(')') else {
@@ -321,7 +354,7 @@ fn css_references(text: &str, base: &Url, out: &mut Vec<Reference>) {
     }
 }
 
-fn inline_css_refs(node: &Element, base: &Url, refs: &mut Vec<Reference>) {
+fn inline_css_refs(node: &Element, base: &PageUrl, refs: &mut Vec<Reference>) {
     if node.tag == "style" {
         css_references(&node.text, base, refs);
     }
@@ -333,7 +366,7 @@ fn inline_css_refs(node: &Element, base: &Url, refs: &mut Vec<Reference>) {
     }
 }
 
-fn canonical_css_props(props: &mut [(String, String)], base: &Url) {
+fn canonical_css_props(props: &mut [(String, String)], base: &PageUrl) {
     for (name, value) in props {
         if matches!(name.as_str(), "background" | "background-image")
             && let Some(href) = css_url(value)
@@ -344,7 +377,7 @@ fn canonical_css_props(props: &mut [(String, String)], base: &Url) {
     }
 }
 
-fn stylesheet(text: &str, rules: &mut Vec<Rule>, base: Option<&Url>) {
+fn stylesheet(text: &str, rules: &mut Vec<Rule>, base: Option<&PageUrl>) {
     let mut cleaned = String::new();
     let mut remaining = text;
     while let Some((before, after)) = remaining.split_once("/*") {
@@ -747,12 +780,13 @@ struct Pixels {
     rgba: Vec<u8>,
 }
 struct Loaded {
+    base: PageUrl,
     resource: Resource,
     pixels: Option<Pixels>,
     transactions: usize,
 }
-pub(super) struct Document {
-    url: Url,
+pub(crate) struct Document {
+    url: PageUrl,
     root: Element,
     rules: Vec<Rule>,
     assets: BTreeMap<String, Loaded>,
@@ -790,7 +824,50 @@ impl Document {
         if !page.html {
             return None;
         }
-        let root = parse_html(&page.body);
+        Self::build(PageUrl::Virtual(url), &page.body, |address| {
+            let PageUrl::Virtual(url) = address else {
+                return None;
+            };
+            let visit = fetch(url);
+            if !visit.result.as_ref().is_ok_and(|page| page.status == 200) {
+                return None;
+            }
+            Some(Fetched {
+                resource: visit.resource?,
+                transactions: visit.transactions,
+                final_url: address.clone(),
+            })
+        })
+    }
+
+    pub(crate) fn from_real(
+        url: crate::wan::WebUrl,
+        resource: &Resource,
+        mut fetch: impl FnMut(&crate::wan::WebUrl) -> Option<(Resource, usize, crate::wan::WebUrl)>,
+    ) -> Option<Self> {
+        if resource.mime != "text/html" {
+            return None;
+        }
+        let html = String::from_utf8_lossy(&resource.bytes);
+        Self::build(PageUrl::Real(url), &html, |address| {
+            let PageUrl::Real(url) = address else {
+                return None;
+            };
+            let (resource, transactions, final_url) = fetch(url)?;
+            Some(Fetched {
+                resource,
+                transactions,
+                final_url: PageUrl::Real(final_url),
+            })
+        })
+    }
+
+    fn build(
+        url: PageUrl,
+        html: &str,
+        mut fetch: impl FnMut(&PageUrl) -> Option<Fetched>,
+    ) -> Option<Self> {
+        let root = parse_html(html);
         let mut refs = Vec::new();
         references(&root, &mut refs);
         inline_css_refs(&root, &url, &mut refs);
@@ -819,13 +896,18 @@ impl Document {
                 errors.push("Resource budget reached".into());
                 break;
             }
-            let visit = fetch(&resolved);
-            let transactions = visit.transactions;
-            if !visit.result.as_ref().is_ok_and(|page| page.status == 200) {
-                errors.push(format!("{} · unavailable", resolved.path().as_str()));
+            // External page previews deliberately do not load remote media
+            // or scripts. CSS and images use the bounded WAN fetch callback.
+            if matches!(url, PageUrl::Real(_)) && reference.kind == AssetKind::Audio {
                 continue;
             }
-            let Some(resource) = visit.resource else {
+            let Some(Fetched {
+                resource,
+                transactions,
+                final_url,
+            }) = fetch(&resolved)
+            else {
+                errors.push(format!("{} · unavailable", resolved.as_string()));
                 continue;
             };
             if bytes + resource.bytes.len() > MAX_PAGE_ASSETS {
@@ -838,7 +920,7 @@ impl Document {
                 && let Ok(css) = std::str::from_utf8(&resource.bytes)
             {
                 let mut nested = Vec::new();
-                css_references(css, &resolved, &mut nested);
+                css_references(css, &final_url, &mut nested);
                 refs.extend(nested);
             }
             let pixels = if reference.kind == AssetKind::Image && decoded_bytes < MAX_DECODE_BYTES {
@@ -850,6 +932,7 @@ impl Document {
             assets.insert(
                 key,
                 Loaded {
+                    base: final_url,
                     resource,
                     pixels,
                     transactions,
@@ -859,7 +942,7 @@ impl Document {
         // Cascade linked CSS and inline style blocks in document order.
         fn rules_in_order(
             node: &Element,
-            url: &Url,
+            url: &PageUrl,
             assets: &BTreeMap<String, Loaded>,
             rules: &mut Vec<Rule>,
         ) {
@@ -877,7 +960,7 @@ impl Document {
                 && loaded.resource.mime == "text/css"
                 && let Ok(css) = std::str::from_utf8(&loaded.resource.bytes)
             {
-                stylesheet(css, rules, Some(&resolved));
+                stylesheet(css, rules, Some(&loaded.base));
             }
             for child in &node.children {
                 rules_in_order(child, url, assets, rules);
@@ -901,7 +984,7 @@ impl Document {
             .map(|(key, loaded)| (key.as_str(), loaded))
     }
 
-    pub(super) fn show(
+    pub(crate) fn show(
         &self,
         ui: &mut egui::Ui,
         state: &mut RenderState,
@@ -943,12 +1026,12 @@ impl Document {
 }
 
 #[derive(Default)]
-pub(super) struct RenderState {
+pub(crate) struct RenderState {
     textures: BTreeMap<String, egui::TextureHandle>,
     audio: AudioPlayer,
 }
 impl RenderState {
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.textures.clear();
         self.audio.stop();
     }
@@ -1019,11 +1102,7 @@ impl Renderer<'_> {
                 let text = Self::flattened(node);
                 if ui.link(self.text(text.trim(), &style)).clicked()
                     && let Some(href) = node.attrs.get("href")
-                    && let Some(url) = if href.starts_with("http://") {
-                        Url::parse(href)
-                    } else {
-                        self.document.url.resolve_relative(href)
-                    }
+                    && let Some(url) = self.document.url.navigate(href)
                 {
                     *self.navigate = Some(url.as_string());
                 }
@@ -1351,6 +1430,46 @@ impl Drop for AudioPlayer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn real_document_uses_only_validated_css_and_image_callbacks_no_script_or_local_resource() {
+        let base = crate::wan::WebUrl::parse("https://example.org/page/").unwrap();
+        let resource=Resource { mime:"text/html".into(), bytes:br#"<html><head><link rel="stylesheet" href="/styles/site.css"><script src="https://example.org/app.js"></script></head><body><h1>Public page</h1><img src="//cdn.example.org/logo.png"><img src="http://127.0.0.1/private"><audio src="/private.wav"></audio></body></html>"#.to_vec() };
+        let mut requested = Vec::new();
+        let document = Document::from_real(base, &resource, |address| {
+            let path = address.as_string();
+            requested.push(path.clone());
+            let resource = if path.ends_with("site.css") {
+                Resource {
+                    mime: "text/css".into(),
+                    bytes: b"h1 { color: red; background-image: url(icon.png) }".to_vec(),
+                }
+            } else {
+                Resource {
+                    mime: "image/png".into(),
+                    bytes: vec![0, 1, 2],
+                }
+            };
+            Some((resource, 1, address.clone()))
+        })
+        .unwrap();
+        assert_eq!(
+            requested,
+            [
+                "https://example.org/styles/site.css",
+                "https://cdn.example.org/logo.png",
+                "https://example.org/styles/icon.png"
+            ]
+        );
+        assert_eq!(document.assets.len(), 3);
+        assert!(document.rules.iter().any(|rule| rule.selector == "h1"));
+        assert!(
+            document
+                .errors
+                .iter()
+                .any(|error| error.contains("127.0.0.1"))
+        );
+    }
+
     use super::*;
     #[test]
     fn actual_virtual_document_decodes_css_png_and_wav_without_autoplay_or_external_access() {

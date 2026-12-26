@@ -1,5 +1,6 @@
 //! A GUI for CME's existing typed configuration and live virtual directory.
 use crate::{Endpoint, Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Profile,
     voip::{Cme, Config, ControllerAddress, DialPeer, Extension, Lesson, MAX_CME_ENTRIES},
@@ -191,7 +192,7 @@ impl Draft {
         let value = self.desired()?;
         let before = ws.topology.clone();
         ws.topology
-            .set_running_voip(node, value)
+            .cli_set_running_voip(node, value)
             .map_err(|_| Problem::Device)?;
         ws.record_if_changed(before);
         Ok(())
@@ -312,7 +313,7 @@ impl Editor {
                 let before = ws.topology.clone();
                 self.problem = ws
                     .topology
-                    .copy_running_to_startup(node)
+                    .cli_copy_running_to_startup(node)
                     .err()
                     .map(|_| Problem::Device);
                 if self.problem.is_none() {

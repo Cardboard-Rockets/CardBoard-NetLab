@@ -5,6 +5,363 @@ use crate::{
 use egui::{Color32, FontId, Painter, Pos2, Rect, RichText, Stroke, StrokeKind, vec2};
 use netlab_topology::{CopperWiring, EquipmentModel, Profile, Project};
 
+#[derive(Default)]
+pub(super) struct DiagramEdit {
+    pub selected: std::collections::BTreeSet<NodeId>,
+    pub marquee: Option<Marquee>,
+    pub note_mode: bool,
+    pub note_editor: Option<NoteEditor>,
+    pub note_drag: Option<NoteDrag>,
+    pub bend_drag: Option<BendDrag>,
+    known_links: Option<std::collections::BTreeSet<LinkId>>,
+    births: std::collections::BTreeMap<LinkId, f64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Marquee {
+    pub start: Pos2,
+    pub end: Pos2,
+    pub additive: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BendDrag {
+    pub id: LinkId,
+    pub pointer: Pos2,
+    pub preview: crate::Position,
+}
+
+#[derive(Clone)]
+pub(super) struct NoteDrag {
+    pub id: netlab_topology::NoteId,
+    pub origin: crate::Position,
+    pub pointer: Pos2,
+    pub preview: crate::Position,
+}
+
+pub(super) struct NoteEditor {
+    pub id: Option<netlab_topology::NoteId>,
+    pub position: crate::Position,
+    pub text: String,
+    pub failed: bool,
+}
+
+impl DiagramEdit {
+    pub(super) fn observe_links(&mut self, project: &Project, now: f64) {
+        let current: std::collections::BTreeSet<_> = project.links().map(|(id, _)| id).collect();
+        if let Some(previous) = &self.known_links {
+            for id in current.difference(previous) {
+                self.births.insert(*id, now);
+            }
+        }
+        self.births
+            .retain(|id, start| current.contains(id) && now - *start < 1.15);
+        self.known_links = Some(current);
+    }
+
+    pub(super) fn connecting(&self, id: LinkId, now: f64) -> Option<f32> {
+        self.births
+            .get(&id)
+            .map(|start| ((now - start) / 1.15).clamp(0.0, 1.0) as f32)
+    }
+
+    pub(super) fn show_note_editor(
+        &mut self,
+        ctx: &egui::Context,
+        ws: &mut Workspace,
+        locale: Locale,
+    ) {
+        let Some(editor) = &mut self.note_editor else {
+            return;
+        };
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new(label(locale, "Diagram note", "Заметка на схеме"))
+            .id(egui::Id::new("canvas-note-editor"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut editor.text)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .char_limit(netlab_topology::MAX_NOTE_CHARS)
+                        .hint_text(label(
+                            locale,
+                            "Plain text, e.g. LAN 192.168.1.0/24",
+                            "Текст, например LAN 192.168.1.0/24",
+                        )),
+                );
+                ui.weak(format!(
+                    "{}/{}",
+                    editor.text.chars().count(),
+                    netlab_topology::MAX_NOTE_CHARS
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button(label(locale, "Save", "Сохранить")).clicked() {
+                        action = Some(match editor.id {
+                            Some(note) => Change::EditNote {
+                                note,
+                                position: editor.position,
+                                text: editor.text.clone(),
+                            },
+                            None => Change::AddNote {
+                                position: editor.position,
+                                text: editor.text.clone(),
+                            },
+                        });
+                    }
+                    if let Some(id) = editor.id
+                        && ui.button(label(locale, "Delete", "Удалить")).clicked()
+                    {
+                        action = Some(Change::RemoveNote(id));
+                    }
+                });
+                if editor.failed {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        label(
+                            locale,
+                            "Enter nonempty plain text (up to 12 lines).",
+                            "Введите непустой текст (до 12 строк).",
+                        ),
+                    );
+                }
+            });
+        if let Some(command) = action {
+            if ws.change(command) {
+                open = false;
+            } else {
+                editor.failed = true;
+            }
+        }
+        if !open {
+            self.note_editor = None;
+        }
+    }
+}
+
+pub(super) fn translated(origin: crate::Position, delta: egui::Vec2) -> crate::Position {
+    crate::Position {
+        x: origin.x.saturating_add(delta.x.round() as i32),
+        y: origin.y.saturating_add(delta.y.round() as i32),
+    }
+}
+
+pub(super) fn note_card(
+    painter: &Painter,
+    screen: Pos2,
+    scale: f32,
+    text: &str,
+    color: Color32,
+) -> (Rect, std::sync::Arc<egui::Galley>) {
+    let width = (220.0 * scale).max(64.0);
+    let padding = (9.0 * scale).max(4.0);
+    let galley = painter.layout(
+        text.to_owned(),
+        FontId::proportional((13.0 * scale).max(7.0)),
+        color,
+        width - padding * 2.0,
+    );
+    let rect = Rect::from_min_size(screen, vec2(width, galley.size().y + padding * 2.0));
+    (rect, galley)
+}
+
+pub(super) fn endpoint_health(
+    project: &Project,
+    link: &netlab_topology::Link,
+    end: Endpoint,
+) -> bool {
+    use netlab_topology::LinkState;
+    let Some(node) = project.node(end.node) else {
+        return false;
+    };
+    let physical = matches!(
+        project.connected_state(link, end),
+        Some(LinkState::Up | LinkState::PeerAdminDown | LinkState::PeerPowerOff)
+    );
+    if !physical {
+        return false;
+    }
+    if node.profile != Profile::Router
+        || link.medium == Medium::Console
+        || !project.permits_interface_ipv4(end)
+    {
+        return true;
+    }
+    project.interface_ipv4(end, false).is_some()
+        || project.interface_ipv6(end, false).is_some()
+        || project
+            .subinterfaces(end.node, false)
+            .is_some_and(|config| {
+                config
+                    .interfaces()
+                    .iter()
+                    .any(|sub| sub.id.parent == end.port)
+            })
+}
+
+pub(super) const ACTIVE_COLOR: Color32 = Color32::from_rgb(90, 209, 133);
+pub(super) const INACTIVE_COLOR: Color32 = Color32::from_rgb(226, 100, 87);
+pub(super) const CONNECTING_COLOR: Color32 = Color32::from_rgb(239, 162, 63);
+
+pub(super) fn mix_color(a: Color32, b: Color32, ratio: f32) -> Color32 {
+    let mix = |x: u8, y: u8| {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * ratio.clamp(0.0, 1.0)).round() as u8
+    };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+pub(super) fn draw_status_path(
+    painter: &Painter,
+    path: CablePath,
+    width: f32,
+    colors: [Color32; 2],
+) {
+    if colors[0] == colors[1] {
+        for segment in path.segments() {
+            painter.line_segment(segment, Stroke::new(width, colors[0]));
+        }
+        return;
+    }
+    let span = path.length();
+    if span <= 0.01 {
+        return;
+    }
+    let mut distance = 0.0;
+    for [a, b] in path.segments() {
+        let length = a.distance(b);
+        let steps = ((length / span) * 24.0).ceil().max(1.0) as usize;
+        for i in 0..steps {
+            let from = i as f32 / steps as f32;
+            let to = (i + 1) as f32 / steps as f32;
+            let color = mix_color(
+                colors[0],
+                colors[1],
+                (distance + length * (from + to) * 0.5) / span,
+            );
+            painter.line_segment(
+                [a + (b - a) * from, a + (b - a) * to],
+                Stroke::new(width, color),
+            );
+        }
+        distance += length;
+    }
+}
+
+pub(super) fn device_hover(ui: &mut egui::Ui, ws: &Workspace, id: NodeId, locale: Locale) {
+    let Some(node) = ws.topology.node(id) else {
+        return;
+    };
+    ui.strong(&node.name);
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .max_height(380.0)
+        .show(ui, |ui| {
+            egui::Grid::new(("canvas-interface-hover", id.get()))
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong(label(locale, "Interface", "Интерфейс"));
+                    ui.strong(label(locale, "Status", "Состояние"));
+                    ui.strong(label(locale, "Address", "Адрес"));
+                    ui.end_row();
+                    for (port, descriptor) in node.ports().iter() {
+                        let end = Endpoint { node: id, port };
+                        ui.monospace(descriptor.name);
+                        let state = ws.topology.link_state(end);
+                        let up = state == Some(netlab_topology::LinkState::Up);
+                        let configured = ws
+                            .topology
+                            .link_at(end)
+                            .is_none_or(|(_, link)| endpoint_health(&ws.topology, link, end));
+                        let status = if up && !configured {
+                            label(locale, "No IP", "Нет IP")
+                        } else {
+                            state.map_or("—", |s| locale.get(crate::link_state_label(s)))
+                        };
+                        ui.colored_label(
+                            if up && configured {
+                                ACTIVE_COLOR
+                            } else {
+                                INACTIVE_COLOR
+                            },
+                            status,
+                        );
+                        let mut ips = Vec::new();
+                        if let Some(ip) = ws.topology.interface_ipv4(end, false) {
+                            ips.push(format!("{}/{}", ip.address(), ip.prefix()));
+                        } else if port == 0 && node.profile != Profile::Router {
+                            if let Some(lease) = ws.dhcp_address(id) {
+                                ips.push(format!(
+                                    "{}/{} (DHCP)",
+                                    lease.lease.address, lease.prefix
+                                ));
+                            } else if let Some(ip) = ws.topology.host_ipv4(id, false) {
+                                ips.push(format!("{}/{}", ip.address(), ip.prefix()));
+                            }
+                        }
+                        if let Some(ipv6) = ws.topology.interface_ipv6(end, false) {
+                            ips.extend(
+                                ipv6.addresses().map(|ip| {
+                                    format!("{}/{}", ip.address(), ip.network().prefix())
+                                }),
+                            );
+                        }
+                        ui.label(if ips.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            ips.join("\n")
+                        });
+                        ui.end_row();
+                    }
+                    if let Some(config) = ws.topology.subinterfaces(id, false) {
+                        for sub in config.interfaces() {
+                            let end = Endpoint {
+                                node: id,
+                                port: sub.id.parent,
+                            };
+                            let parent = node.port(end.port).map_or("?", |p| p.name);
+                            ui.monospace(format!("{parent}.{}", u16::from(sub.id.vlan)));
+                            let state = ws.topology.link_state(end);
+                            ui.colored_label(
+                                if state == Some(netlab_topology::LinkState::Up) {
+                                    ACTIVE_COLOR
+                                } else {
+                                    INACTIVE_COLOR
+                                },
+                                state.map_or("—", |state| {
+                                    locale.get(crate::link_state_label(state))
+                                }),
+                            );
+                            ui.label(format!("{}/{}", sub.ipv4.address(), sub.ipv4.prefix()));
+                            ui.end_row();
+                        }
+                    }
+                    if let Some(config) = ws.topology.switch_interfaces(id, false) {
+                        for svi in config.interfaces() {
+                            ui.monospace(format!("Vlan{}", u16::from(svi.vlan)));
+                            ui.colored_label(
+                                if svi.enabled {
+                                    ACTIVE_COLOR
+                                } else {
+                                    INACTIVE_COLOR
+                                },
+                                if svi.enabled {
+                                    label(locale, "Admin enabled", "Админ. включён")
+                                } else {
+                                    label(locale, "Admin disabled", "Админ. выключен")
+                                },
+                            );
+                            ui.label(format!("{}/{}", svi.ipv4.address(), svi.ipv4.prefix()));
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+}
+
 /// Camera state is independent of topology bounds and never modifies a project.
 /// Translation uses logical egui points; world positions and saved topology stay unchanged.
 #[derive(Clone, Copy, Debug)]
@@ -912,7 +1269,37 @@ pub(super) fn device_glyph(
     };
     let body = |r: Rect, radius: u8| p.rect(r, radius, base, edge, StrokeKind::Inside);
     let line = |a: Pos2, b: Pos2| p.line_segment([a, b], edge);
-    if model == Some(EquipmentModel::WirelessAccessPoint) {
+    if model == Some(EquipmentModel::Laptop) {
+        body(box_at(-24.0, -18.0, 48.0, 29.0), 3);
+        p.rect_filled(box_at(-21.0, -15.0, 42.0, 22.0), 2, glass);
+        p.circle_filled(at(0.0, -16.8), 0.9 * scale, accent);
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                at(-25.0, 10.0),
+                at(25.0, 10.0),
+                at(31.0, 18.0),
+                at(-31.0, 18.0),
+            ],
+            base,
+            edge,
+        ));
+        p.rect_filled(box_at(-8.0, 12.0, 16.0, 2.5), 1, ink);
+        p.circle_filled(at(26.0, 15.0), 1.4 * scale, accent);
+    } else if model == Some(EquipmentModel::Smartphone) {
+        body(box_at(-13.0, -21.0, 26.0, 42.0), 6);
+        p.rect_filled(box_at(-10.0, -16.0, 20.0, 32.0), 3, glass);
+        p.rect_filled(box_at(-3.0, -19.0, 6.0, 1.5), 1, ink);
+        p.rect_filled(box_at(-5.0, 18.0, 10.0, 1.3), 1, ink);
+        p.line_segment(
+            [at(-6.0, -7.0), at(0.0, -10.0)],
+            Stroke::new((1.5 * scale).max(0.7), accent),
+        );
+        p.line_segment(
+            [at(0.0, -10.0), at(6.0, -7.0)],
+            Stroke::new((1.5 * scale).max(0.7), accent),
+        );
+        p.circle_filled(at(0.0, -3.0), 1.5 * scale, accent);
+    } else if model == Some(EquipmentModel::WirelessAccessPoint) {
         body(box_at(-25.0, 0.0, 50.0, 15.0), 5);
         for x in [-19.0, 19.0] {
             line(at(x, 0.0), at(x, -15.0));
@@ -1162,6 +1549,16 @@ impl CablePath {
         Self::with_spacing(a, b, lane, scale, 14.0)
     }
 
+    pub(super) fn bent(a: Pos2, b: Pos2, bend: Option<Pos2>, lane: CableLane, scale: f32) -> Self {
+        match bend {
+            Some(p) => Self {
+                points: [a, p, p, b],
+                side: lane.offset(f64::from(scale), 14.0) as f32,
+            },
+            None => Self::new(a, b, lane, scale),
+        }
+    }
+
     pub(super) fn presentation(a: Pos2, b: Pos2, lane: CableLane, scale: f32) -> Self {
         // The overview is not interactive, so its fine wires can be more compact.
         Self::with_spacing(a, b, lane, scale, 2.5)
@@ -1224,7 +1621,7 @@ impl CablePath {
         let direction = if distance > 0.01 {
             chord / distance
         } else {
-            (self.points[2] - self.points[1]).normalized()
+            self.label_direction()
         };
         let space = (sizes[0] + sizes[1]) * 0.5 + vec2(4.0, 4.0);
         let minimum =
@@ -1237,8 +1634,19 @@ impl CablePath {
         ]
     }
 
+    fn label_direction(self) -> egui::Vec2 {
+        [
+            self.points[2] - self.points[1],
+            self.points[3] - self.points[0],
+            self.points[1] - self.points[0],
+        ]
+        .into_iter()
+        .find(|delta| delta.length_sq() > 0.0001)
+        .map_or(vec2(1.0, 0.0), |delta| delta.normalized())
+    }
+
     pub(super) fn label_normal(self) -> egui::Vec2 {
-        let direction = (self.points[2] - self.points[1]).normalized();
+        let direction = self.label_direction();
         let normal = vec2(-direction.y, direction.x);
         if self.side < 0.0 || (self.side == 0.0 && normal.y > 0.0) {
             -normal
@@ -1386,6 +1794,250 @@ mod tests {
             }));
         }
         (ws, a, b)
+    }
+
+    #[test]
+    fn actual_canvas_shift_and_marquee_move_devices_as_one_undo() {
+        let (ws, a, b) = parallel_switches();
+        let ctx = egui::Context::default();
+        let mut app = crate::Desktop::new(&ctx, "test".into());
+        app.workspace = ws;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 710.0));
+        let run = |app: &mut crate::Desktop, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.canvas(ctx),
+            );
+        };
+        let pointer = |pos, pressed, shift| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            },
+        };
+        let click = |app: &mut crate::Desktop, pos, shift| {
+            run(app, vec![egui::Event::PointerMoved(pos)]);
+            run(app, vec![pointer(pos, true, shift)]);
+            run(app, vec![pointer(pos, false, false)]);
+        };
+        run(&mut app, vec![]);
+        let screen_for = |app: &crate::Desktop, id| {
+            let p = app.workspace.topology.node(id).unwrap().position;
+            let top = app
+                .camera
+                .screen_at(app.camera.viewport.unwrap(), vec2(p.x as f32, p.y as f32));
+            node_hit_rect(
+                Rect::from_min_size(top, CANVAS_TILE * app.camera.zoom),
+                app.camera.zoom,
+            )
+            .center()
+        };
+        let ap = screen_for(&app, a);
+        click(&mut app, ap, false);
+        let bp = screen_for(&app, b);
+        click(&mut app, bp, true);
+        assert_eq!(
+            app.diagram.selected.iter().copied().collect::<Vec<_>>(),
+            [a, b]
+        );
+        let before = app.workspace.topology.clone();
+        let history = app.workspace.undo.len();
+        let revision = app.workspace.revision;
+        let ap = screen_for(&app, a);
+        let target = ap + vec2(40.0, 30.0);
+        run(&mut app, vec![egui::Event::PointerMoved(ap)]);
+        run(&mut app, vec![pointer(ap, true, false)]);
+        run(&mut app, vec![egui::Event::PointerMoved(target)]);
+        run(&mut app, vec![pointer(target, false, false)]);
+        let delta = |id| {
+            let old = before.node(id).unwrap().position;
+            let new = app.workspace.topology.node(id).unwrap().position;
+            (new.x - old.x, new.y - old.y)
+        };
+        assert_eq!(delta(a), delta(b));
+        assert_ne!(delta(a), (0, 0));
+        assert_eq!(app.workspace.undo.len(), history + 1);
+        assert_eq!(app.workspace.revision, revision);
+        app.history(false);
+        assert_eq!(app.workspace.topology, before);
+        run(&mut app, vec![]);
+        let ap = screen_for(&app, a);
+        let bp = screen_for(&app, b);
+        let start = egui::pos2(ap.x.min(bp.x) - 50.0, ap.y.min(bp.y) - 60.0);
+        let end = egui::pos2(ap.x.max(bp.x) + 50.0, ap.y.max(bp.y) + 60.0);
+        run(&mut app, vec![egui::Event::PointerMoved(start)]);
+        run(&mut app, vec![pointer(start, true, false)]);
+        run(&mut app, vec![egui::Event::PointerMoved(end)]);
+        run(&mut app, vec![pointer(end, false, false)]);
+        assert_eq!(
+            app.diagram.selected.iter().copied().collect::<Vec<_>>(),
+            [a, b]
+        );
+    }
+
+    #[test]
+    fn actual_advanced_canvas_bend_handle_moves_only_on_drag() {
+        let (ws, a, b) = parallel_switches();
+        let ctx = egui::Context::default();
+        let mut app = crate::Desktop::new(&ctx, "test".into());
+        app.workspace = ws;
+        app.workspace_view.advanced_for_test();
+        app.workspace.selected = None;
+        let link = app.workspace.topology.links().next().unwrap().0;
+        app.selected_cable = Some(link);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 710.0));
+        let run = |app: &mut crate::Desktop, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.canvas(ctx),
+            );
+        };
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![]);
+        let viewport = app.camera.viewport.unwrap();
+        let zoom = app.camera.zoom;
+        let endpoint = |id| {
+            let p = app.workspace.topology.node(id).unwrap().position;
+            app.camera.screen_at(viewport, vec2(p.x as f32, p.y as f32)) + CANVAS_TILE * zoom * 0.5
+                - vec2(0.0, 9.0 * zoom)
+        };
+        let path = CablePath::new(
+            endpoint(a),
+            endpoint(b),
+            cable_lanes(&app.workspace.topology)[&link],
+            zoom,
+        );
+        let mid = path.at(path.length() * 0.5);
+        let target = mid + vec2(0.0, 85.0);
+        let before = app.workspace.topology.clone();
+        let history = app.workspace.undo.len();
+        let revision = app.workspace.revision;
+        run(&mut app, vec![egui::Event::PointerMoved(mid)]);
+        run(&mut app, vec![pointer(mid, true)]);
+        run(&mut app, vec![pointer(mid, false)]);
+        assert_eq!(
+            app.workspace.topology, before,
+            "click alone must not create persistent bend"
+        );
+        run(&mut app, vec![pointer(mid, true)]);
+        run(&mut app, vec![egui::Event::PointerMoved(target)]);
+        run(&mut app, vec![pointer(target, false)]);
+        let world = app.camera.world_at(viewport, target);
+        assert_eq!(
+            app.workspace.topology.cable_bend(link),
+            Some(crate::Position {
+                x: world.x.round() as i32,
+                y: world.y.round() as i32
+            })
+        );
+        assert_eq!(app.workspace.undo.len(), history + 1);
+        assert_eq!(app.workspace.revision, revision);
+        app.history(false);
+        assert_eq!(app.workspace.topology, before);
+    }
+
+    #[test]
+    fn canvas_notes_bends_roundtrip_without_network_revision_and_warn_on_pkt() {
+        use std::io::Cursor;
+        let (mut ws, _, _) = parallel_switches();
+        let before = ws.topology.clone();
+        let revision = ws.revision;
+        let link = ws.topology.links().next().unwrap().0;
+        let bend = crate::Position { x: -180, y: 290 };
+        assert!(ws.change(Change::AddNote {
+            position: crate::Position { x: 35, y: -70 },
+            text: "LAN <test>\nИван".into()
+        }));
+        assert!(ws.change(Change::SetCableBend {
+            link,
+            bend: Some(bend)
+        }));
+        assert_eq!(ws.revision, revision);
+        assert!(ws.topology.same_network_configuration(&before));
+        let bytes = netlab_project_format::write_to(Cursor::new(Vec::new()), &ws.topology).unwrap();
+        let opened = netlab_project_format::read_from(Cursor::new(bytes.into_inner()))
+            .unwrap()
+            .project;
+        assert_eq!(opened, ws.topology);
+        assert_eq!(opened.cable_bend(link), Some(bend));
+        assert_eq!(opened.notes().next().unwrap().1.text, "LAN <test>\nИван");
+        let preview = netlab_project_format::packet_tracer::export_plan(&opened).unwrap();
+        let warnings = preview["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("text annotations"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("manual cable bends"))
+        );
+        assert!(ws.history(false));
+        assert_eq!(ws.topology.cable_bend(link), None);
+        assert!(ws.history(false));
+        assert_eq!(ws.topology.notes().count(), 0);
+    }
+
+    #[test]
+    fn mismatched_router_end_health_and_bent_hit_test_are_independent() {
+        let mut ws = Workspace::new();
+        assert!(ws.add(Kind::Router));
+        let router = ws.selected.unwrap();
+        assert!(ws.add(Kind::Switch));
+        let switch = ws.selected.unwrap();
+        let a = Endpoint {
+            node: router,
+            port: 0,
+        };
+        let b = Endpoint {
+            node: switch,
+            port: 0,
+        };
+        assert!(ws.change(Change::Connect {
+            a,
+            b,
+            cable: Some(Medium::Copper)
+        }));
+        ws.topology.set_running_port(a, true).unwrap();
+        let (id, link) = ws.topology.links().next().unwrap();
+        let link = *link;
+        assert!(!endpoint_health(&ws.topology, &link, a));
+        assert!(endpoint_health(&ws.topology, &link, b));
+        ws.topology
+            .set_running_interface_ipv4(
+                a,
+                Some(netlab_topology::HostIpv4::new("10.0.0.1".parse().unwrap(), 8).unwrap()),
+            )
+            .unwrap();
+        assert!(endpoint_health(&ws.topology, &link, a));
+        let path = CablePath::bent(
+            Pos2::ZERO,
+            egui::pos2(200.0, 0.0),
+            Some(egui::pos2(100.0, 100.0)),
+            cable_lanes(&ws.topology)[&id],
+            1.0,
+        );
+        assert!(path.distance(egui::pos2(100.0, 100.0)) < 0.01);
+        assert!(path.distance(egui::pos2(100.0, 0.0)) > 40.0);
+        assert_ne!(mix_color(ACTIVE_COLOR, INACTIVE_COLOR, 0.5), ACTIVE_COLOR);
     }
 
     #[test]

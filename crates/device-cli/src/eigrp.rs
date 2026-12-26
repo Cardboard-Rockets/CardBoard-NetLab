@@ -1,4 +1,5 @@
 use super::{EigrpView, Endpoint, Error, ErrorKind, NodeId, Project, Token};
+use crate::settings::SettingEditor as _;
 use netlab_topology::eigrp::Interface;
 pub(super) use netlab_topology::eigrp::Mode;
 use std::{fmt::Write as _, str::FromStr};
@@ -37,7 +38,7 @@ pub(super) fn configure(
         None
     };
     project
-        .set_running_eigrp_interface(port, settings)
+        .cli_set_running_eigrp_interface(port, settings)
         .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, column))
 }
 

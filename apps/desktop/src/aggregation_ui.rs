@@ -1,5 +1,6 @@
 use super::{Locale, Text, Workspace};
 use eframe::egui;
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::{
     Medium, NodeId,
     aggregation::{Config, Group, Id, MAX_GROUPS, MAX_MEMBERS, Mode},
@@ -85,7 +86,7 @@ impl Draft {
         let previous = workspace.topology.clone();
         if workspace
             .topology
-            .set_running_aggregation(node, next.clone())
+            .cli_set_running_aggregation(node, next.clone())
             .is_err()
         {
             return false;

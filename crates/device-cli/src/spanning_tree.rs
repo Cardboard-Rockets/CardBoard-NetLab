@@ -1,5 +1,6 @@
 //! Common spanning tree configuration for virtual switches.
 use super::{Error, ErrorKind, Mode, Op, Reply, Session, Token, interfaces};
+use crate::settings::SettingEditor as _;
 use netlab_topology::{
     Medium, NodeId, Project,
     spanning_tree::{Config, Mode as TreeMode, PathCost, Priority},
@@ -119,7 +120,7 @@ impl Session {
             }
         }
         project
-            .set_running_spanning_tree(device, current)
+            .cli_set_running_spanning_tree(device, current)
             .map_err(|_| rejected)?;
         Ok(Reply::default())
     }

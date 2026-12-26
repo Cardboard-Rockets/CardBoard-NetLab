@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Workspace, egui, services::label};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::mail::{Alias, Config, MAX_MAILBOXES};
 use std::collections::BTreeSet;
 
@@ -122,7 +123,7 @@ fn apply(
     let before = workspace.topology.clone();
     workspace
         .topology
-        .set_running_mail_config(id, next)
+        .cli_set_running_mail_config(id, next)
         .map_err(|_| Problem::Server)?;
     workspace.record_history(before);
     Ok(())

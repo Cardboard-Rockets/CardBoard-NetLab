@@ -1,4 +1,5 @@
 use crate::{Locale, NodeId, Profile, Workspace, egui};
+use netlab_device_cli::settings::SettingEditor as _;
 use netlab_topology::snmp::Config;
 
 use super::label;
@@ -51,7 +52,7 @@ impl Draft {
             let before = workspace.topology.clone();
             workspace
                 .topology
-                .set_running_snmp_config(
+                .cli_set_running_snmp_config(
                     self.node,
                     Some(Config {
                         enabled: self.enabled,

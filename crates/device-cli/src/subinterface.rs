@@ -48,7 +48,7 @@ pub(super) fn set_address(
         next.remove(id);
     }
     project
-        .set_running_subinterfaces(device, next)
+        .cli_set_running_subinterfaces(device, next)
         .map_err(|_| Error::new(ErrorKind::ConfigurationRejected, column))
 }
 
